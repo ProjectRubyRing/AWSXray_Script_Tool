@@ -16,7 +16,9 @@ param(
     [string]$InputPath,
     [string]$OutputPath,
     [string]$Region,
-    [switch]$Clipboard
+    [switch]$Clipboard,
+    # テスト用: Excel.Application の代わりに使うオブジェクトを返すスクリプトブロック (通常は指定しない)
+    [scriptblock]$ExcelFactory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,8 +27,9 @@ $ErrorActionPreference = 'Stop'
 $root = Get-ToolRoot
 $cfg = Get-ToolConfig
 if (-not $Region) { $Region = [string]$cfg.Region }
-if (-not $InputPath) { $InputPath = Join-Path $root 'input\tracelist' }
-if (-not $OutputPath) { $OutputPath = Join-Path $root ('output\XRay_TraceList_{0:yyyyMMdd_HHmmss}.xlsx' -f (Get-Date)) }
+if (-not $InputPath) { $InputPath = Join-Path (Join-Path $root 'input') 'tracelist' }
+if (-not $OutputPath) { $OutputPath = Join-Path (Join-Path $root 'output') ('XRay_TraceList_{0:yyyyMMdd_HHmmss}.xlsx' -f (Get-Date)) }
+$OutputPath = Resolve-ToolPath $OutputPath
 
 $IdRegex = '1-[0-9a-fA-F]{8}-[0-9a-fA-F]{24}'
 $StatusRegex = '^(OK|Error|Fault|Throttle|Throttled|Pending|Partial|正常|エラー|障害|エラー率|スロットル)$'
@@ -202,12 +205,13 @@ foreach ($k in ($groups.Keys | Sort-Object { - $groups[$_].Count }, { $_ })) {
 $outDir = Split-Path -Parent $OutputPath
 if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
 
-$HeaderColor = ConvertTo-ExcelColor 31 78 121
+$T = Get-XRayTheme
 $xl = $null; $wb = $null
 try {
-    $xl = New-ExcelApplication
+    if ($ExcelFactory) { $xl = & $ExcelFactory } else { $xl = New-ExcelApplication }
     $xl.SheetsInNewWorkbook = 2
     $wb = $xl.Workbooks.Add()
+    Set-XRayWorkbookFont $wb $T
     $ws = $wb.Worksheets.Item(1)
     $ws.Name = 'トレース一覧'
 
@@ -219,13 +223,14 @@ try {
                 $e.Code, $e.ResponseMs, $e.DurationMs, $e.ClientIp, (ConvertTo-CellText $e.Other), (ConvertTo-CellText $e.Source)))
         $no++
     }
-    $rng = Write-Rows -Ws $ws -Row 1 -Col 1 -Rows $rows -AsText
+    # 見出し行を除いて列の種類を判定する (数値列は数値のまま書き込み、並べ替え・集計できるようにする)
+    $rng = Write-Rows -Ws $ws -Row 1 -Col 1 -Rows $rows -AsText -HeaderRows 1
     $last = $rows.Count
     $ws.Range($ws.Cells.Item(2, 9), $ws.Cells.Item($last, 10)).NumberFormat = '#,##0.0'
     $ws.Range($ws.Cells.Item(2, 8), $ws.Cells.Item($last, 8)).NumberFormat = '0'
     $lo = $ws.ListObjects.Add(1, $rng, [System.Reflection.Missing]::Value, 1)
     $lo.Name = 'TraceList'
-    $lo.TableStyle = 'TableStyleMedium2'
+    $lo.TableStyle = 'TableStyleMedium1'   # モノトーン (黒の見出し + 淡いグレーの縞)
 
     # コンソールのトレース詳細へのリンク
     $base = 'https://{0}.console.aws.amazon.com/cloudwatch/home?region={0}#xray:traces/' -f $Region
@@ -234,31 +239,41 @@ try {
         [void]$ws.Hyperlinks.Add($cell, ($base + $entries[$i].TraceId), '', 'X-Rayトレース詳細を開く', [string]$entries[$i].TraceId)
     }
 
-    # 条件付き書式 (ステータス / レスポンスコード)
+    # 条件付き書式 (ステータス / レスポンスコード)。英語・日本語どちらの表記でも色を付ける
     $statusRng = $ws.Range($ws.Cells.Item(2, 3), $ws.Cells.Item($last, 3))
-    $pairs = @(@('Fault', (ConvertTo-ExcelColor 230 80 80)), @('Error', (ConvertTo-ExcelColor 255 165 0)), @('Throttle', (ConvertTo-ExcelColor 255 217 102)))
+    $pairs = @(
+        @('Fault', 'Fault'), @('障害', 'Fault'),
+        @('Error', 'Error'), @('エラー', 'Error'),
+        @('Throttle', 'Throttle'), @('Throttled', 'Throttle'), @('スロットル', 'Throttle')
+    )
     foreach ($p in $pairs) {
-        $fc = $statusRng.FormatConditions.Add(1, 3, ('="{0}"' -f $p[0]))
-        $fc.Interior.Color = $p[1]
+        [void](Add-XRayValueFormat -Range $statusRng -Value $p[0] -Fill $T.StatusFill[$p[1]] -FontColor $T.White -Bold)
     }
+    $statusRng.HorizontalAlignment = -4108
     $codeRng = $ws.Range($ws.Cells.Item(2, 8), $ws.Cells.Item($last, 8))
-    $fc5 = $codeRng.FormatConditions.Add(1, 7, '=500')   # xlGreaterEqual
-    $fc5.Interior.Color = (ConvertTo-ExcelColor 230 80 80)
+    [void](Add-XRayValueFormat -Range $codeRng -Value 500 -Operator 7 -Fill $null -FontColor $T.StatusFill['Fault'] -Bold)   # 7 = xlGreaterEqual
+    $codeRng.HorizontalAlignment = -4108
 
-    $w = @(5, 38, 11, 24, 12, 9, 60, 10, 14, 12, 16, 30, 24)
+    $w = @(6, 38, 11, 22, 12, 10, 60, 16, 20, 14, 18, 30, 28)
     for ($c = 0; $c -lt $w.Count; $c++) { $ws.Columns.Item($c + 1).ColumnWidth = $w[$c] }
+    Set-XRaySheetView -Workbook $wb -Ws $ws -SplitRow 1
 
     # 集計シート
     $ws2 = $wb.Worksheets.Item(2)
     $ws2.Name = '集計'
-    $rng2 = Write-Rows -Ws $ws2 -Row 1 -Col 1 -Rows $summaryRows -AsText
+    $rng2 = Write-Rows -Ws $ws2 -Row 1 -Col 1 -Rows $summaryRows -AsText -HeaderRows 1
     $n2 = $summaryRows.Count
-    $ws2.Range($ws2.Cells.Item(2, 6), $ws2.Cells.Item($n2, 9)).NumberFormat = '#,##0.0'
+    if ($n2 -ge 2) { $ws2.Range($ws2.Cells.Item(2, 6), $ws2.Cells.Item($n2, 9)).NumberFormat = '#,##0.0' }
     $lo2 = $ws2.ListObjects.Add(1, $rng2, [System.Reflection.Missing]::Value, 1)
     $lo2.Name = 'TraceSummary'
-    $lo2.TableStyle = 'TableStyleMedium2'
+    $lo2.TableStyle = 'TableStyleMedium1'
+    if ($n2 -ge 2) {
+        $errCols = $ws2.Range($ws2.Cells.Item(2, 3), $ws2.Cells.Item($n2, 5))
+        [void](Add-XRayValueFormat -Range $errCols -Value 0 -Operator 5 -Fill $null -FontColor $T.StatusFill['Fault'] -Bold)   # 5 = xlGreater
+    }
     $w2 = @(70, 8, 8, 8, 10, 14, 10, 10, 10)
     for ($c = 0; $c -lt $w2.Count; $c++) { $ws2.Columns.Item($c + 1).ColumnWidth = $w2[$c] }
+    Set-XRaySheetView -Workbook $wb -Ws $ws2 -SplitRow 1
 
     $ws.Activate()
     $wb.SaveAs($OutputPath, 51)

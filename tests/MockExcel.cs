@@ -225,7 +225,7 @@ namespace XRayMock
         }
         public CellData Cell(int r, int c)
         {
-            long k = ((long)r << 20) | (long)c;
+            long k = ((long)r * 1048576L) + (long)c;
             CellData d;
             if (!Data.TryGetValue(k, out d)) { d = new CellData(); Data[k] = d; }
             return d;

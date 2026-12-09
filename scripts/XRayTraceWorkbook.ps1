@@ -38,8 +38,8 @@ function Get-XRayFitWidth {
     return [double]$w
 }
 
-function Get-XRayCell { param($Ws, [int]$R, [int]$C) return $Ws.Cells.Item($R, $C) }
-function Get-XRayRange { param($Ws, [int]$R1, [int]$C1, [int]$R2, [int]$C2) return $Ws.Range($Ws.Cells.Item($R1, $C1), $Ws.Cells.Item($R2, $C2)) }
+function Get-XRayCell { param($Ws, [int]$R, [int]$C) return , $Ws.Cells.Item($R, $C) }
+function Get-XRayRange { param($Ws, [int]$R1, [int]$C1, [int]$R2, [int]$C2) return , $Ws.Range($Ws.Cells.Item($R1, $C1), $Ws.Cells.Item($R2, $C2)) }
 
 function Set-XRayHairlines {
     # 範囲 (R1..R2, C1..C2) の行間に淡い横罫線、下端に濃い罫線を引く
@@ -264,10 +264,10 @@ function Write-TraceSheet {
     $spanBase = 8 + 6 + 10 + 10   # D〜G
     if ($keyMax + 3 -gt $spanBase + $hW) { $hW = [math]::Min(40.0, [math]::Ceiling($keyMax + 3 - $spanBase)) }
     $widths = @(5, $nameW, 11, 8, 6, 10, 10, $hW)
-    for ($i = 0; $i -lt $widths.Count; $i++) { $Ws.Columns.Item($i + 1).ColumnWidth = $widths[$i] }
+    for ($i = 0; $i -lt $widths.Count; $i++) { $Ws.Columns.Item($i + 1).ColumnWidth = [double]$widths[$i] }
     (Get-XRayRange $Ws 1 $script:ColTimeline 1 ($after - 1)).ColumnWidth = 1.9
     $tailW = @($noteW, $originW, 8, $resW, 18, 18)
-    for ($i = 0; $i -lt $tailW.Count; $i++) { $Ws.Columns.Item($after + $i).ColumnWidth = $tailW[$i] }
+    for ($i = 0; $i -lt $tailW.Count; $i++) { $Ws.Columns.Item($after + $i).ColumnWidth = [double]$tailW[$i] }
 
     # ---- タイトル
     $c = Get-XRayCell $Ws 1 1
@@ -575,7 +575,7 @@ function Write-IndexSheet {
     $srcW = Get-XRayFitWidth (@('ソースファイル') + @($IndexRows | ForEach-Object { $_.Source })) 20 60 3
     $shW = Get-XRayFitWidth (@('シート') + @($IndexRows | ForEach-Object { $_.Sheet })) 16 34 3
     $iw = @(5, $shW, 38, 23, 11, 9, 11, 13, 15, 12, 13, 6, 6, 7, 7, 9, $urlW, $srcW)
-    for ($k = 0; $k -lt $iw.Count; $k++) { $Ws.Columns.Item($k + 1).ColumnWidth = $iw[$k] }
+    for ($k = 0; $k -lt $iw.Count; $k++) { $Ws.Columns.Item($k + 1).ColumnWidth = [double]$iw[$k] }
     Set-XRaySheetView -Workbook $Wb -Ws $Ws -SplitRow $hr
 }
 

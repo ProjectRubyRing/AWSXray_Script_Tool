@@ -118,7 +118,7 @@ try {
         $lo = $ws.ListObjects.Add(1, $rng, [System.Reflection.Missing]::Value, 1)
         $lo.Name = 'Tbl' + ($i + 1)
         $lo.TableStyle = 'TableStyleMedium1'
-        for ($c = 0; $c -lt $d.Widths.Count; $c++) { $ws.Columns.Item($c + 1).ColumnWidth = $d.Widths[$c] }
+        for ($c = 0; $c -lt $d.Widths.Count; $c++) { $ws.Columns.Item($c + 1).ColumnWidth = [double]$d.Widths[$c] }
         $ws.Rows.AutoFit() | Out-Null
     }
     $wb.Worksheets.Item(1).Activate()

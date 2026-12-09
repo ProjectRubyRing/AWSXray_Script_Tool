@@ -388,6 +388,20 @@ function ConvertTo-CellText {
     return $s
 }
 
+$script:GeneralFormat = $null
+function Set-XRayGeneralFormat {
+    # 「標準」書式にする。日本語版 Excel では NumberFormat = 'General' が COM エラーになる環境があるため、
+    # 'General' → 'G/標準' (日本語ロケールの標準書式) の順に試し、成功した書式を覚えて以後はそれを使う。
+    param($Range)
+    if ($null -ne $script:GeneralFormat) { $Range.NumberFormat = $script:GeneralFormat; return }
+    $jaGeneral = 'G/' + [string][char]0x6A19 + [char]0x6E96   # G/標準
+    $lastErr = $null
+    foreach ($f in @('General', $jaGeneral)) {
+        try { $Range.NumberFormat = $f; $script:GeneralFormat = $f; return } catch { $lastErr = $_ }
+    }
+    throw $lastErr
+}
+
 function Write-Rows {
     # object[] の配列を (Row,Col) 起点で一括書き込みし、書き込んだ Range を返す
     # -AsText: 数式・日付・TRUE/FALSE への自動変換を防ぐため文字列書式 ('@') にする。
@@ -439,9 +453,8 @@ function Write-Rows {
             while ($j -lt $maxC) {
                 $k = $j
                 while ($k + 1 -lt $maxC -and $kinds[$k + 1] -eq $kinds[$j]) { $k++ }
-                $fmt = 'General'
-                if ($kinds[$j] -eq 'text') { $fmt = '@' }
-                $Ws.Range($Ws.Cells.Item($dataRow, $Col + $j), $Ws.Cells.Item($lastRow, $Col + $k)).NumberFormat = $fmt
+                $fmtRng = $Ws.Range($Ws.Cells.Item($dataRow, $Col + $j), $Ws.Cells.Item($lastRow, $Col + $k))
+                if ($kinds[$j] -eq 'text') { $fmtRng.NumberFormat = '@' } else { Set-XRayGeneralFormat $fmtRng }
                 $j = $k + 1
             }
         }

@@ -255,7 +255,7 @@ try {
     $codeRng.HorizontalAlignment = -4108
 
     $w = @(6, 38, 11, 22, 12, 10, 60, 16, 20, 14, 18, 30, 28)
-    for ($c = 0; $c -lt $w.Count; $c++) { $ws.Columns.Item($c + 1).ColumnWidth = $w[$c] }
+    for ($c = 0; $c -lt $w.Count; $c++) { $ws.Columns.Item($c + 1).ColumnWidth = [double]$w[$c] }
     Set-XRaySheetView -Workbook $wb -Ws $ws -SplitRow 1
 
     # 集計シート
@@ -272,7 +272,7 @@ try {
         [void](Add-XRayValueFormat -Range $errCols -Value 0 -Operator 5 -Fill $null -FontColor $T.StatusFill['Fault'] -Bold)   # 5 = xlGreater
     }
     $w2 = @(70, 8, 8, 8, 10, 14, 10, 10, 10)
-    for ($c = 0; $c -lt $w2.Count; $c++) { $ws2.Columns.Item($c + 1).ColumnWidth = $w2[$c] }
+    for ($c = 0; $c -lt $w2.Count; $c++) { $ws2.Columns.Item($c + 1).ColumnWidth = [double]$w2[$c] }
     Set-XRaySheetView -Workbook $wb -Ws $ws2 -SplitRow 1
 
     $ws.Activate()

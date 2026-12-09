@@ -214,10 +214,26 @@ function Invoke-XRayTraceAnalysis {
         $n.SelfIntervals = $self
     }
 
+    # 同じ分類の入れ子は 1 回の操作とみなす (例: ラッパー DataSource.getConnection の内側の HikariDataSource.getConnection、
+    # createPoolEntry の内側の Driver.connect、SQL サブセグメントの内側のローカル処理)。
+    # 件数・合計所要・最大所要は一番外側だけで数え、二重に数えない (自己時間は元々重ならないのでそのまま)。
+    $outerOf = @{}
+    foreach ($n in $nodes) {
+        if ($n.Kind -eq 'Segment') { continue }
+        $p = $n.Parent
+        while ($null -ne $p -and $p.Kind -ne 'Segment') {
+            if ($p.Category -eq $n.Category) { $outerOf[$n] = $p }
+            $p = $p.Parent
+        }
+    }
+
     # 注記 (事実ベース / 推定は「推定」と明記)
     $events = New-Object System.Collections.Generic.List[object]
     foreach ($n in $nodes) {
         $notes = New-Object System.Collections.Generic.List[string]
+        if ($outerOf.ContainsKey($n) -and $n.Category -in @('DbQuery', 'DbBorrow', 'DbConnect')) {
+            $notes.Add(('外側の{0} (No.{1}) の内側 (件数・合計は外側で 1 回と数える)' -f (Get-XRayCategoryDef $n.Category).Label, $outerOf[$n].Row))
+        }
         if ($null -ne $n.Start -and $null -ne $n.End -and $n.End -lt $n.Start) { $notes.Add('時刻不整合: 終了が開始より前のため、時間を集計しません') }
         elseif ($null -ne $n.Start -and $null -eq $n.End) {
             $notes.Add('終了時刻なし: バーはトレース終端まで薄色で表示')
@@ -239,12 +255,15 @@ function Invoke-XRayTraceAnalysis {
 
     $stats = [ordered]@{}
     foreach ($d in $script:XRayCategoryDefs) {
-        $stats[$d.Key] = [pscustomobject]@{ Key = $d.Key; Count = 0; SelfMs = 0.0; DurationMs = 0.0; MaxMs = $null }
+        # Count/SelfMs: 全ノード (処理時間の内訳用)。Events/DurationMs/MaxMs: 同じ分類の入れ子を除いた外側のノードだけ (操作の回数と所要)
+        $stats[$d.Key] = [pscustomobject]@{ Key = $d.Key; Count = 0; Events = 0; SelfMs = 0.0; DurationMs = 0.0; MaxMs = $null }
     }
     foreach ($n in $nodes) {
         $st = $stats[$n.Category]
         $st.Count++
         if ($null -ne $n.SelfMs) { $st.SelfMs += $n.SelfMs }
+        if ($outerOf.ContainsKey($n)) { continue }
+        $st.Events++
         if ($null -ne $n.DurationMs) {
             $st.DurationMs += $n.DurationMs
             if ($null -eq $st.MaxMs -or $n.DurationMs -gt $st.MaxMs) { $st.MaxMs = $n.DurationMs }
@@ -253,7 +272,7 @@ function Invoke-XRayTraceAnalysis {
     $selfTotal = 0.0
     foreach ($k in $stats.Keys) { $selfTotal += $stats[$k].SelfMs }
 
-    $slow = @($nodes | Where-Object { $_.SlowBorrow }).Count
+    $slow = @($nodes | Where-Object { $_.SlowBorrow -and -not $outerOf.ContainsKey($_) }).Count
     $Model | Add-Member -Force -NotePropertyName Analysis -NotePropertyValue ([pscustomobject]@{
             Stats        = $stats
             SelfTotalMs  = $selfTotal

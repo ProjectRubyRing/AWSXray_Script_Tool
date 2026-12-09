@@ -163,14 +163,42 @@ It '遅い借り受けは「推定」と注記し、初期接続とは数えな�
     $n = Get-Node $syn 'b000000000000010'
     Assert-True $n.SlowBorrow 'slow flag'
     Assert-True ($n.Note -like '*推定*') 'note'
-    Assert-Equal 1 $syn.Analysis.Stats['DbConnect'].Count 'connect count'
+    Assert-Equal 1 $syn.Analysis.Stats['DbConnect'].Events 'connect count'
     Assert-Equal 1 $syn.Analysis.SlowBorrows 'slow borrows'
     Assert-Equal 4 $syn.Analysis.DbEvents.Count 'events'
+}
+It '入れ子の getConnection / connect (ラッパー DataSource → Hikari、createPoolEntry → Driver.connect) は 1 回と数える' {
+    $m = Get-Model (New-Doc @(
+        @{ id = 'w'; name = 'LazyConnectionDataSourceProxy.getConnection'; start_time = 1000.1; end_time = 1000.3; subsegments = @(
+            @{ id = 'h'; name = 'HikariDataSource.getConnection'; start_time = 1000.11; end_time = 1000.29; subsegments = @(
+                @{ id = 'pe'; name = 'HikariPool.createPoolEntry'; start_time = 1000.12; end_time = 1000.28; subsegments = @(
+                    @{ id = 'dc'; name = 'PgDriver.connect'; start_time = 1000.13; end_time = 1000.27 }) }) }) },
+        @{ id = 'q'; name = 'db@host'; namespace = 'remote'; start_time = 1000.4; end_time = 1000.5; sql = @{ sanitized_query = 'SELECT 1' }; subsegments = @(
+            @{ id = 'ql'; name = 'ResultSet.next'; start_time = 1000.41; end_time = 1000.49 }) }
+    ))
+    Assert-Equal 'DbBorrow' (Get-Node $m 'h').Category 'inner borrow category'
+    Assert-Equal 'DbConnect' (Get-Node $m 'dc').Category 'inner connect category'
+    $st = $m.Analysis.Stats
+    Assert-Equal 1 $st['DbBorrow'].Events 'borrow events'
+    Assert-Equal 2 $st['DbBorrow'].Count 'borrow nodes'
+    Assert-Equal 200.0 ([math]::Round($st['DbBorrow'].DurationMs, 3)) 'borrow total = outer only'
+    Assert-Equal 1 $st['DbConnect'].Events 'connect events'
+    Assert-Equal 160.0 ([math]::Round($st['DbConnect'].DurationMs, 3)) 'connect total = outer only'
+    Assert-Equal 1 $st['DbQuery'].Events 'query events'
+    Assert-Equal 100.0 ([math]::Round($st['DbQuery'].DurationMs, 3)) 'query total'
+    Assert-Equal 0 $m.Analysis.SlowBorrows 'connect recorded -> not a slow-borrow estimate'
+    $m2 = Get-Model (New-Doc @(
+        @{ id = 'w'; name = 'LazyConnectionDataSourceProxy.getConnection'; start_time = 1000.1; end_time = 1000.3; subsegments = @(
+            @{ id = 'h'; name = 'HikariDataSource.getConnection'; start_time = 1000.11; end_time = 1000.29 }) }))
+    Assert-Equal 1 $m2.Analysis.SlowBorrows 'nested slow borrow counted once'
+    Assert-Equal 1 $m2.Analysis.Stats['DbBorrow'].Events 'nested borrow events'
+    Assert-True ((Get-Node $m 'h').Note -like '*No.2*') ("inner note: " + (Get-Node $m 'h').Note)
+    Assert-True (-not ((Get-Node $m 'w').Note -like '*内側*')) 'outer has no nested note'
 }
 It 'HTTP 呼び出し内の connect は DB初期接続にしない' {
     $m = Get-Model ([IO.File]::ReadAllText((Join-Root 'samples\sample_trace_fault.json')))
     Assert-Equal 'Remote' (Get-Node $m 'b000000000000014').Category 'http connect'
-    Assert-Equal 0 $m.Analysis.Stats['DbConnect'].Count 'connect count'
+    Assert-Equal 0 $m.Analysis.Stats['DbConnect'].Events 'connect count'
     Assert-Equal 'DbQuery' (Get-Node $m 'b000000000000012').Category 'DynamoDB'
     Assert-Equal 'Init' (Get-Node $m 'b000000000000011').Category 'Lambda init'
     Assert-Equal 'Remote' (Get-Node $m '70de5b6f19ff9a0a').Category 'API Gateway'

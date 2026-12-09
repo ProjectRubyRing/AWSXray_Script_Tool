@@ -92,7 +92,7 @@ tests/                                 # 自動テスト（Excel 不要。模擬
 各トレースシートは次の 6 セクションです。
 
 1. **サマリ**  
-   トレースID、開始時刻（ローカル / UTC）、所要時間（セグメントから算出・JSON の Duration）、ステータス（Fault / Throttle / Error / Pending / OK）、セグメント数/サブセグメント数、ルートの HTTP メソッド/URL/ステータス、関与サービス、**DB クエリ / DB プール借り受け / DB 初期接続の件数・合計・最大**、`LimitExceeded`。初期接続が 1 件以上あると紫の太字で表示します。
+   トレースID、開始時刻（ローカル / UTC）、所要時間（セグメントから算出・JSON の Duration）、ステータス（Fault / Throttle / Error / Pending / OK）、セグメント数/サブセグメント数、ルートの HTTP メソッド/URL/ステータス、関与サービス、**DB クエリ / DB プール借り受け / DB 初期接続の件数・合計・最大**、`LimitExceeded`。初期接続が 1 件以上あると紫の太字で表示します。同じ分類の入れ子（例: ラッパー DataSource の `getConnection` の内側の `HikariDataSource.getConnection`、`createPoolEntry` の内側の `Driver.connect`）は外側で 1 回と数え、内側の行には注記を付けます。
 2. **処理時間の内訳（自己時間）**  
    分類ごとの件数・自己時間・割合・最大所要をバー付きで表示します。自己時間は「所要時間から子ノードの区間を除いた時間」です（並行処理があると合計が全体の所要を超えることがあります）。
 3. **DB 接続イベント（プール借り受け・初期接続）**  

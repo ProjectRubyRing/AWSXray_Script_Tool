@@ -11,6 +11,9 @@ param([string]$OutputPath)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'XRayCommon.ps1')
 if (-not $OutputPath) { $OutputPath = Join-Path (Get-ToolRoot) 'XRay_Guide.xlsx' }
+$OutputPath = Resolve-ToolPath $OutputPath
+$outDir = Split-Path -Parent $OutputPath
+if ($outDir -and -not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
 
 function New-Rows { return , (New-Object System.Collections.Generic.List[object]) }
 
@@ -78,7 +81,7 @@ $v.Add(@('データ欠落', 'サマリ LimitExceeded / ステータス partial',
 $o = New-Rows
 $o.Add(@('セクション', '列/項目', '内容'))
 $o.Add(@('サマリ', 'トレースID / 開始時刻 / 所要時間', '所要時間はセグメントの最小開始〜最大終了から算出した値と、JSONのDuration(秒)をmsに換算した値の2種。'))
-$o.Add(@('サマリ', 'ステータス', 'Fault > Throttle > Error > OK の順で最も重いもの。Fault/Error/Throttle は色付き。'))
+$o.Add(@('サマリ', 'ステータス', 'Fault > Throttle > Error > Pending > OK の順で最も重いもの。異常ステータスは色付き。'))
 $o.Add(@('サマリ', 'DB クエリ / DB プール借り受け / DB 初期接続', '件数・合計・最大。初期接続が1件以上あれば紫の太字。借り受けが SlowBorrowMs(既定50ms) 以上のものは件数を併記(推定)。'))
 $o.Add(@('処理時間の内訳', '自己時間', '所要時間から子ノードの区間を除いた時間を分類ごとに合計。バーは割合。並行処理があると合計が全体の所要を超えることがある。'))
 $o.Add(@('分類 (色)', 'Java処理 (グレー)', 'セグメント本体とローカルのサブセグメント(アプリ自身の処理)。'))
@@ -92,16 +95,18 @@ $o.Add(@('タイムライン', '全体 行', '各時点で最も時間を占め�
 $o.Add(@('タイムライン', '名前', 'インデント(└)が親子関係。セグメントは太字・淡いグレー行。他サービスのセグメントは呼び出し元サブセグメントの下に配置。'))
 $o.Add(@('タイムライン', '開始[ms] / 所要[ms] / 自己[ms]', 'トレース開始からの相対ミリ秒 / そのノードの所要 / 子を除いた自己時間。in_progress のものは所要が空欄で、バーは終端まで薄いグレー。'))
 $o.Add(@('タイムライン', 'バー (ガント)', '横軸=トレース全体を設定列数(config.psd1 TimelineBuckets)に分割。色=分類。'))
-$o.Add(@('タイムライン', '注記', '「借り受け中に初期接続が発生」「遅い借り受け(推定)」「処理中」など。'))
+$o.Add(@('タイムライン', '注記', '「借り受け中に初期接続が発生」「遅い借り受け(推定)」「終了時刻なし」など。'))
 $o.Add(@('エラー/例外', '例外タイプ / メッセージ / スタック', 'cause.exceptions の内容(ステータスOKでも例外が記録されていれば表示)。例外情報が無い異常行は HTTP ステータスのみ表示。'))
 $o.Add(@('詳細属性', 'キー / 値', 'http / aws / sql / annotations / metadata など全属性を キー.パス 形式に展開。No はタイムラインの No。'))
 $o.Add(@('Index', 'シート別一覧', '各トレースシートへのリンク付き。Java / DB クエリ / DB 借り受け / 外部 の自己時間と初期接続の件数で比較できる。'))
 
+$T = Get-XRayTheme
 $xl = $null; $wb = $null
 try {
     $xl = New-ExcelApplication
     $xl.SheetsInNewWorkbook = 4
     $wb = $xl.Workbooks.Add()
+    Set-XRayWorkbookFont $wb $T
     $defs = @(
         @{ Name = '使い方'; Rows = $usage; Widths = @(8, 28, 130) },
         @{ Name = 'フィルタ式'; Rows = $f; Widths = @(18, 40, 55, 55, 55) },
@@ -112,7 +117,7 @@ try {
         $d = $defs[$i]
         $ws = $wb.Worksheets.Item($i + 1)
         $ws.Name = $d.Name
-        $rng = Write-Rows -Ws $ws -Row 1 -Col 1 -Rows $d.Rows -AsText
+        $rng = Write-Rows -Ws $ws -Row 1 -Col 1 -Rows $d.Rows -AsText -HeaderRows 1
         $rng.WrapText = $true
         $rng.VerticalAlignment = -4160   # top
         $lo = $ws.ListObjects.Add(1, $rng, [System.Reflection.Missing]::Value, 1)
@@ -120,6 +125,7 @@ try {
         $lo.TableStyle = 'TableStyleMedium1'
         for ($c = 0; $c -lt $d.Widths.Count; $c++) { $ws.Columns.Item($c + 1).ColumnWidth = [double]$d.Widths[$c] }
         $ws.Rows.AutoFit() | Out-Null
+        Set-XRaySheetView -Workbook $wb -Ws $ws -SplitRow 1
     }
     $wb.Worksheets.Item(1).Activate()
     $wb.SaveAs($OutputPath, 51)

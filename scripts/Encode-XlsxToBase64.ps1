@@ -15,10 +15,15 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $InputPath) { $InputPath = Join-Path $root 'XRay_Guide.xlsx' }
+$InputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InputPath)
 if (-not $OutputPath) { $OutputPath = $InputPath + '.base64.txt' }
+$OutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
 if (-not (Test-Path -LiteralPath $InputPath -PathType Leaf)) { throw "入力ファイルがありません: $InputPath" }
 if ($LineLength -lt 4) { throw 'LineLength は4以上にしてください。' }
 $LineLength = $LineLength - ($LineLength % 4)
+
+$outDir = Split-Path -Parent $OutputPath
+if ($outDir -and -not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
 
 $bytes = [System.IO.File]::ReadAllBytes($InputPath)
 $b64 = [System.Convert]::ToBase64String($bytes)

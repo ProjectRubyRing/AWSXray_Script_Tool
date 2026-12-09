@@ -35,6 +35,7 @@ if ($Buckets -le 0) { $Buckets = [int]$cfg.TimelineBuckets }
 if ($Buckets -lt 10) { $Buckets = 10 }
 if ($Buckets -gt 200) { $Buckets = 200 }
 if ($SlowBorrowMs -lt 0) { $SlowBorrowMs = [double]$cfg.SlowBorrowMs }
+if ($SlowBorrowMs -lt 0) { $SlowBorrowMs = 0 }
 
 # ================================================================ main
 if (-not (Test-Path -LiteralPath $InputDir)) { throw "入力フォルダがありません: $InputDir" }

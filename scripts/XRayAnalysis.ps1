@@ -29,8 +29,9 @@ $script:XRayNamePrefix = '^(?:#+\s*)?(?:[\w$<>]+(?:\.|#|::|\s+))*'
 $script:XRayConnectRegex = $script:XRayNamePrefix + '(?:connect|reconnect|forceConnect|initialConnect|createConnection|newConnection|openConnection|establishConnection|createPhysicalConnection|getPhysicalConnection|createManagedConnection|createPoolEntry|addConnection)(?:\(\))?$'
 $script:XRayBorrowRegex = $script:XRayNamePrefix + '(?:getConnection|borrowConnection|borrowObject|acquireConnection|getPooledConnection|reserveConnection|checkoutConnection|getManagedConnection|allocateConnection)(?:\(\))?$'
 $script:XRayDbContextRegex = '(?i)jdbc|sql|datasource|data\s*source|(?:^|[^a-z])db(?:[^a-z]|$)|database|pool|hikari|c3p0|dbcp|ironjacamar|jca|rds|aurora|postgres|pgjdbc|mysql|mariadb|oracle|driver'
+$script:XRayNonDbContextRegex = '(?i)http|https|apache|okhttp|jetty|netty|grpc|webdriver|chromedriver|threadpool|thread\s*pool'
 $script:XRayInitRegex = '^(?:Initialization|Init|Restore|Cold\s*Start)$'
-$script:XRayManagedOriginRegex = '^AWS::(?:ApiGateway|Lambda$|ElasticLoadBalancing|AppSync|StepFunctions|SNS|SQS|EventBridge|AppRunner::Service$)'
+$script:XRayManagedOriginRegex = '^AWS::(?:ApiGateway|CloudFront|Lambda$|ElasticLoadBalancing|AppSync|StepFunctions|SNS|SQS|EventBridge|AppRunner::Service$)'
 
 function Get-XRayAttributeIndex {
     # annotations / metadata の キー→値 を 1 段の索引にする。
@@ -74,6 +75,15 @@ function Test-XRayAnyMatch {
     return $false
 }
 
+function Test-XRayHasDescendantCategory {
+    param($Node, [string]$Category)
+    foreach ($c in $Node.Children) {
+        if ($c.Category -eq $Category) { return $true }
+        if (Test-XRayHasDescendantCategory -Node $c -Category $Category) { return $true }
+    }
+    return $false
+}
+
 function Get-XRayNodeCategory {
     # 戻り値: 分類キー (App / DbQuery / DbBorrow / DbConnect / Remote / Init)
     # トレースに書かれている事実 (サブセグメント名・sql 属性・db.* 属性・namespace) だけで判定し、推測で DB 処理を作り出さない。
@@ -98,9 +108,14 @@ function Get-XRayNodeCategory {
     if ($null -ne $Node.Parent) { $parentCat = $Node.Parent.Category }
     $inDbContext = $hasDbAttr -or ($parentCat -in @('DbBorrow', 'DbConnect', 'DbQuery'))
     if (-not $inDbContext) {
-        foreach ($c in $cands) { if ([regex]::IsMatch($c, $script:XRayDbContextRegex)) { $inDbContext = $true; break } }
+        $isNonDb = $false
         $cns = [string]$attr['code.namespace']
-        if ($cns -and [regex]::IsMatch($cns, $script:XRayDbContextRegex)) { $inDbContext = $true }
+        foreach ($c in $cands) { if ([regex]::IsMatch($c, $script:XRayNonDbContextRegex)) { $isNonDb = $true; break } }
+        if (-not $isNonDb -and $cns -and [regex]::IsMatch($cns, $script:XRayNonDbContextRegex)) { $isNonDb = $true }
+        if (-not $isNonDb) {
+            foreach ($c in $cands) { if ([regex]::IsMatch($c, $script:XRayDbContextRegex)) { $inDbContext = $true; break } }
+            if (-not $inDbContext -and $cns -and [regex]::IsMatch($cns, $script:XRayDbContextRegex)) { $inDbContext = $true }
+        }
     }
 
     if ((Test-XRayAnyMatch $cands $script:XRayConnectRegex) -and $inDbContext -and -not $hasStatement) { return 'DbConnect' }
@@ -167,8 +182,10 @@ function Invoke-XRayTraceAnalysis {
         $ivs = New-Object System.Collections.Generic.List[object]
         foreach ($c in $n.Children) {
             if ($null -eq $c.Start) { continue }
+            if ($null -ne $c.End -and $c.End -lt $c.Start) { continue }
             $ce = $c.End
             if ($null -eq $ce) { $ce = $traceEnd }
+            if ($null -eq $ce) { continue }
             $s = [math]::Max([double]$c.Start, [double]$n.Start)
             $e = [math]::Min([double]$ce, [double]$n.End)
             if ($e -gt $s) { $ivs.Add(@($s, $e)) }
@@ -199,8 +216,7 @@ function Invoke-XRayTraceAnalysis {
             $notes.Add('DB への物理接続を新規作成 (初期接続)')
             $events.Add($n)
         } elseif ($n.Category -eq 'DbBorrow') {
-            $connectChild = @($n.Children | Where-Object { $_.Category -eq 'DbConnect' })
-            if ($connectChild.Count -gt 0) {
+            if (Test-XRayHasDescendantCategory -Node $n -Category 'DbConnect') {
                 $notes.Add('借り受け中に初期接続が発生')
             } elseif ($null -ne $n.DurationMs -and $n.DurationMs -ge $SlowBorrowMs) {
                 $notes.Add(('借り受けが {0}ms 以上 (推定: 物理接続の新規作成 または プールの空き待ち)' -f $SlowBorrowMs))

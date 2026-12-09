@@ -21,6 +21,8 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $InputPath) { $InputPath = Join-Path $root 'XRay_Guide.xlsx.base64.txt' }
 if (-not $OutputPath) { $OutputPath = Join-Path $root 'XRay_Guide.xlsx' }
+$InputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InputPath)
+$OutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
 
 if (-not (Test-Path -LiteralPath $InputPath -PathType Leaf)) {
     Write-Host "Base64ファイルが見つかりません: $InputPath" -ForegroundColor Red
@@ -51,7 +53,6 @@ try {
     exit 3
 }
 
-$OutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
 $dir = Split-Path -Parent $OutputPath
 if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
 # 同じディレクトリで書き込みを完了してから置換。失敗時に既存ファイルを退避先へ移動したままにしない。

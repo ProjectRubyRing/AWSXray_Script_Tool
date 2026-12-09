@@ -16,8 +16,26 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'XRayCommon.ps1')
 
 $root = Get-ToolRoot
-if (-not $OutputDir) { $OutputDir = Join-Path $root 'input\json' }
+if (-not $OutputDir) { $OutputDir = Join-Path (Join-Path $root 'input') 'json' }
+$OutputDir = Resolve-ToolPath $OutputDir
 if (-not (Test-Path -LiteralPath $OutputDir)) { New-Item -ItemType Directory -Path $OutputDir | Out-Null }
+
+function Get-JsonCandidates {
+    # クリップボード文字列から JSON 候補を取り出す。
+    # 先頭に "Raw data [JSON] { ... }" のような角括弧ラベルが混ざっていても { ... } を正しく抽出できるようにする。
+    param([string]$Trimmed)
+    $cands = New-Object System.Collections.Generic.List[string]
+    if ($Trimmed.StartsWith('{') -or $Trimmed.StartsWith('[')) { $cands.Add($Trimmed) }
+    foreach ($pair in @(@('{', '}'), @('[', ']'))) {
+        $open = $Trimmed.IndexOf([char]$pair[0])
+        $close = $Trimmed.LastIndexOf([char]$pair[1])
+        if ($open -ge 0 -and $close -gt $open) {
+            $sub = $Trimmed.Substring($open, $close - $open + 1)
+            if (-not $cands.Contains($sub)) { $cands.Add($sub) }
+        }
+    }
+    return , $cands
+}
 
 function Save-ClipboardJson {
     $text = Get-Clipboard -Raw
@@ -25,30 +43,33 @@ function Save-ClipboardJson {
         Write-Host '  クリップボードが空です。X-Rayの Raw data をコピーしてください。' -ForegroundColor Yellow
         return $false
     }
-    # 前後に余計な文字(画面のラベル等)が混ざっても { ... } / [ ... ] 部分を取り出す
     $trim = $text.Trim()
-    $first = $trim.IndexOfAny([char[]]@('{', '['))
-    if ($first -lt 0) {
-        Write-Host '  JSONが見つかりません(先頭が { または [ ではありません)。' -ForegroundColor Yellow
+    $cands = Get-JsonCandidates $trim
+    if ($cands.Count -eq 0) {
+        Write-Host '  JSONが見つかりません({ ... } または [ ... ] が見つかりません)。Raw data 全体をコピーしてください。' -ForegroundColor Yellow
         return $false
     }
-    $closer = if ($trim[$first] -eq '{') { '}' } else { ']' }
-    $last = $trim.LastIndexOf($closer)
-    if ($last -le $first) {
-        Write-Host '  JSONが途中で切れています。Raw data 全体をコピーしてください。' -ForegroundColor Yellow
-        return $false
-    }
-    $json = $trim.Substring($first, $last - $first + 1)
 
-    try {
-        $parsed = ConvertFrom-JsonText $json
-        $traces = Get-TraceObjects $parsed
-        foreach ($trace in $traces) {
-            if ($trace.Error) { throw $trace.Error }
-            if ($trace.Docs.Count -eq 0) { throw 'セグメントが含まれていません。' }
+    $json = $null
+    $traces = $null
+    $lastErr = $null
+    foreach ($cand in $cands) {
+        try {
+            $parsed = ConvertFrom-JsonText $cand
+            $t = Get-TraceObjects $parsed
+            foreach ($trace in $t) {
+                if ($trace.Error) { throw $trace.Error }
+                if ($trace.Docs.Count -eq 0) { throw 'セグメントが含まれていません。' }
+            }
+            $json = $cand
+            $traces = $t
+            break
+        } catch {
+            $lastErr = $_.Exception.Message
         }
-    } catch {
-        Write-Host ("  X-RayのJSONとして解釈できません: {0}" -f $_.Exception.Message) -ForegroundColor Red
+    }
+    if ($null -eq $traces) {
+        Write-Host ("  X-RayのJSONとして解釈できません: {0}" -f $lastErr) -ForegroundColor Red
         return $false
     }
 
@@ -57,8 +78,7 @@ function Save-ClipboardJson {
     if ($traces.Count -gt 1) { $traceId = 'traces_' + (Get-Date -Format 'yyyyMMdd_HHmmss') }
     if (-not $traceId) { $traceId = 'trace_' + (Get-Date -Format 'yyyyMMdd_HHmmss') }
     $safe = ($traceId -replace '[^0-9A-Za-z\-_]', '_')
-    $path = Join-Path $OutputDir ($safe + '.json')
-    $path = Resolve-ToolPath $path
+    $path = Resolve-ToolPath (Join-Path $OutputDir ($safe + '.json'))
     $bytes = [Text.Encoding]::UTF8.GetBytes($json)
     while ($true) {
         try { $file = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write); break }

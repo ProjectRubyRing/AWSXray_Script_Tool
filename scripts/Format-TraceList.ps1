@@ -29,6 +29,8 @@ $inputWasExplicit = $PSBoundParameters.ContainsKey('InputPath')
 $root = Get-ToolRoot
 $cfg = Get-ToolConfig
 if (-not $Region) { $Region = [string]$cfg.Region }
+$Region = $Region.Trim()
+if ($Region -notmatch '^[a-z]{2}(?:-[a-z]+)+-\d+$') { throw "AWS リージョン名が不正です: $Region" }
 if (-not $InputPath) { $InputPath = Join-Path (Join-Path $root 'input') 'tracelist' }
 if (-not $OutputPath) { $OutputPath = Join-Path (Join-Path $root 'output') ('XRay_TraceList_{0:yyyyMMdd_HHmmss_fff}.xlsx' -f (Get-Date)) }
 $OutputPath = Resolve-ToolPath $OutputPath
@@ -38,10 +40,24 @@ $IdRegex = '1-[0-9a-fA-F]{8}-[0-9a-fA-F]{24}'
 $StatusRegex = '^(OK|Error|Fault|Throttle|Throttled|Pending|Partial|正常|エラー|障害|エラー率|スロットル)$'
 $TimestampRegex = '\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}(:\d{2})?(\.\d+)?'
 $AgeRegex = '^\d+(\.\d+)?\s*(sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days|秒|分|時間|日)(\s*ago|前)?$'
-$TimeRegex = '^(\d+(\.\d+)?)\s*(ms|µs|μs|us|s)$'
+$TimeRegex = '^(?:<\s*)?(\d{1,3}(?:,\d{3})*|\d+)(\.\d+)?\s*(ms|µs|μs|us|s|sec|secs|min|mins)$'
 $MethodRegex = '^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|TRACE|CONNECT)$'
-$Ipv4Regex = '^\d{1,3}(\.\d{1,3}){3}$'
-$Ipv6Regex = '^[0-9a-fA-F:]+:[0-9a-fA-F:]+$'
+
+function Test-IpAddress {
+    # IPv4 / IPv6 を厳密に判定する。時刻表記 (20:50:35) や単一整数を IP と誤認しないようにする。
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $false }
+    $t = $Text.Trim()
+    if (-not ($t.Contains('.') -or $t.Contains(':'))) { return $false }
+    if ($t.Contains('.') -and ($t -notmatch '^\d{1,3}(\.\d{1,3}){3}$')) { return $false }
+    if ($t.Contains(':') -and -not $t.Contains('.')) {
+        # 時刻 (HH:MM:SS) はコロン区切り3要素のため、IPv6 はコロン3つ以上または '::' を必須にする
+        $colonCount = ($t.Length - $t.Replace(':', '').Length)
+        if ($colonCount -lt 3 -and -not $t.Contains('::')) { return $false }
+    }
+    $ip = $null
+    return [System.Net.IPAddress]::TryParse($t, [ref]$ip)
+}
 
 function Split-LineCells {
     param([string]$Line)
@@ -52,12 +68,17 @@ function Split-LineCells {
 
 function ConvertTo-Ms {
     param([string]$Text)
-    $m = [regex]::Match($Text.Trim(), $TimeRegex)
+    $m = [regex]::Match($Text.Trim(), $TimeRegex, 'IgnoreCase')
     if (-not $m.Success) { return $null }
-    $v = ConvertTo-Double $m.Groups[1].Value
+    $numStr = ($m.Groups[1].Value -replace ',', '') + $m.Groups[2].Value
+    $v = ConvertTo-Double $numStr
     if ($null -eq $v) { return $null }
-    switch ($m.Groups[3].Value) {
+    switch ($m.Groups[3].Value.ToLowerInvariant()) {
+        'min' { return $v * 60000.0 }
+        'mins' { return $v * 60000.0 }
         's' { return $v * 1000.0 }
+        'sec' { return $v * 1000.0 }
+        'secs' { return $v * 1000.0 }
         'ms' { return $v }
         default { return $v / 1000.0 }
     }
@@ -113,7 +134,7 @@ function ConvertTo-TraceEntry {
         if ($null -ne $ms -and $times.Count -lt 2) { $times.Add($ms); continue }
         if ($c -match '^[1-5]\d{2}$' -and $null -eq $e.Code) { $e.Code = [int]$c; continue }
         if ($c -match $MethodRegex -and -not $e.Method) { $e.Method = $c.ToUpperInvariant(); continue }
-        if (($c -match $Ipv4Regex -or $c -match $Ipv6Regex) -and -not $e.ClientIp) { $e.ClientIp = $c; continue }
+        if ((Test-IpAddress $c) -and -not $e.ClientIp) { $e.ClientIp = $c; continue }
         if ($c -match '^(https?://|/)' -and -not $e.Url) { $e.Url = $c; continue }
         $others.Add($c)
     }
@@ -146,7 +167,16 @@ function Read-TabularTraceEntries {
     try {
         $parser = [Microsoft.VisualBasic.FileIO.TextFieldParser]::new($reader)
         $parser.SetDelimiters($Delimiter)
-        $header = $parser.ReadFields()
+        # 先頭の空行をスキップして見出し行を取得する
+        $header = $null
+        while (-not $parser.EndOfData) {
+            $cand = $parser.ReadFields()
+            if ($null -ne $cand -and @($cand | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count -gt 0) {
+                $header = $cand
+                break
+            }
+        }
+        if ($null -eq $header) { throw "見出し行が見つかりません: $Source" }
         $fields = @($header | ForEach-Object { $TraceListHeaders[$_.Trim()] })
         if (@($fields | Where-Object { $_ -eq 'TraceId' }).Count -ne 1) {
             throw "Trace ID 列を1つ含む見出しが必要です: $Source"
@@ -161,11 +191,12 @@ function Read-TabularTraceEntries {
         $invalid = 0
         while (-not $parser.EndOfData) {
             $values = $parser.ReadFields()
+            if ($null -eq $values -or @($values | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count -eq 0) { continue }
             if ($values.Count -ne $header.Count) { $invalid++; continue }
             $e = ConvertTo-TraceEntry ([pscustomobject]@{ Source = $Source; Cells = @() })
             $other = New-Object 'System.Collections.Generic.List[string]'
             for ($i = 0; $i -lt $values.Count; $i++) {
-                $v = $values[$i]
+                $v = $values[$i].Trim()
                 if (-not $v) { continue }
                 switch ($fields[$i]) {
                     'TraceId' { if ($v -match ('^' + $IdRegex + '$')) { $e.TraceId = $v.ToLowerInvariant() } }
@@ -173,8 +204,14 @@ function Read-TabularTraceEntries {
                     'Method' { $e.Method = $v.ToUpperInvariant() }
                     'ResponseMs' { $e.ResponseMs = ConvertTo-Ms $v }
                     'DurationMs' { $e.DurationMs = ConvertTo-Ms $v }
-                    'ResponseMsNumber' { $e.ResponseMs = ConvertTo-Double $v }
-                    'DurationMsNumber' { $e.DurationMs = ConvertTo-Double $v }
+                    'ResponseMsNumber' {
+                        $num = ConvertTo-Double ($v -replace ',', '')
+                        if ($null -ne $num) { $e.ResponseMs = $num } else { $e.ResponseMs = ConvertTo-Ms $v }
+                    }
+                    'DurationMsNumber' {
+                        $num = ConvertTo-Double ($v -replace ',', '')
+                        if ($null -ne $num) { $e.DurationMs = $num } else { $e.DurationMs = ConvertTo-Ms $v }
+                    }
                     'Timestamp' {
                         $m = [regex]::Match($v, '^(.*?)\s*\((' + $TimestampRegex + '[^)]*)\)$')
                         if ($m.Success) {
@@ -273,7 +310,7 @@ Write-Host ("トレース: {0} 件 (重複除外 {1} 件)" -f $entries.Count, $d
 # ================================================================ 集計
 $groups = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
 foreach ($e in $entries) {
-    $key = '{0} {1}' -f $e.Method, (Get-UrlKey $e.Url)
+    $key = ('{0} {1}' -f $e.Method, (Get-UrlKey $e.Url)).Trim()
     if (-not $groups.ContainsKey($key)) { $groups[$key] = New-Object System.Collections.Generic.List[object] }
     $groups[$key].Add($e)
 }
@@ -313,15 +350,17 @@ try {
     $rows.Add(@('No', 'トレースID', 'ステータス', 'タイムスタンプ', '経過(Age)', 'メソッド', 'URL', 'レスポンスコード', 'レスポンスタイム[ms]', 'Duration[ms]', 'クライアントIP', 'その他', 'ソース'))
     $no = 1
     foreach ($e in $entries) {
-        $rows.Add(@($no, $e.TraceId, $e.Status, (ConvertTo-CellText $e.Timestamp), (ConvertTo-CellText $e.Age), $e.Method, (ConvertTo-CellText $e.Url),
-                $e.Code, $e.ResponseMs, $e.DurationMs, $e.ClientIp, (ConvertTo-CellText $e.Other), (ConvertTo-CellText $e.Source)))
+        $rows.Add(@($no, $e.TraceId, $e.Status, (ConvertTo-CellText $e.Timestamp -SingleLine), (ConvertTo-CellText $e.Age -SingleLine), $e.Method, (ConvertTo-CellText $e.Url -SingleLine),
+                $e.Code, $e.ResponseMs, $e.DurationMs, $e.ClientIp, (ConvertTo-CellText $e.Other -SingleLine), (ConvertTo-CellText $e.Source -SingleLine)))
         $no++
     }
     # 見出し行を除いて列の種類を判定する (数値列は数値のまま書き込み、並べ替え・集計できるようにする)
     $rng = Write-Rows -Ws $ws -Row 1 -Col 1 -Rows $rows -AsText -HeaderRows 1
     $last = $rows.Count
-    $ws.Range($ws.Cells.Item(2, 9), $ws.Cells.Item($last, 10)).NumberFormat = '#,##0.0'
+    $ws.Range($ws.Cells.Item(2, 9), $ws.Cells.Item($last, 10)).NumberFormat = '#,##0.0_)'
     $ws.Range($ws.Cells.Item(2, 8), $ws.Cells.Item($last, 8)).NumberFormat = '0'
+    $ws.Range($ws.Cells.Item(1, 9), $ws.Cells.Item(1, 10)).HorizontalAlignment = -4152
+    $ws.Range($ws.Cells.Item(1, 9), $ws.Cells.Item(1, 10)).IndentLevel = 1
     $lo = $ws.ListObjects.Add(1, $rng, [System.Reflection.Missing]::Value, 1)
     $lo.Name = 'TraceList'
     $lo.TableStyle = 'TableStyleMedium1'   # モノトーン (黒の見出し + 淡いグレーの縞)
@@ -338,17 +377,25 @@ try {
     $pairs = @(
         @('Fault', 'Fault'), @('障害', 'Fault'),
         @('Error', 'Error'), @('エラー', 'Error'),
-        @('Throttle', 'Throttle'), @('Throttled', 'Throttle'), @('スロットル', 'Throttle')
+        @('Throttle', 'Throttle'), @('Throttled', 'Throttle'), @('スロットル', 'Throttle'),
+        @('Pending', 'Pending'), @('Partial', 'Pending')
     )
     foreach ($p in $pairs) {
         [void](Add-XRayValueFormat -Range $statusRng -Value $p[0] -Fill $T.StatusFill[$p[1]] -FontColor $T.White -Bold)
     }
-    $statusRng.HorizontalAlignment = -4108
+    $ws.Range($ws.Cells.Item(1, 1), $ws.Cells.Item($last, 1)).HorizontalAlignment = -4108
+    $ws.Range($ws.Cells.Item(1, 3), $ws.Cells.Item($last, 3)).HorizontalAlignment = -4108
+    $ws.Range($ws.Cells.Item(1, 6), $ws.Cells.Item($last, 6)).HorizontalAlignment = -4108
     $codeRng = $ws.Range($ws.Cells.Item(2, 8), $ws.Cells.Item($last, 8))
     [void](Add-XRayValueFormat -Range $codeRng -Value 500 -Operator 7 -Fill $null -FontColor $T.StatusFill['Fault'] -Bold)   # 7 = xlGreaterEqual
-    $codeRng.HorizontalAlignment = -4108
+    $ws.Range($ws.Cells.Item(1, 8), $ws.Cells.Item($last, 8)).HorizontalAlignment = -4108
 
-    $w = @(6, 38, 11, 22, 12, 10, 60, 16, 20, 14, 18, 30, 28)
+    # 列幅を内容に合わせて自動調整 (長い URL やその他・ソース名が途中で切れないように)
+    $urlW = Get-XRayFitWidth (@('URL') + @($entries | ForEach-Object { $_.Url })) 30 110 3
+    $ipW = Get-XRayFitWidth (@('クライアントIP') + @($entries | ForEach-Object { $_.ClientIp })) 16 42 3
+    $otherW = Get-XRayFitWidth (@('その他') + @($entries | ForEach-Object { $_.Other })) 14 60 3
+    $srcW = Get-XRayFitWidth (@('ソース') + @($entries | ForEach-Object { $_.Source })) 18 48 3
+    $w = @(6, 38, 12, 22, 12, 10, $urlW, 18, 22, 15, $ipW, $otherW, $srcW)
     for ($c = 0; $c -lt $w.Count; $c++) { $ws.Columns.Item($c + 1).ColumnWidth = [double]$w[$c] }
     Set-XRaySheetView -Workbook $wb -Ws $ws -SplitRow 1
 
@@ -357,7 +404,12 @@ try {
     $ws2.Name = '集計'
     $rng2 = Write-Rows -Ws $ws2 -Row 1 -Col 1 -Rows $summaryRows -AsText -HeaderRows 1
     $n2 = $summaryRows.Count
-    if ($n2 -ge 2) { $ws2.Range($ws2.Cells.Item(2, 6), $ws2.Cells.Item($n2, 9)).NumberFormat = '#,##0.0' }
+    if ($n2 -ge 2) {
+        $ws2.Range($ws2.Cells.Item(2, 2), $ws2.Cells.Item($n2, 5)).NumberFormat = '#,##0_)'
+        $ws2.Range($ws2.Cells.Item(2, 6), $ws2.Cells.Item($n2, 9)).NumberFormat = '#,##0.0_)'
+        $ws2.Range($ws2.Cells.Item(1, 2), $ws2.Cells.Item(1, 9)).HorizontalAlignment = -4152
+        $ws2.Range($ws2.Cells.Item(1, 2), $ws2.Cells.Item(1, 9)).IndentLevel = 1
+    }
     $lo2 = $ws2.ListObjects.Add(1, $rng2, [System.Reflection.Missing]::Value, 1)
     $lo2.Name = 'TraceSummary'
     $lo2.TableStyle = 'TableStyleMedium1'
@@ -365,7 +417,8 @@ try {
         $errCols = $ws2.Range($ws2.Cells.Item(2, 3), $ws2.Cells.Item($n2, 5))
         [void](Add-XRayValueFormat -Range $errCols -Value 0 -Operator 5 -Fill $null -FontColor $T.StatusFill['Fault'] -Bold)   # 5 = xlGreater
     }
-    $w2 = @(70, 8, 8, 8, 10, 14, 10, 10, 10)
+    $keyW = Get-XRayFitWidth (@($summaryRows | ForEach-Object { $_[0] })) 36 110 3
+    $w2 = @($keyW, 10, 10, 10, 12, 16, 12, 12, 12)
     for ($c = 0; $c -lt $w2.Count; $c++) { $ws2.Columns.Item($c + 1).ColumnWidth = [double]$w2[$c] }
     Set-XRaySheetView -Workbook $wb -Ws $ws2 -SplitRow 1
 

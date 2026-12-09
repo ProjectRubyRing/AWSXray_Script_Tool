@@ -89,6 +89,12 @@ It '逆転した時刻と非有限値を時間集計に含めない' {
     Assert-Equal $null (ConvertTo-Double 'NaN')
     Assert-Equal $null (ConvertTo-Double 'Infinity')
 }
+It 'parent_id が循環参照していてもクラッシュせず全ノードを出力する' {
+    $j = '{"Segments":[{"Document":{"id":"a","parent_id":"b","name":"svc-a","start_time":10,"end_time":11}},{"Document":{"id":"b","parent_id":"a","name":"svc-b","start_time":10.1,"end_time":10.9}}]}'
+    $m = Get-Model $j
+    Assert-Equal 2 $m.Nodes.Count 'cyclic nodes'
+    Assert-Equal 1 $m.Roots.Count 'broken cycle root'
+}
 
 Write-Host '分類 (Java / DB クエリ / DB 借り受け / DB 初期接続)'
 $syn = Get-Model ([IO.File]::ReadAllText((Join-Root 'samples\sample_trace_java_db_synthetic.json')))
@@ -140,10 +146,35 @@ It 'DB の文脈が無い connect は初期接続にしない (例: 名前だけ
     Assert-Equal 'App' (Get-Node $m 's1').Category 'plain connect'
 }
 
-It 'HTTP クライアントの getConnection を DB 借り受けと誤認しない' {
-    $m = Get-Model (New-Doc @(@{ id = 's1'; name = 'ApacheHttpClient.getConnection'; namespace = 'remote'; start_time = 1000.1; end_time = 1000.2 }))
+It 'HTTP クライアントや HTTP コネクションプールの getConnection を DB 借り受けと誤認しない' {
+    $m = Get-Model (New-Doc @(
+            @{ id = 's1'; name = 'ApacheHttpClient.getConnection'; namespace = 'remote'; start_time = 1000.1; end_time = 1000.2 },
+            @{ id = 's2'; name = 'HttpConnectionPool.getConnection'; start_time = 1000.2; end_time = 1000.3 },
+            @{ id = 's3'; name = 'PoolingHttpClientConnectionManager.getConnection'; namespace = 'remote'; start_time = 1000.3; end_time = 1000.4 }
+        ))
     Assert-Equal 'Remote' (Get-Node $m 's1').Category
+    Assert-Equal 'App' (Get-Node $m 's2').Category
+    Assert-Equal 'Remote' (Get-Node $m 's3').Category
     Assert-Equal 0 $m.Analysis.DbEvents.Count
+}
+It 'DB借り受けの孫ノードに初期接続がある場合も「借り受け中に初期接続が発生」と判定する' {
+    $m = Get-Model (New-Doc @(
+            @{
+                id = 'b1'; name = 'HikariDataSource.getConnection'; start_time = 1000.1; end_time = 1000.2
+                subsegments = @(
+                    @{
+                        id = 'mid'; name = 'PoolHelper.prepare'; start_time = 1000.11; end_time = 1000.19
+                        subsegments = @(
+                            @{ id = 'c1'; name = 'Driver.connect'; start_time = 1000.12; end_time = 1000.18 }
+                        )
+                    }
+                )
+            }
+        ))
+    Assert-Equal 'DbBorrow' (Get-Node $m 'b1').Category 'borrow'
+    Assert-Equal 'DbConnect' (Get-Node $m 'c1').Category 'grandchild connect'
+    Assert-True ((Get-Node $m 'b1').Note -like '*初期接続*') 'grandchild connect note'
+    Assert-Equal $false (Get-Node $m 'b1').SlowBorrow 'not slow borrow estimate'
 }
 
 Write-Host '自己時間 / バケット'
@@ -184,10 +215,18 @@ It 'OK で例外なしのノードはエラー一覧に出さない / OK でも�
     Assert-Equal 1 $rows.Count 'ex rows'
     Assert-Equal 'run' $rows[0].Stack 'stack without path'
 }
-It 'シート名: 予約名 History と 31 文字超を回避' {
+It 'シート名: 予約名 History と 31 文字超と制御文字を回避' {
     $used = New-Object 'System.Collections.Generic.HashSet[string]'
     Assert-Equal 'History_' (ConvertTo-SafeSheetName -Name 'history' -Used $used) 'history'
     Assert-Equal 31 (ConvertTo-SafeSheetName -Name ('x' * 40) -Used $used).Length 'len'
+    Assert-Equal 'a_b' (ConvertTo-SafeSheetName -Name ("a`nb") -Used $used) 'ctrl char'
+}
+It '詳細属性はキー昇順に展開され、SingleLine 指定で改行がスペースになる' {
+    $m = Get-Model (New-Doc @(@{ id = 's1'; name = "q`n1"; start_time = 1000.1; end_time = 1000.2; annotations = @{ z = 1; a = 2 } }))
+    $rows = @(Get-NodeDetailRows (Get-Node $m 's1'))
+    Assert-Equal 'annotations.a' $rows[0][0] 'sorted first key'
+    Assert-Equal 'annotations.z' $rows[1][0] 'sorted second key'
+    Assert-Equal 'SELECT 1 FROM t' (ConvertTo-CellText "SELECT 1`r`nFROM`tt" -SingleLine) 'single line'
 }
 It 'ミリ秒表記はロケールに依存しない' {
     $old = [Threading.Thread]::CurrentThread.CurrentCulture
@@ -215,6 +254,25 @@ It 'Write-Rows: 数値だけの列は数値のまま、混在列は文字列に�
 $outDir = Join-Path ([IO.Path]::GetTempPath()) ('xray_test_' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $outDir | Out-Null
 try {
+    It 'Pending のみのトレースをエラーなく出力でき、ステータス色が正しく設定される' {
+        $m = Get-Model '{"Id":"1-pending","Segments":[{"Document":{"id":"p1","name":"pending-svc","start_time":1000.0,"in_progress":true}}]}'
+        $models = New-Object System.Collections.Generic.List[object]
+        $models.Add([pscustomobject]@{ SheetBase = 'pending'; Model = $m })
+        $xl = New-Object XRayMock.Application
+        $wb = Export-XRayTraceWorkbook -Excel $xl -Models $models -OutputPath (Join-Path $outDir 'pending.json') -Buckets 40 *>&1 | Where-Object { $_ -is [XRayMock.Workbook] } | Select-Object -First 1
+        $ws = $wb.Worksheets.Item('pending')
+        $theme = Get-XRayTheme
+        Assert-Equal $theme.StatusFill['Pending'] $ws.Tab.ColorValue 'pending tab color'
+    }
+    It '長い詳細属性キーがあっても自己[ms]列(H列)が極端に広がらない' {
+        $m = Get-Model (New-Doc @(@{ id = 's1'; name = 'svc'; start_time = 1000.1; end_time = 1000.2; metadata = @{ default = @{ ('very_long_metadata_key_' + ('x' * 60)) = 'val' } } }))
+        $models = New-Object System.Collections.Generic.List[object]
+        $models.Add([pscustomobject]@{ SheetBase = 'longkey'; Model = $m })
+        $xl = New-Object XRayMock.Application
+        $wb = Export-XRayTraceWorkbook -Excel $xl -Models $models -OutputPath (Join-Path $outDir 'longkey.json') -Buckets 40 *>&1 | Where-Object { $_ -is [XRayMock.Workbook] } | Select-Object -First 1
+        $ws = $wb.Worksheets.Item('longkey')
+        Assert-True ($ws.ColWidths[8] -le 18.0) ("H col width {0} > 18" -f $ws.ColWidths[8])
+    }
     It 'ConvertTo-XRayExcel.ps1 をサンプルで最後まで実行できる' {
         $inDir = Join-Root 'samples'
         $out = Join-Path $outDir 'trace.json'
@@ -227,14 +285,36 @@ try {
     It 'Format-TraceList.ps1 をサンプルで最後まで実行できる' {
         $out = Join-Path $outDir 'list.json'
         & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Root 'samples') -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } | Out-Null
+        $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
         Assert-True ([IO.File]::ReadAllText($out).Contains('TableStyleMedium1')) 'monotone table'
+        # 長い URL に合わせて URL 列(Col 7)が 60 より広く自動調整されること
+        Assert-True ($j.sheets[0].colWidths.'7' -ge 68) ("url col width {0}" -f $j.sheets[0].colWidths.'7')
     }
-    It 'CSV は引用符付き URL・列順の変更・欠落値を正しく扱う' {
+    It 'Format-TraceList.ps1 で時刻(20:50:35)をIPv6と誤認せず、カンマ付き時間や分を解析できる' {
+        $txt = Join-Path $outDir 'edge_list.txt'
+        $out = Join-Path $outDir 'edge_list.json'
+        [IO.File]::WriteAllLines($txt, @(
+            "1-67571503-00112233445566778899aab1`tOK`t3 min ago`t20:50:35`t200`t1,250 ms`t1.5 min`tGET`thttps://example.com/a`t2001:db8::1",
+            "1-67571503-00112233445566778899aab2`tOK`t20:50:36`t200`t< 1 ms`t2.5 s`tGET`thttps://example.com/b"
+        ))
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $txt -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } | Out-Null
+        $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
+        $cells = $j.sheets[0].cells
+        Assert-Equal 1250 ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 9 }).v 'comma ms'
+        Assert-Equal 90000 ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 10 }).v 'min to ms'
+        Assert-Equal '2001:db8::1' ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 11 }).v 'real ipv6'
+        Assert-Equal 1 ($cells | Where-Object { $_.r -eq 3 -and $_.c -eq 9 }).v '< 1 ms'
+        Assert-Equal '' ($cells | Where-Object { $_.r -eq 3 -and $_.c -eq 11 }).v 'time not misclassified as ipv6'
+    }
+    It 'CSV は先頭/途中の空行・引用符付き URL・列順の変更・欠落値を正しく扱う' {
         $csv = Join-Path $outDir 'input.csv'
         $lines = @(
+            '',
             'Duration,Trace ID,URL address,Response time,HTTP method,Response code,Trace status',
             '2 s,1-67571503-00112233445566778899aabe,"https://example.com/Orders?q=a,b",14 ms,GET,503,Fault',
-            '3 s,1-67571503-00112233445566778899aabf,https://example.com/orders,,GET,200,OK'
+            '',
+            '3 s,1-67571503-00112233445566778899aabf,https://example.com/orders,,GET,200,OK',
+            ''
         )
         [IO.File]::WriteAllLines($csv, $lines)
         $out = Join-Path $outDir 'csv.json'
@@ -276,20 +356,21 @@ try {
         Assert-True $threw 'existing path rejected'
         Assert-Equal 'keep' ([IO.File]::ReadAllText($out))
     }
-    It 'クリップボードから同じトレースを再保存しても前回の JSON を残す' {
+    It 'クリップボードから同じトレースを再保存しても前回の JSON を残し、先頭の角括弧ラベルも除去できる' {
         $stash = Join-Path $outDir 'clipboard'
         [void][IO.Directory]::CreateDirectory($stash)
         $id = '1-67571503-00112233445566778899aabe'
         $dest = Join-Path $stash ($id + '.json')
         [IO.File]::WriteAllText($dest, 'original')
-        function Get-Clipboard { param([switch]$Raw) '{"trace_id":"1-67571503-00112233445566778899aabe","id":"a","start_time":1,"end_time":2}' }
+        function Get-Clipboard { param([switch]$Raw) 'Raw data [JSON] {"trace_id":"1-67571503-00112233445566778899aabe","id":"a","start_time":1,"end_time":2} Copied!' }
         & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -OutputDir $stash -Once
         Assert-Equal 0 $LASTEXITCODE
         Assert-Equal 'original' ([IO.File]::ReadAllText($dest))
         Assert-Equal 2 @(Get-ChildItem -LiteralPath $stash -Filter '*.json').Count
     }
-    It '正常なガイドを復元でき、破損 Base64 では既存ファイルを保持する' {
+    It '正常なガイドを復元でき、破損 Base64 では既存ファイルを保持し、相対パスでも動作する' {
         $restore = Join-Root 'scripts\Restore-XlsxFromBase64.ps1'
+        $encode = Join-Root 'scripts\Encode-XlsxToBase64.ps1'
         $orig = Join-Root 'XRay_Guide.xlsx'
         $out = Join-Path $outDir 'restored.xlsx'
         $base64 = Join-Root 'XRay_Guide.xlsx.base64.txt'
@@ -305,8 +386,12 @@ try {
         & $restore -InputPath $bad -OutputPath $out -Force
         Assert-Equal 3 $LASTEXITCODE 'invalid ZIP exit status'
         Assert-Equal $hash (Get-FileHash -LiteralPath $out).Hash
-        & $restore -InputPath $base64 -OutputPath $out -Force
-        Assert-Equal $hash (Get-FileHash -LiteralPath $out).Hash
+        Push-Location $outDir
+        try {
+            & $encode -InputPath 'restored.xlsx' -OutputPath 'sub\reencoded.b64.txt' | Out-Null
+            & $restore -InputPath 'sub\reencoded.b64.txt' -OutputPath 'sub\restored2.xlsx' -Force | Out-Null
+            Assert-Equal $hash (Get-FileHash -LiteralPath (Join-Path $outDir 'sub\restored2.xlsx')).Hash 'relative encode/restore'
+        } finally { Pop-Location }
     }
     It '名前・注記・URL/SQL の列幅が内容 (長い DB エンドポイント・注記) を収める' {
         $models = New-Object System.Collections.Generic.List[object]

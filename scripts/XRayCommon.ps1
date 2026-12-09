@@ -18,7 +18,7 @@ function Get-ToolConfig {
 # ---------------------------------------------------------------- JSON
 function Resolve-ToolPath {
     # 相対パスを PowerShell のカレントフォルダ基準の絶対パスにする。
-    # Excel の SaveAs は相対パスを Excel 側のカレント (通常はドキュメント) 基準で解釈するため、必ず絶対パスで渡す。
+    # Excel の SaveAs や .NET の [IO.File] は PowerShell のカレントと異なるディレクトリを基準にするため、必ず絶対パスで渡す。
     param([Parameter(Mandatory)][string]$Path)
     return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
 }
@@ -64,7 +64,19 @@ function Test-Truthy {
 function ConvertTo-Double {
     param($Value)
     if ($null -eq $Value) { return $null }
-    if ($Value -is [bool] -or ($Value -is [string] -and [string]::IsNullOrWhiteSpace($Value))) { return $null }
+    if ($Value -is [bool]) { return $null }
+    if ($Value -is [string]) {
+        if ([string]::IsNullOrWhiteSpace($Value)) { return $null }
+        $parsed = 0.0
+        $ok = [double]::TryParse(
+            $Value.Trim(),
+            [System.Globalization.NumberStyles]::Float,
+            [System.Globalization.CultureInfo]::InvariantCulture,
+            [ref]$parsed
+        )
+        if (-not $ok -or [double]::IsNaN($parsed) -or [double]::IsInfinity($parsed)) { return $null }
+        return $parsed
+    }
     try {
         $number = [double]$Value
         if ([double]::IsNaN($number) -or [double]::IsInfinity($number)) { return $null }
@@ -91,6 +103,16 @@ function Get-TraceObjects {
 
     $addTrace = {
         param($t)
+        if ($t -isnot [System.Collections.IDictionary]) {
+            $result.Add([pscustomobject]@{
+                    TraceId       = ''
+                    Duration      = $null
+                    LimitExceeded = $null
+                    Docs          = (New-Object System.Collections.Generic.List[object])
+                    Error         = 'トレース要素が JSON オブジェクトではありません。'
+                })
+            return
+        }
         $docs = New-Object System.Collections.Generic.List[object]
         $parseError = $null
         try {
@@ -148,7 +170,9 @@ function New-XRayNode {
     $resp = Get-Val $http 'response'
     $httpStatus = $null
     $rawStatus = Get-Val $resp 'status'
-    if ($null -ne $rawStatus) { try { $httpStatus = [int]$rawStatus } catch { $httpStatus = $null } }
+    if ($null -ne $rawStatus -and $rawStatus -isnot [bool]) {
+        try { $httpStatus = [int]$rawStatus } catch { $httpStatus = $null }
+    }
 
     $fault = Test-Truthy (Get-Val $Doc 'fault')
     $err = Test-Truthy (Get-Val $Doc 'error')
@@ -186,30 +210,31 @@ function New-XRayNode {
     if (-not $parentId -and $null -ne $Parent) { $parentId = $Parent.Id }
 
     $node = [pscustomobject]@{
-        Id         = [string](Get-Val $Doc 'id')
-        ParentId   = $parentId
-        Name       = [string](Get-Val $Doc 'name')
-        Kind       = $Kind
-        Origin     = [string]$origin
-        Start      = ConvertTo-Double (Get-Val $Doc 'start_time')
-        End        = ConvertTo-Double (Get-Val $Doc 'end_time')
-        InProgress = (Test-Truthy (Get-Val $Doc 'in_progress'))
-        Status     = $status
-        Method     = [string](Get-Val $req 'method')
-        HttpStatus = $httpStatus
-        Resource   = [string]$resource
-        Doc        = $Doc
-        Children   = (New-Object System.Collections.Generic.List[object])
-        Parent     = $Parent
-        Depth      = 0
-        Row        = 0
-        Category   = $null
-        CategoryCode = 0
-        DurationMs = $null
-        SelfMs     = $null
+        Id            = [string](Get-Val $Doc 'id')
+        ParentId      = $parentId
+        Name          = [string](Get-Val $Doc 'name')
+        Kind          = $Kind
+        Origin        = [string]$origin
+        Start         = ConvertTo-Double (Get-Val $Doc 'start_time')
+        End           = ConvertTo-Double (Get-Val $Doc 'end_time')
+        InProgress    = (Test-Truthy (Get-Val $Doc 'in_progress'))
+        Status        = $status
+        Method        = [string](Get-Val $req 'method')
+        HttpStatus    = $httpStatus
+        Resource      = [string]$resource
+        Doc           = $Doc
+        Children      = (New-Object System.Collections.Generic.List[object])
+        Parent        = $Parent
+        Depth         = 0
+        Order         = $Nodes.Count
+        Row           = 0
+        Category      = $null
+        CategoryCode  = 0
+        DurationMs    = $null
+        SelfMs        = $null
         SelfIntervals = $null
-        Note       = ''
-        SlowBorrow = $false
+        Note          = ''
+        SlowBorrow    = $false
     }
     $Nodes.Add($node)
     foreach ($sub in @(Get-Val $Doc 'subsegments')) {
@@ -228,9 +253,20 @@ function Add-FlatNode {
     $Out.Add($Node)
     if ($Node.Children.Count -eq 0) { return }
     $kids = $Node.Children.ToArray()
-    # 子が 2 つ以上のときだけ並べ替える (Sort-Object の起動コストが大きいため)。開始時刻の無いノードは末尾へ
-    if ($kids.Count -gt 1) { $kids = @($kids | Sort-Object @{ Expression = { $null -eq $_.Start } }, Start) }
+    # 子が 2 つ以上のときだけ並べ替える (Sort-Object の起動コストが大きいため)。開始時刻の無いノードは末尾へ、同時刻は元の出現順を維持
+    if ($kids.Count -gt 1) { $kids = @($kids | Sort-Object @{ Expression = { $null -eq $_.Start } }, Start, Order) }
     foreach ($c in $kids) { Add-FlatNode -Node $c -Depth ($Depth + 1) -Out $Out -Visited $Visited }
+}
+
+function Test-IsAncestor {
+    param($CandidateAncestor, $Node)
+    $cur = $Node
+    $guard = New-Object 'System.Collections.Generic.HashSet[object]'
+    while ($null -ne $cur -and $guard.Add($cur)) {
+        if ([object]::ReferenceEquals($cur, $CandidateAncestor)) { return $true }
+        $cur = $cur.Parent
+    }
+    return $false
 }
 
 function New-XRayTraceModel {
@@ -249,19 +285,22 @@ function New-XRayTraceModel {
 
     $roots = New-Object System.Collections.Generic.List[object]
     foreach ($t in $tops) {
-        if ($t.ParentId -and $idMap.ContainsKey($t.ParentId) -and -not [object]::ReferenceEquals($idMap[$t.ParentId], $t)) {
+        if ($t.ParentId -and $idMap.ContainsKey($t.ParentId)) {
             $p = $idMap[$t.ParentId]
-            $t.Parent = $p
-            $p.Children.Add($t)
-        } else {
-            $roots.Add($t)
+            # 自己参照や循環参照 (A -> B -> A) を作らないよう祖先チェックを行う
+            if (-not (Test-IsAncestor -CandidateAncestor $t -Node $p)) {
+                $t.Parent = $p
+                $p.Children.Add($t)
+                continue
+            }
         }
+        $roots.Add($t)
     }
 
     $flat = New-Object System.Collections.Generic.List[object]
     $visited = New-Object 'System.Collections.Generic.HashSet[object]'
-    # 開始時刻の無いノードは末尾へ (Sort-Object は $null を先頭に並べるため)
-    foreach ($r in @($roots | Sort-Object @{ Expression = { $null -eq $_.Start } }, Start)) { Add-FlatNode -Node $r -Depth 0 -Out $flat -Visited $visited }
+    # 開始時刻の無いノードは末尾へ (Sort-Object は $null を先頭に並べるため)。同時刻は元の出現順を維持
+    foreach ($r in @($roots | Sort-Object @{ Expression = { $null -eq $_.Start } }, Start, Order)) { Add-FlatNode -Node $r -Depth 0 -Out $flat -Visited $visited }
     foreach ($n in $nodes) { if (-not $visited.Contains($n)) { Add-FlatNode -Node $n -Depth 0 -Out $flat -Visited $visited } }
 
     $timed = @($flat | Where-Object { $null -ne $_.Start -and ($null -eq $_.End -or $_.End -ge $_.Start) })
@@ -274,7 +313,7 @@ function New-XRayTraceModel {
     if ($null -ne $traceStart -and $null -ne $traceEnd) { $totalMs = ($traceEnd - $traceStart) * 1000.0 }
 
     $traceId = $TraceInfo.TraceId
-    if (-not $traceId) { $traceId = [string](Get-Val $TraceInfo.Docs[0] 'trace_id') }
+    if (-not $traceId -and $TraceInfo.Docs.Count -gt 0) { $traceId = [string](Get-Val $TraceInfo.Docs[0] 'trace_id') }
 
     return [pscustomobject]@{
         SourceName    = $SourceName
@@ -299,11 +338,11 @@ function ConvertTo-LocalTimeText {
 }
 
 function Add-FlatRows {
-    # 辞書/配列を「キーパス, 値」の行へ展開する
+    # 辞書/配列を「キーパス, 値」の行へ展開する (キーは昇順ソートして出力を決定的にする)
     param([string]$Prefix, $Value, $Rows)
     if ($Value -is [System.Collections.IDictionary]) {
         if ($Value.Count -eq 0) { $Rows.Add(@($Prefix, '{}')); return }
-        foreach ($k in $Value.Keys) {
+        foreach ($k in @($Value.Keys | Sort-Object { [string]$_ })) {
             $p = [string]$k
             if ($Prefix) { $p = "$Prefix.$k" }
             Add-FlatRows -Prefix $p -Value $Value[$k] -Rows $Rows
@@ -326,7 +365,7 @@ function Get-NodeDetailRows {
     param($Node)
     $skip = @('id', 'parent_id', 'name', 'start_time', 'end_time', 'subsegments', 'trace_id', 'type', 'cause')
     $rows = New-Object System.Collections.Generic.List[object]
-    foreach ($k in $Node.Doc.Keys) {
+    foreach ($k in @($Node.Doc.Keys | Sort-Object { [string]$_ })) {
         if ($skip -contains [string]$k) { continue }
         Add-FlatRows -Prefix ([string]$k) -Value $Node.Doc[$k] -Rows $rows
     }
@@ -357,7 +396,7 @@ function Get-NodeErrorRows {
             }
             $type = [string](Get-Val $ex 'type')
             if (-not $type) { $type = $Node.Status }
-            $message = [regex]::Replace([string](Get-Val $ex 'message'), '\s+', ' ')
+            $message = [regex]::Replace([string](Get-Val $ex 'message'), '\s+', ' ').Trim()
             $out.Add([pscustomobject]@{
                     Type    = $type
                     Message = $message
@@ -400,12 +439,35 @@ function Close-ExcelApplication {
 
 function ConvertTo-CellText {
     # 長すぎないよう / 制御文字を除去してセル用文字列にする (数式化は Write-Rows -AsText で防止)
-    param($Value)
+    # -SingleLine: 改行やタブを単一スペースに置換し、1行表示のセルで2行目以降が隠れるのを防ぐ
+    param($Value, [switch]$SingleLine)
     if ($null -eq $Value) { return '' }
     $s = [string]$Value
     $s = [regex]::Replace($s, '[\x00-\x08\x0B\x0C\x0E-\x1F]', '')
+    if ($SingleLine) { $s = [regex]::Replace($s, '[\r\n\t]+', ' ') }
     if ($s.Length -gt 32000) { $s = $s.Substring(0, 32000) + '...(truncated)' }
     return $s
+}
+
+function Get-XRayTextWidth {
+    # 表示幅の目安 (Excel の列幅の単位 = 半角 1 文字)。全角・日本語は 2、太字は少し広めに見積もる
+    param([string]$Text, [switch]$Bold)
+    if (-not $Text) { return 0.0 }
+    $w = 0.0
+    foreach ($ch in $Text.ToCharArray()) { if ([int]$ch -gt 0x7F) { $w += 2.0 } else { $w += 1.0 } }
+    if ($Bold) { $w *= 1.08 }
+    return $w
+}
+
+function Get-XRayFitWidth {
+    # 値の一覧から、切れずに読める列幅を決める (最小・最大でクランプ)
+    param($Texts, [double]$Min, [double]$Max, [double]$Pad = 2.5, [switch]$Bold)
+    $m = 0.0
+    foreach ($t in $Texts) { $w = Get-XRayTextWidth ([string]$t) -Bold:$Bold; if ($w -gt $m) { $m = $w } }
+    $w = [math]::Ceiling($m + $Pad)
+    if ($w -lt $Min) { $w = $Min }
+    if ($w -gt $Max) { $w = $Max }
+    return [double]$w
 }
 
 $script:GeneralFormat = $null
@@ -435,6 +497,7 @@ function Write-Rows {
     if ($list.Count -eq 0) { return $null }
     $maxC = 0
     foreach ($r in $list) { if ($r.Count -gt $maxC) { $maxC = $r.Count } }
+    if ($maxC -eq 0) { return $null }
     $arr = New-Object 'object[,]' $list.Count, $maxC
     for ($i = 0; $i -lt $list.Count; $i++) {
         $r = $list[$i]
@@ -517,6 +580,7 @@ function Get-XRayTheme {
             'Fault'    = (& $c 158 42 43)
             'Error'    = (& $c 180 105 31)
             'Throttle' = (& $c 141 122 30)
+            'Pending'  = (& $c 118 118 118)
         }
     }
 }
@@ -567,7 +631,7 @@ function Add-XRayValueFormat {
 
 function ConvertTo-SafeSheetName {
     param([string]$Name, $Used)
-    $n = ($Name -replace '[\\/\?\*\[\]:'']', '_').Trim()
+    $n = ($Name -replace '[\x00-\x1F\\/\?\*\[\]:'']', '_').Trim()
     $n = $n.Trim("'")
     if (-not $n) { $n = 'Sheet' }
     # "History" は Excel の予約名でシート名に使えない

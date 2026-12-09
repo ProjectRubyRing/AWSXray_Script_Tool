@@ -96,6 +96,32 @@ It 'parent_id が循環参照していてもクラッシュせず全ノードを
     Assert-Equal 1 $m.Roots.Count 'broken cycle root'
 }
 
+It '重複 ID と異なる trace_id を含むトレースを拒否する' {
+    foreach ($json in @(
+        '{"Segments":[{"Document":{"id":"a","start_time":1,"end_time":2}},{"Document":{"id":"a","start_time":1,"end_time":2}}]}',
+        '{"Id":"trace-a","Segments":[{"Document":{"id":"a","trace_id":"trace-b","start_time":1,"end_time":2}}]}'
+    )) {
+        $threw = $false
+        try { [void](Get-Model $json) } catch { $threw = $true }
+        Assert-True $threw 'ambiguous model rejected'
+    }
+}
+It '混在 JSON の不正要素および未取得トレースを黙って捨てない' {
+    $t = Get-TraceObjects (ConvertFrom-JsonText '[{"trace_id":"a","id":"a","start_time":1,"end_time":2},42,{"Traces":[],"UnprocessedTraceIds":["b"]}]')
+    Assert-Equal 3 $t.Count
+    Assert-Equal 2 @($t | Where-Object { $_.Error }).Count
+}
+It 'DB の子でも明示的 HTTP 呼び出しは Remote として扱う' {
+    $m = Get-Model (New-Doc @(@{ id = 'db'; name = 'query'; sql = @{ sanitized_query = 'SELECT 1' }; start_time = 1000.1; end_time = 1000.3; subsegments = @(@{ id = 'http'; name = 'connect'; start_time = 1000.1; end_time = 1000.2; http = @{ request = @{ method = 'GET'; url = 'https://example.com' } } }) }))
+    Assert-Equal 'Remote' (Get-Node $m 'http').Category
+}
+It '同一モデルを再解析した際に SlowBorrow が残らない' {
+    $m = Get-Model (New-Doc @(@{ id = 'borrow'; name = 'HikariDataSource.getConnection'; start_time = 1000.1; end_time = 1000.2 }))
+    Assert-True (Get-Node $m 'borrow').SlowBorrow 'initial slow'
+    [void](Invoke-XRayTraceAnalysis -Model $m -SlowBorrowMs 1000)
+    Assert-Equal 0 $m.Analysis.SlowBorrows
+}
+
 Write-Host '分類 (Java / DB クエリ / DB 借り受け / DB 初期接続)'
 $syn = Get-Model ([IO.File]::ReadAllText((Join-Root 'samples\sample_trace_java_db_synthetic.json')))
 It 'getConnection は DB借り受け、その中の Driver.connect は DB初期接続' {
@@ -326,6 +352,31 @@ try {
         Assert-Equal 2000 ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 10 }).v 'duration ms'
         Assert-Equal $null ($cells | Where-Object { $_.r -eq 3 -and $_.c -eq 9 }).v 'missing response ms'
         Assert-Equal 2 @($j.sheets[1].cells | Where-Object { $_.r -gt 1 -and $_.c -eq 1 -and $_.v }).Count 'case-sensitive URL groups'
+    }
+    It '未知列と不正時間を保持し、有効応答件数を集計する' {
+        $csv = Join-Path $outDir 'invalid-time.csv'
+        $out = Join-Path $outDir 'invalid-time.json'
+        [IO.File]::WriteAllLines($csv, @(
+            'Trace ID,Custom,Response time [ms],Duration [ms],HTTP method,URL',
+            '1-67571503-00112233445566778899aabe,keep,-10,20,GET,https://example.com/',
+            '1-67571503-00112233445566778899aabf,keep,10,20,GET,https://example.com/'
+        ))
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $out -ExcelFactory { New-Object XRayMock.Application }
+        Assert-Equal 3 $LASTEXITCODE
+        $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
+        Assert-Equal $null ($j.sheets[0].cells | Where-Object { $_.r -eq 2 -and $_.c -eq 9 }).v
+        Assert-Equal 20 ($j.sheets[0].cells | Where-Object { $_.r -eq 2 -and $_.c -eq 10 }).v
+        Assert-Equal 1 ($j.sheets[1].cells | Where-Object { $_.r -eq 2 -and $_.c -eq 10 }).v
+        Assert-True (($j.sheets[0].cells | Where-Object { $_.r -eq 2 -and $_.c -eq 12 }).v -match 'keep') 'unknown column retained'
+    }
+    It 'Base64 エンコードで入力ファイル自身を破壊しない' {
+        $src = Join-Path $outDir 'same-path.xlsx'
+        [IO.File]::WriteAllText($src, 'original')
+        $threw = $false
+        try { & (Join-Root 'scripts\Encode-XlsxToBase64.ps1') -InputPath $src -OutputPath $src -Force }
+        catch { $threw = $true }
+        Assert-True $threw 'same path rejected'
+        Assert-Equal 'original' ([IO.File]::ReadAllText($src))
     }
     It 'ヘッダーなしの複数行形式では URL 内のトレースIDで行を分割しない' {
         $input = Join-Path $outDir 'multiline.txt'

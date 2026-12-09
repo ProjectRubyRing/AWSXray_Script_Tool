@@ -60,6 +60,7 @@ function Save-ClipboardJson {
             foreach ($trace in $t) {
                 if ($trace.Error) { throw $trace.Error }
                 if ($trace.Docs.Count -eq 0) { throw 'セグメントが含まれていません。' }
+                [void](New-XRayTraceModel -TraceInfo $trace)
             }
             $json = $cand
             $traces = $t
@@ -88,8 +89,12 @@ function Save-ClipboardJson {
             $path = Resolve-ToolPath (Join-Path $OutputDir ("${safe}_$suffix.json"))
         }
     }
-    try { $file.Write($bytes, 0, $bytes.Length) }
-    finally { $file.Dispose() }
+    $written = $false
+    try { $file.Write($bytes, 0, $bytes.Length); $file.Flush(); $written = $true }
+    finally {
+        $file.Dispose()
+        if (-not $written) { [IO.File]::Delete($path) }
+    }
     Write-Host ("  保存しました: {0}" -f $path) -ForegroundColor Green
     return $true
 }

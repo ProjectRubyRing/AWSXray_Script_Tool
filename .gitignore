@@ -1,0 +1,5 @@
+# Local X-Ray data may contain URLs, SQL, IP addresses and other sensitive data.
+/input/
+/output/
+*.tmp
+*.bak

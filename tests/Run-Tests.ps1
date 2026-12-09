@@ -286,6 +286,26 @@ It 'ミリ秒表記はロケールに依存しない' {
         Assert-Equal '12.5ms' (Format-XRayMs 12.5) 'ms'
     } finally { [Threading.Thread]::CurrentThread.CurrentCulture = $old }
 }
+It 'テキスト読み込み: UTF-8 (BOM 有無)・UTF-16 はそのまま、Shift_JIS は文字化けさせずに読む' {
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ('xray_enc_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    try {
+        $text = "トレース ID`t状態`r`n1-00000000-000000000000000000000000`t障害"
+        $sjis = [Text.Encoding]::GetEncoding(932)
+        $cases = @(
+            @{ Name = 'utf8.txt'; Bytes = (New-Object Text.UTF8Encoding($false)).GetBytes($text) },
+            @{ Name = 'utf8bom.txt'; Bytes = ([byte[]](0xEF, 0xBB, 0xBF) + (New-Object Text.UTF8Encoding($false)).GetBytes($text)) },
+            @{ Name = 'utf16.txt'; Bytes = ([byte[]](0xFF, 0xFE) + [Text.Encoding]::Unicode.GetBytes($text)) },
+            @{ Name = 'sjis.txt'; Bytes = $sjis.GetBytes($text) }
+        )
+        foreach ($c in $cases) {
+            $p = Join-Path $dir $c.Name
+            [IO.File]::WriteAllBytes($p, [byte[]]$c.Bytes)
+            $read = Read-ToolTextFile -Path $p -Fallback $sjis -WarningAction SilentlyContinue
+            Assert-Equal $text $read $c.Name
+        }
+    } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
 It '相対パスを絶対パスにする (Excel の SaveAs 用)' {
     Assert-True ([IO.Path]::IsPathRooted((Resolve-ToolPath 'out.xlsx'))) 'rooted'
 }

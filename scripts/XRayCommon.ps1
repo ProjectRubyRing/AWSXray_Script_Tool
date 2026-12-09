@@ -23,6 +23,30 @@ function Resolve-ToolPath {
     return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
 }
 
+function Get-ToolAnsiEncoding {
+    # Windows の「ANSI」文字コード (日本語 Windows では CP932 / Shift_JIS)
+    if ($PSVersionTable.PSEdition -eq 'Desktop') { return [System.Text.Encoding]::Default }
+    try { return [System.Text.Encoding]::GetEncoding([System.Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage) }
+    catch { return [System.Text.Encoding]::GetEncoding(932) }
+}
+
+function Read-ToolTextFile {
+    # テキストファイルを読む。BOM があればその文字コード、無ければ UTF-8 として厳密に読み、
+    # UTF-8 として不正なバイト列なら ANSI (メモ帳の「ANSI」保存。日本語 Windows では Shift_JIS) として読み直す。
+    # ([IO.File]::ReadAllText(path, UTF8) は不正なバイトを黙って U+FFFD に置き換え、日本語の見出しや値が文字化けする)
+    param([Parameter(Mandatory)][string]$Path, [System.Text.Encoding]$Fallback)
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    $n = $bytes.Length
+    if ($n -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { return [System.Text.Encoding]::UTF8.GetString($bytes, 3, $n - 3) }
+    if ($n -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) { return [System.Text.Encoding]::Unicode.GetString($bytes, 2, $n - 2) }
+    if ($n -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) { return [System.Text.Encoding]::BigEndianUnicode.GetString($bytes, 2, $n - 2) }
+    $strict = New-Object System.Text.UTF8Encoding($false, $true)
+    try { return $strict.GetString($bytes) } catch { Write-Verbose $_.Exception.Message }
+    if ($null -eq $Fallback) { $Fallback = Get-ToolAnsiEncoding }
+    Write-Warning ('{0} は UTF-8 ではないため {1} として読み込みました。文字化けする場合は UTF-8 で保存し直してください。' -f $Path, $Fallback.WebName)
+    return $Fallback.GetString($bytes)
+}
+
 $script:JsonParserKind = $null
 $script:XRayJsonReaderSource = @'
 using System;

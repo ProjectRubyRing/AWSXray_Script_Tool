@@ -56,7 +56,7 @@ $models = New-Object System.Collections.Generic.List[object]
 $failed = New-Object System.Collections.Generic.List[string]
 foreach ($f in $files) {
     try {
-        $text = [System.IO.File]::ReadAllText($f.FullName, [System.Text.Encoding]::UTF8)
+        $text = Read-ToolTextFile -Path $f.FullName
         $parsed = ConvertFrom-JsonText $text
         $traces = Get-TraceObjects $parsed
         $idx = 1

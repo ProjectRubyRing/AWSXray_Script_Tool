@@ -9,7 +9,8 @@
 param(
     [string]$InputPath,
     [string]$OutputPath,
-    [int]$LineLength = 76
+    [int]$LineLength = 76,
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,6 +19,8 @@ if (-not $InputPath) { $InputPath = Join-Path $root 'XRay_Guide.xlsx' }
 $InputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InputPath)
 if (-not $OutputPath) { $OutputPath = $InputPath + '.base64.txt' }
 $OutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
+if ([string]::Equals($InputPath, $OutputPath, [StringComparison]::OrdinalIgnoreCase)) { throw '入力と出力に同じパスは指定できません。' }
+if (-not $Force -and (Test-Path -LiteralPath $OutputPath)) { throw '既存出力を上書きする場合は -Force を指定してください。' }
 if (-not (Test-Path -LiteralPath $InputPath -PathType Leaf)) { throw "入力ファイルがありません: $InputPath" }
 if ($LineLength -lt 4) { throw 'LineLength は4以上にしてください。' }
 $LineLength = $LineLength - ($LineLength % 4)
@@ -31,6 +34,12 @@ $sb = New-Object System.Text.StringBuilder
 for ($i = 0; $i -lt $b64.Length; $i += $LineLength) {
     [void]$sb.Append($b64.Substring($i, [Math]::Min($LineLength, $b64.Length - $i))).Append("`r`n")
 }
-[System.IO.File]::WriteAllText($OutputPath, $sb.ToString(), (New-Object System.Text.UTF8Encoding $false))
+$tmp = Join-Path $outDir ('.xray-' + [guid]::NewGuid().ToString('N') + '.tmp')
+try {
+    [IO.File]::WriteAllText($tmp, $sb.ToString(), (New-Object System.Text.UTF8Encoding $false))
+    if ($Force -and [IO.File]::Exists($OutputPath)) {
+        [IO.File]::Replace($tmp, $OutputPath, [System.Management.Automation.Language.NullString]::Value)
+    } else { [IO.File]::Move($tmp, $OutputPath) }
+} finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
 Write-Host ("作成しました: {0}" -f $OutputPath) -ForegroundColor Green
 Write-Host ("元ファイル SHA256: {0}" -f (Get-FileHash -LiteralPath $InputPath -Algorithm SHA256).Hash)

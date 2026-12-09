@@ -356,6 +356,15 @@ try {
         $titleCells = @($jo.sheets[1].cells | Where-Object { $_.c -eq 2 -and $_.v -like '名前 (親子関係を*' })
         Assert-True ($titleCells.Count -ge 1) 'timeline name header'
     }
+    It '.bat は CRLF 改行 (LF だけだと cmd.exe が行を誤認することがある)' {
+        foreach ($bat in @(Get-ChildItem -LiteralPath $root -Filter '*.bat' -File)) {
+            $b = [IO.File]::ReadAllBytes($bat.FullName)
+            for ($i = 0; $i -lt $b.Length; $i++) {
+                if ($b[$i] -eq 10 -and ($i -eq 0 -or $b[$i - 1] -ne 13)) { throw ('{0}: LF without CR at byte {1}' -f $bat.Name, $i) }
+            }
+            Assert-True ($b.Length -gt 0 -and $b[$b.Length - 1] -eq 10) ('{0} ends with a newline' -f $bat.Name)
+        }
+    }
     It '取得直後 (input\json が無い) でも既定の入力フォルダを作って案内し、例外にしない' {
         $tool = Join-Path $outDir 'freshclone'
         New-Item -ItemType Directory -Path $tool | Out-Null

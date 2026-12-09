@@ -68,6 +68,14 @@ It 'Raw data (Document が文字列) を読み込める' {
     Assert-Equal 9 $m.Nodes.Count 'nodes'
     Assert-Equal 912.0 ([math]::Round($m.TotalMs, 3)) 'total'
 }
+It '壊れた Segment.Document の位置と理由をエラーに残す' {
+    $j = '{"Id":"1-a","Segments":[{"Id":"s1","Document":"{\"id\":\"s1\",\"start_time\":1,\"end_time\":2}"},{"Id":"s2","Document":"{\"id\":\"s2\",\"start_ti"}]}'
+    $t = Get-TraceObjects (ConvertFrom-JsonText $j)
+    Assert-True ($t[0].Error -like 'Segments`[1`] の解析に失敗しました: *') ("error: " + $t[0].Error)
+    Assert-True ($t[0].Error.Length -gt 'Segments[1] の解析に失敗しました: '.Length) 'has inner reason'
+    $t2 = Get-TraceObjects (ConvertFrom-JsonText '{"Segments":[{"Document":{"name":"noid"}}]}')
+    Assert-True ($t2[0].Error -like '*id がありません*') ("error: " + $t2[0].Error)
+}
 It '埋め込みサブセグメントの親IDを補う' {
     $m = Get-Model ([IO.File]::ReadAllText((Join-Root 'samples\sample_trace_ok_object_doc.json')))
     Assert-Equal '1111222233334444' (Get-Node $m '1111222233335551').ParentId 'parent id'

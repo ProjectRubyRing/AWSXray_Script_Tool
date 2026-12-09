@@ -161,16 +161,20 @@ function Get-TraceObjects {
         }
         $docs = New-Object System.Collections.Generic.List[object]
         $parseError = $null
+        $segIndex = 0
         try {
             foreach ($seg in @(Get-Val $t 'Segments')) {
                 if ($seg -isnot [System.Collections.IDictionary]) { throw 'Segment が JSON オブジェクトではありません。' }
                 if ($seg.ContainsKey('Document')) { $d = Get-Val $seg 'Document' } else { $d = $seg }
                 if ($d -is [string]) { $d = ConvertFrom-JsonText $d }
-                if ($d -is [System.Collections.IDictionary] -and -not [string]::IsNullOrWhiteSpace([string](Get-Val $d 'id'))) { $docs.Add($d) }
-                else { throw 'Segment.Document が JSON オブジェクトではありません。' }
+                if ($d -isnot [System.Collections.IDictionary]) { throw 'Segment.Document が JSON オブジェクトではありません。' }
+                if ([string]::IsNullOrWhiteSpace([string](Get-Val $d 'id'))) { throw 'Segment.Document に id がありません。' }
+                $docs.Add($d)
+                $segIndex++
             }
         } catch {
-            $parseError = 'Segment.Document の解析に失敗しました。'
+            # どのセグメントで何が起きたかを残す (例: Raw data のコピーが途中で切れて Document の JSON が壊れている)
+            $parseError = ('Segments[{0}] の解析に失敗しました: {1}' -f $segIndex, $_.Exception.Message)
             $docs.Clear()
         }
         $result.Add([pscustomobject]@{

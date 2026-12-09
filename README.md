@@ -9,6 +9,7 @@ AWS CLI / AWS SDK が使えず、**AWSマネジメントコンソールの閲覧
 - **CloudWatch Logs へのトレース出力・Transaction Search は不要**です
 - **AWS 側の設定変更は一切行いません**
 - **動作環境**: Windows 11 / Windows PowerShell 5.1（標準搭載）/ Microsoft Excel（デスクトップ版）
+  - PowerShell 7 でも動作します（JSON の読み込みは `ConvertFrom-Json` に自動で切り替わります）
 - **実行ポリシーの考慮不要**: 各 `.bat` ファイルが `-ExecutionPolicy Bypass` をそのプロセス限りで指定して PowerShell を起動するため、PC のシステム設定変更や署名対応は不要です
 
 ---
@@ -20,7 +21,7 @@ AWSXray_Script_Tool/
 ├── README.md                          # この説明書
 ├── XRay_Guide.xlsx                    # 使い方・フィルタ式・調査観点をまとめたガイドExcel
 ├── XRay_Guide.xlsx.base64.txt         # 上記ガイドExcelのBase64テキスト版（持ち込み・配布用）
-├── config.psd1                        # 設定ファイル（既定リージョン・タイムライン列数）
+├── config.psd1                        # 設定ファイル（既定リージョン・タイムライン列数・遅い借り受けのしきい値）
 │
 ├── 1_SaveRawJsonFromClipboard.bat     # [起動用] クリップボードの Raw data JSON を保存
 ├── 2_ConvertJsonToExcel.bat           # [起動用] input\json\*.json を Excel に変換（1JSON=1シート）
@@ -33,16 +34,23 @@ AWSXray_Script_Tool/
 │   └── tracelist/                     # トレース一覧のコピペテキスト (*.txt / *.tsv / *.csv) を配置
 ├── output/                            # 生成された Excel ファイル (.xlsx) の出力先
 ├── samples/                           # 動作確認用サンプルデータ（JSON / トレース一覧テキスト）
+│   └── sample_trace_java_db_synthetic.json  # 合成サンプル: Java + DB プール借り受け・初期接続の表示確認用（実在のトレースではない）
 ├── docs/
 │   └── XRay_Filter_Expressions.md     # X-Ray コンソール用 フィルタ式リファレンス
 └── scripts/                           # PowerShell スクリプト本体（直接起動せず .bat から使用）
-    ├── XRayCommon.ps1
+    ├── XRayCommon.ps1                 # 共通関数（JSON 読み込み・トレースのモデル化・Excel 共通・テーマ）
+    ├── XRayAnalysis.ps1               # 処理の分類（Java / DB クエリ / DB 借り受け / DB 初期接続 など）と自己時間
+    ├── XRayTraceWorkbook.ps1          # トレース Excel のシート作成
     ├── Save-RawJsonFromClipboard.ps1
     ├── ConvertTo-XRayExcel.ps1
     ├── Format-TraceList.ps1
     ├── Build-GuideWorkbook.ps1
     ├── Encode-XlsxToBase64.ps1
     └── Restore-XlsxFromBase64.ps1
+tests/                                 # 自動テスト（Excel 不要。模擬 Excel で出力内容を検証）
+    ├── Run-Tests.ps1
+    ├── MockExcel.cs / MockExcel.ps1   # テスト・プレビュー用の Excel COM 模擬（本番では使わない）
+    └── render_mock_xlsx.py            # 模擬 Excel の記録から .xlsx を作るプレビュー用スクリプト（任意）
 ```
 
 ---
@@ -71,17 +79,42 @@ AWSXray_Script_Tool/
 ### 1. Raw data JSON → Excel 変換（`2_ConvertJsonToExcel.bat`）
 
 1つの JSON ファイルを 1 つのワークシートに出力し、先頭に全体の `Index` シートを作成します。
+配色はモノトーン（黒・グレー・白）が基調で、色は「処理の分類」と「異常ステータス」にだけ使います。
 
-各トレースシートは、X-Ray コンソールのトレース詳細画面に近い以下の4セクション構成です。
+各トレースシートは次の 6 セクションです。
 
-1. **■ トレース サマリ**  
-   トレースID、開始時刻（ローカル / UTC）、Duration[ms]（JSON値・セグメント算出値）、ステータス（Fault / Throttle / Error / OK）、セグメント数/サブセグメント数、ルート HTTP メソッド/URL/ステータス、関与サービス、`LimitExceeded`
-2. **■ セグメント タイムライン（Segments timeline 相当）**  
-   セグメント・サブセグメントを親子階層順にインデント（`└`）表示し、開始[ms]・所要[ms]・ステータス・HTTP情報・リソース・ID/親ID、さらに右側に色付きの**ガントチャート風タイムラインバー**（青=OK、赤=Fault、橙=Error、黄=Throttle）を描画します。
-3. **■ エラー / 例外**  
-   `fault` / `error` / `throttle` が発生したノードの例外タイプ、メッセージ、スタックトレース（上位8フレーム）を抽出します。
-4. **■ 詳細属性**  
-   `http` / `aws` / `sql` / `annotations` / `metadata` などの全フィールドを `キー.パス` 形式で展開します。
+1. **サマリ**  
+   トレースID、開始時刻（ローカル / UTC）、所要時間（セグメントから算出・JSON の Duration）、ステータス（Fault / Throttle / Error / OK）、セグメント数/サブセグメント数、ルートの HTTP メソッド/URL/ステータス、関与サービス、**DB クエリ / DB プール借り受け / DB 初期接続の件数・合計・最大**、`LimitExceeded`。初期接続が 1 件以上あると紫の太字で表示します。
+2. **処理時間の内訳（自己時間）**  
+   分類ごとの件数・自己時間・割合・最大所要をバー付きで表示します。自己時間は「所要時間から子ノードの区間を除いた時間」です（並行処理があると合計が全体の所要を超えることがあります）。
+3. **DB 接続イベント（プール借り受け・初期接続）**  
+   トレースに記録された借り受け・初期接続だけを、タイムラインと同じ形式で抜き出します。
+4. **セグメント タイムライン**  
+   親子階層順にインデント（`└`）表示し、分類・状態・HTTP・開始[ms]・所要[ms]・自己[ms]・ガントチャート風のバー・注記・Origin/Namespace・URL/SQL・ID/親ID を表示します。先頭の「全体」行は、各時点で最も時間を占めた処理の分類です。
+5. **エラー / 例外**  
+   Fault / Error / Throttle のノードと、例外（`cause`）が記録されたノードの例外タイプ・メッセージ・スタック（上位8フレーム）。
+6. **詳細属性**  
+   `http` / `aws` / `sql` / `annotations` / `metadata` などの全フィールドを `キー.パス` 形式で展開します（No はタイムラインの No）。
+
+#### 分類と色
+
+| 分類 | 色 | 判定に使うトレースの情報 |
+|---|---|---|
+| Java処理 | グレー | セグメント本体（API Gateway など AWS マネージドの origin 以外）と、namespace の無いローカルのサブセグメント |
+| DBクエリ | 青 | `sql` 属性、`db.system` / `db.statement` などの属性（annotations / metadata）、DynamoDB 呼び出し |
+| DB借り受け | 黄土 | 名前（または `code.function`）が `getConnection` / `borrowConnection` / `acquireConnection` など |
+| DB初期接続 | 紫 | DB の文脈（`sql`・`db.*` 属性、借り受けの内側、名前に jdbc / datasource / pool / Driver など）での `connect` / `createConnection` / `newConnection` など |
+| 外部/AWS | 淡いグレー | namespace が `remote` / `aws`、HTTP の URL、AWS SDK の operation、API Gateway・Lambda サービスなどのセグメント |
+| 初期化 | 茶灰 | Lambda の `Initialization` など |
+
+#### DB 接続の表示（プール借り受け・初期接続）について
+
+- **トレースに書かれていることだけを表示し、推測で作り出しません。**
+- **X-Ray SDK for Java の SQL 計装（`TracingDataSource` / `TracingInterceptor`）はクエリしか記録しません。** プールからの借り受けや物理接続はサブセグメントにならないため、この場合は「DB 接続イベント: 検出なし」と表示されます。
+- 借り受け・初期接続を Excel で見えるようにするには、アプリ側で次のどちらかが必要です。
+  - OpenTelemetry Java エージェント（ADOT）で `otel.instrumentation.jdbc-datasource.enabled=true` を指定する（既定は無効）。`HikariDataSource.getConnection` / `WrapperDataSource.getConnection` などのスパンが記録され、「DB借り受け」として表示されます。
+  - 自前のサブセグメントを作る。名前は借り受けなら `getConnection`、物理接続なら `connect` / `createConnection` を含めます（例: `OrderDS.getConnection` の内側に `Driver.connect`）。
+- 物理接続のスパンが無く、借り受けが `config.psd1` の `SlowBorrowMs`（既定 50ms）以上かかった場合は、注記に「借り受けが 50ms 以上（推定: 物理接続の新規作成 または プールの空き待ち）」と書きます。これは推定なので、初期接続の件数には数えません。
 
 #### 対応している JSON 形式
 - X-Ray コンソールの「Raw data」そのままの JSON（`{ "Id": "...", "Duration": ..., "Segments": [ { "Id": "...", "Document": ... } ] }`）
@@ -115,6 +148,9 @@ X-Ray コンソールのトレース一覧画面を表ごとコピーしたテ�
 
     # タイムラインのガントバーの分割列数 (10～200)
     TimelineBuckets = 40
+
+    # DB プール借り受けがこのミリ秒以上なら「遅い借り受け (推定)」と注記する
+    SlowBorrowMs = 50
 }
 ```
 
@@ -131,11 +167,25 @@ X-Ray コンソールのトレース一覧画面を表ごとコピーしたテ�
 
 ---
 
+## 自動テスト（開発者向け）
+
+Excel が無くても、模擬 Excel（`tests\MockExcel.cs`）を使って解析ロジックと Excel 出力の内容を検証できます。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
+```
+
+`ConvertTo-XRayExcel.ps1` / `Format-TraceList.ps1` の `-ExcelFactory` はテスト用の引数です（通常は指定しません）。
+
+> `XRay_Guide.xlsx` と `XRay_Guide.xlsx.base64.txt` は Excel で生成するため、`scripts\Build-GuideWorkbook.ps1` の内容を変えたときは Windows 上で `Build-GuideWorkbook.ps1` → `Encode-XlsxToBase64.ps1` を実行して作り直してください。
+
+---
+
 ## サンプルデータでの動作確認手順
 
 `samples/` フォルダにダミーデータを用意しています。初回確認時は以下をお試しください。
 
-1. `samples\sample_trace_*.json` を `input\json\` にコピーし、`2_ConvertJsonToExcel.bat` を実行
+1. `samples\sample_trace_*.json` を `input\json\` にコピーし、`2_ConvertJsonToExcel.bat` を実行（`sample_trace_java_db_synthetic.json` は DB 借り受け・初期接続の表示を確認するための合成サンプルです）
 2. `samples\sample_tracelist_*.txt` を `input\tracelist\` にコピーし、`3_FormatTraceList.bat` を実行
 3. `output\` に作成された `.xlsx` を開いて結果を確認
 

@@ -30,11 +30,11 @@ function ConvertFrom-JsonText {
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
     if ($null -eq $script:JsonParserKind) {
         $script:JsonParserKind = 'Hashtable'
-        try {
+        # Windows PowerShell 5.1 の .NET Framework 専用。PowerShell 7 では
+        # Add-Type が成功しても依存型が実行時にロードできない場合がある。
+        if ($PSVersionTable.PSEdition -eq 'Desktop') {
             Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
             $script:JsonParserKind = 'JavaScriptSerializer'
-        } catch {
-            if ($PSVersionTable.PSVersion.Major -lt 6) { throw }
         }
     }
     if ($script:JsonParserKind -eq 'JavaScriptSerializer') {
@@ -117,11 +117,10 @@ function Get-TraceObjects {
         $parseError = $null
         try {
             foreach ($seg in @(Get-Val $t 'Segments')) {
-                if ($null -eq $seg) { continue }
-                $d = Get-Val $seg 'Document'
-                if ($null -eq $d) { $d = $seg }
+                if ($seg -isnot [System.Collections.IDictionary]) { throw 'Segment が JSON オブジェクトではありません。' }
+                if ($seg.ContainsKey('Document')) { $d = Get-Val $seg 'Document' } else { $d = $seg }
                 if ($d -is [string]) { $d = ConvertFrom-JsonText $d }
-                if ($d -is [System.Collections.IDictionary]) { $docs.Add($d) }
+                if ($d -is [System.Collections.IDictionary] -and -not [string]::IsNullOrWhiteSpace([string](Get-Val $d 'id'))) { $docs.Add($d) }
                 else { throw 'Segment.Document が JSON オブジェクトではありません。' }
             }
         } catch {
@@ -142,9 +141,14 @@ function Get-TraceObjects {
     # 独立したセグメントの配列は trace_id ごとに分ける (ID 不明分は別扱い)。
     $looseTraces = [ordered]@{}
     foreach ($item in $items) {
-        if ($item -isnot [System.Collections.IDictionary]) { continue }
+        if ($item -isnot [System.Collections.IDictionary]) { & $addTrace $item; continue }
         if ($item.ContainsKey('Traces')) {
             foreach ($t in @($item['Traces'])) { & $addTrace $t }
+            foreach ($tid in @(Get-Val $item 'UnprocessedTraceIds')) {
+                if ($null -ne $tid) {
+                    $result.Add([pscustomobject]@{ TraceId = [string]$tid; Duration = $null; LimitExceeded = $null; Docs = @(); Error = 'UnprocessedTraceIds: トレース未取得' })
+                }
+            }
         } elseif ($item.ContainsKey('Segments')) {
             & $addTrace $item
         } elseif ($item.ContainsKey('start_time') -or $item.ContainsKey('trace_id')) {
@@ -153,6 +157,8 @@ function Get-TraceObjects {
                 $looseTraces[$tid] = New-Object System.Collections.Generic.List[object]
             }
             $looseTraces[$tid].Add($item)
+        } else {
+            $result.Add([pscustomobject]@{ TraceId = ''; Duration = $null; LimitExceeded = $null; Docs = @(); Error = '認識できないトレース要素です。' })
         }
     }
     foreach ($entry in $looseTraces.GetEnumerator()) {
@@ -165,6 +171,7 @@ function Get-TraceObjects {
 function New-XRayNode {
     param($Doc, [string]$Kind, $Parent, $Nodes)
 
+    if ([string]::IsNullOrWhiteSpace([string](Get-Val $Doc 'id'))) { throw 'セグメント ID がありません。' }
     $http = Get-Val $Doc 'http'
     $req = Get-Val $http 'request'
     $resp = Get-Val $http 'response'
@@ -241,7 +248,7 @@ function New-XRayNode {
         if ($sub -is [System.Collections.IDictionary]) {
             $child = New-XRayNode -Doc $sub -Kind 'Subsegment' -Parent $node -Nodes $Nodes
             $node.Children.Add($child)
-        }
+        } elseif ($null -ne $sub) { throw 'subsegments に不正な要素があります。' }
     }
     return $node
 }
@@ -272,16 +279,22 @@ function Test-IsAncestor {
 function New-XRayTraceModel {
     param($TraceInfo, [string]$SourceName)
 
+    if ($TraceInfo.Error) { throw $TraceInfo.Error }
     $nodes = New-Object System.Collections.Generic.List[object]
     $tops = New-Object System.Collections.Generic.List[object]
     foreach ($doc in $TraceInfo.Docs) {
+        $docTraceId = [string](Get-Val $doc 'trace_id')
+        if ($TraceInfo.TraceId -and $docTraceId -and $docTraceId -ne $TraceInfo.TraceId) { throw 'トレース ID とセグメントの trace_id が一致しません。' }
         $kind = 'Segment'
         if ((Get-Val $doc 'type') -eq 'subsegment') { $kind = 'Subsegment' }
         $tops.Add((New-XRayNode -Doc $doc -Kind $kind -Parent $null -Nodes $nodes))
     }
 
     $idMap = @{}
-    foreach ($n in $nodes) { if ($n.Id -and -not $idMap.ContainsKey($n.Id)) { $idMap[$n.Id] = $n } }
+    foreach ($n in $nodes) {
+        if ($idMap.ContainsKey($n.Id)) { throw ('セグメント ID が重複しています (二重集計防止): {0}' -f $n.Id) }
+        $idMap[$n.Id] = $n
+    }
 
     $roots = New-Object System.Collections.Generic.List[object]
     foreach ($t in $tops) {
@@ -498,6 +511,7 @@ function Write-Rows {
     $maxC = 0
     foreach ($r in $list) { if ($r.Count -gt $maxC) { $maxC = $r.Count } }
     if ($maxC -eq 0) { return $null }
+    if ($Row -lt 1 -or $Col -lt 1 -or ([long]$Row + $list.Count - 1) -gt 1048576 -or ([long]$Col + $maxC - 1) -gt 16384) { throw 'Excel の行数・列数上限を超えています。入力を分割してください。' }
     $arr = New-Object 'object[,]' $list.Count, $maxC
     for ($i = 0; $i -lt $list.Count; $i++) {
         $r = $list[$i]
@@ -505,6 +519,7 @@ function Write-Rows {
             $v = $r[$j]
             if ($v -is [System.Management.Automation.PSObject]) { $v = $v.PSObject.BaseObject }
             if (($v -is [double]) -or ($v -is [int]) -or ($v -is [long]) -or ($v -is [decimal]) -or ($v -is [single])) { $v = [double]$v }
+            if ($v -is [string]) { $v = ConvertTo-CellText $v }
             $arr[$i, $j] = $v
         }
     }

@@ -24,6 +24,7 @@ if (-not $OutputPath) { $OutputPath = Join-Path $root 'XRay_Guide.xlsx' }
 $InputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InputPath)
 $OutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
 
+if ([string]::Equals($InputPath, $OutputPath, [StringComparison]::OrdinalIgnoreCase)) { throw '入力と出力に同じパスは指定できません。' }
 if (-not (Test-Path -LiteralPath $InputPath -PathType Leaf)) {
     Write-Host "Base64ファイルが見つかりません: $InputPath" -ForegroundColor Red
     exit 1

@@ -104,15 +104,23 @@ function Get-XRayNodeCategory {
         return 'App'
     }
 
+    # 明示的な HTTP/AWS 呼び出しは、親が DB でも DB 接続と誤認しない。
+    $httpRequest = Get-Val (Get-Val $doc 'http') 'request'
+    if (-not $hasDbAttr -and ((Get-Val $httpRequest 'url') -or (Get-Val $httpRequest 'method'))) { return 'Remote' }
+    if ($ns -eq 'aws') {
+        if ($Node.Name -eq 'DynamoDB' -or (Get-Val $aws 'table_name')) { return 'DbQuery' }
+        return 'Remote'
+    }
     $parentCat = $null
     if ($null -ne $Node.Parent) { $parentCat = $Node.Parent.Category }
     $inDbContext = $hasDbAttr -or ($parentCat -in @('DbBorrow', 'DbConnect', 'DbQuery'))
-    if (-not $inDbContext) {
+    if (-not $hasDbAttr) {
         $isNonDb = $false
         $cns = [string]$attr['code.namespace']
         foreach ($c in $cands) { if ([regex]::IsMatch($c, $script:XRayNonDbContextRegex)) { $isNonDb = $true; break } }
         if (-not $isNonDb -and $cns -and [regex]::IsMatch($cns, $script:XRayNonDbContextRegex)) { $isNonDb = $true }
-        if (-not $isNonDb) {
+        if ($isNonDb) { $inDbContext = $false }
+        elseif (-not $inDbContext) {
             foreach ($c in $cands) { if ([regex]::IsMatch($c, $script:XRayDbContextRegex)) { $inDbContext = $true; break } }
             if (-not $inDbContext -and $cns -and [regex]::IsMatch($cns, $script:XRayDbContextRegex)) { $inDbContext = $true }
         }
@@ -123,7 +131,6 @@ function Get-XRayNodeCategory {
     if ($hasDbAttr) { return 'DbQuery' }
     # 外部呼び出し / DB クエリの内側にある名前だけのサブセグメント (例: HTTP の connect / wait) は親の分類を引き継ぐ
     if (-not $ns -and ($parentCat -in @('Remote', 'DbQuery'))) { return $parentCat }
-    if ($ns -eq 'aws' -and ($Node.Name -eq 'DynamoDB' -or (Get-Val $aws 'table_name'))) { return 'DbQuery' }
     if ([regex]::IsMatch([string]$Node.Name, $script:XRayInitRegex, 'IgnoreCase') -and -not $ns) { return 'Init' }
     if ($ns -eq 'remote' -or $ns -eq 'aws' -or (Get-Val (Get-Val (Get-Val $doc 'http') 'request') 'url') -or (Get-Val $aws 'operation')) { return 'Remote' }
     return 'App'
@@ -174,6 +181,9 @@ function Invoke-XRayTraceAnalysis {
         $n.Category = Get-XRayNodeCategory $n
         $n.CategoryCode = (Get-XRayCategoryDef $n.Category).Code
         $n.DurationMs = $null
+        $n.SelfMs = $null
+        $n.SelfIntervals = $null
+        $n.SlowBorrow = $false
         if ($null -ne $n.Start -and $null -ne $n.End -and $n.End -ge $n.Start) { $n.DurationMs = ($n.End - $n.Start) * 1000.0 }
     }
 
@@ -213,11 +223,11 @@ function Invoke-XRayTraceAnalysis {
             $notes.Add('終了時刻なし: バーはトレース終端まで薄色で表示')
         }
         if ($n.Category -eq 'DbConnect') {
-            $notes.Add('DB への物理接続を新規作成 (初期接続)')
+            $notes.Add('DB 物理接続の作成処理と推定 (スパン名・属性による分類。接続成功や Proxy→DB の物理接続確立を保証しない)')
             $events.Add($n)
         } elseif ($n.Category -eq 'DbBorrow') {
             if (Test-XRayHasDescendantCategory -Node $n -Category 'DbConnect') {
-                $notes.Add('借り受け中に初期接続が発生')
+                $notes.Add('借り受け中に初期接続が発生 (スパンからの推定)')
             } elseif ($null -ne $n.DurationMs -and $n.DurationMs -ge $SlowBorrowMs) {
                 $notes.Add(('借り受けが {0}ms 以上 (推定: 物理接続の新規作成 または プールの空き待ち)' -f $SlowBorrowMs))
                 $n.SlowBorrow = $true

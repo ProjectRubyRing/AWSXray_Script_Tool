@@ -356,6 +356,15 @@ try {
         $titleCells = @($jo.sheets[1].cells | Where-Object { $_.c -eq 2 -and $_.v -like '名前 (親子関係を*' })
         Assert-True ($titleCells.Count -ge 1) 'timeline name header'
     }
+    It '取得直後 (input\json が無い) でも既定の入力フォルダを作って案内し、例外にしない' {
+        $tool = Join-Path $outDir 'freshclone'
+        New-Item -ItemType Directory -Path $tool | Out-Null
+        Copy-Item -LiteralPath (Join-Root 'scripts') -Destination $tool -Recurse
+        $log = & (Join-Path (Join-Path $tool 'scripts') 'ConvertTo-XRayExcel.ps1') -ExcelFactory { New-Object XRayMock.Application } *>&1 | Out-String
+        Assert-Equal 1 $LASTEXITCODE 'exit code (no JSON yet)'
+        Assert-True (Test-Path -LiteralPath (Join-Path (Join-Path $tool 'input') 'json') -PathType Container) 'input\json created'
+        Assert-True ($log.Contains('JSONファイルが見つかりません')) 'guidance shown'
+    }
     It 'Format-TraceList.ps1 をサンプルで最後まで実行できる' {
         $out = Join-Path $outDir 'list.json'
         & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Root 'samples') -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } | Out-Null

@@ -294,6 +294,8 @@ if (-not $useClipboard) {
     }
     if ($fileList.Count -eq 0) {
         if ($inputWasExplicit) { throw "指定した入力に対象ファイルがありません: $InputPath" }
+        # input\ は Git の管理対象外のため、取得直後は既定の input\tracelist が無い。次回から .txt を置けるよう作っておく。
+        if (-not (Test-Path -LiteralPath $InputPath)) { New-Item -ItemType Directory -Path $InputPath -Force | Out-Null }
         $useClipboard = $true
     }
 }

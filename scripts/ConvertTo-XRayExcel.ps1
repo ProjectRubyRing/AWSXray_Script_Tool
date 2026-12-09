@@ -25,6 +25,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'XRayCommon.ps1')
 . (Join-Path $PSScriptRoot 'XRayTraceWorkbook.ps1')
 
+$inputWasExplicit = $PSBoundParameters.ContainsKey('InputDir')
 $root = Get-ToolRoot
 $cfg = Get-ToolConfig
 if (-not $InputDir) { $InputDir = Join-Path (Join-Path $root 'input') 'json' }
@@ -38,7 +39,12 @@ if ($SlowBorrowMs -lt 0) { $SlowBorrowMs = [double]$cfg.SlowBorrowMs }
 if ($SlowBorrowMs -lt 0) { $SlowBorrowMs = 0 }
 
 # ================================================================ main
-if (-not (Test-Path -LiteralPath $InputDir)) { throw "入力フォルダがありません: $InputDir" }
+if (-not (Test-Path -LiteralPath $InputDir)) {
+    # input\ は Git の管理対象外 (.gitignore) のため、取得直後は既定の input\json が存在しない。既定のときは作って案内する。
+    if ($inputWasExplicit) { throw "入力フォルダがありません: $InputDir" }
+    New-Item -ItemType Directory -Path $InputDir -Force | Out-Null
+    Write-Host ("入力フォルダを作成しました: {0}" -f $InputDir)
+}
 $files = @(Get-ChildItem -LiteralPath $InputDir -Filter '*.json' -File | Sort-Object Name)
 if ($files.Count -eq 0) {
     Write-Host "JSONファイルが見つかりません: $InputDir" -ForegroundColor Yellow

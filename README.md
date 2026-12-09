@@ -121,7 +121,7 @@ tests/                                 # 自動テスト（Excel 不要。模擬
 - 借り受け・初期接続を Excel で見えるようにするには、アプリ側で次のどちらかが必要です。
   - OpenTelemetry Java エージェント（ADOT）で `otel.instrumentation.jdbc-datasource.enabled=true` を指定する（既定は無効）。`HikariDataSource.getConnection` / `WrapperDataSource.getConnection` などのスパンが記録され、「DB借り受け」として表示されます。
   - 自前のサブセグメントを作る。借り受けと物理接続を分け、DB を示す属性やクラス名を付けます（例: `OrderDataSource.getConnection` の内側に `Driver.connect`）。
-- 物理接続のスパンが無く、借り受けが `config.psd1` の `SlowBorrowMs`（既定 50ms）以上かかった場合は、注記に「借り受けが 50ms 以上（推定: 物理接続の新規作成 または プールの空き待ち）」と書きます。これは推定なので、初期接続の件数には数えません。
+- 物理接続のスパンが無く、借り受けが `config.psd1` の `SlowBorrowMs`（既定 50ms）以上かかった場合は、注記に「借り受けが 50ms 以上（推定: 物理接続の新規作成 または プールの空き待ち）」と書きます。これは推定なので、初期接続の件数には数えません。なお `DB初期接続` 自体もスパン名・属性からの分類であり、接続成功や RDS Proxy から Aurora への物理接続確立を直接証明しません。長い借り受けには接続検証・認証・ネットワーク・スケジューリングなども含まれ得ます。
 
 #### 対応している JSON 形式
 - X-Ray コンソールの「Raw data」そのままの JSON（`{ "Id": "...", "Duration": ..., "Segments": [ { "Id": "...", "Document": ... } ] }`）
@@ -206,3 +206,11 @@ powershell -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
   Raw data の先頭 `{` から末尾 `}` までが途中で切れていないか確認してください。`1_SaveRawJsonFromClipboard.bat` を使うと前後の余分な文字を除去し、JSON 形式を検証してから保存できます。
 - **トレース一覧のリンクを開くと違うリージョンが開く**  
   `config.psd1` の `Region` を対象のリージョン（例: `us-east-1`）に変更してください。
+
+### 入力品質と安全性
+
+- 同一トレース内にセグメント ID の重複やトレース ID の不整合がある場合、誤集計を避けるためそのトレースを拒否します。重複が正当な更新であっても自動マージしません。複数トレースの一部だけ失敗した場合は終了コード 3 です。
+- 一覧の CSV/見出し付き TSV の不正な数値・列数・ID は警告し、無効値を欠測または行除外とした部分出力は終了コード 3 を返します。集計の `応答時間有効件数` は平均・P95・最大の母数です。`< 1 ms` などは上限値で近似し、その他列に元の表記を残します。見出しなしの入力は推定であり、曖昧な値には見出し付き TSV/CSV を推奨します。
+- Base64 エンコードで既存ファイルを置換するときは `-Force` が必要です。入力と出力の同一パスは禁止します。
+- `input/` と `output/` は Git の管理対象から除外しています。URL・SQL・IP・例外情報等の機密性を確認し、実データをリポジトリへコミットしないでください。除外設定は既に追跡されているファイルには適用されません。
+- 回帰テスト: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\Run-Tests.ps1` または `pwsh -NoProfile -File tests/Run-Tests.ps1`。GitHub Actions は Windows PowerShell と PowerShell 7 で模擬 Excel を使って実行します。実 Excel COM の動作確認は別途必要です。

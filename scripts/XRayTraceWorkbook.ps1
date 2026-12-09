@@ -17,6 +17,27 @@ function Get-OverallStatus {
     return 'OK'
 }
 
+function Get-XRayTextWidth {
+    # 表示幅の目安 (Excel の列幅の単位 = 半角 1 文字)。全角・日本語は 2、太字は少し広めに見積もる
+    param([string]$Text, [switch]$Bold)
+    if (-not $Text) { return 0.0 }
+    $w = 0.0
+    foreach ($ch in $Text.ToCharArray()) { if ([int]$ch -gt 0x7F) { $w += 2.0 } else { $w += 1.0 } }
+    if ($Bold) { $w *= 1.08 }
+    return $w
+}
+
+function Get-XRayFitWidth {
+    # 値の一覧から、切れずに読める列幅を決める (最小・最大でクランプ)。長い値が最大を超える場合は呼び出し側で折り返す等はせず、最大幅で止める
+    param($Texts, [double]$Min, [double]$Max, [double]$Pad = 2.5, [switch]$Bold)
+    $m = 0.0
+    foreach ($t in $Texts) { $w = Get-XRayTextWidth ([string]$t) -Bold:$Bold; if ($w -gt $m) { $m = $w } }
+    $w = [math]::Ceiling($m + $Pad)
+    if ($w -lt $Min) { $w = $Min }
+    if ($w -gt $Max) { $w = $Max }
+    return [double]$w
+}
+
 function Get-XRayCell { param($Ws, [int]$R, [int]$C) return $Ws.Cells.Item($R, $C) }
 function Get-XRayRange { param($Ws, [int]$R1, [int]$C1, [int]$R2, [int]$C2) return $Ws.Range($Ws.Cells.Item($R1, $C1), $Ws.Cells.Item($R2, $C2)) }
 
@@ -40,6 +61,13 @@ function Set-XRayHeaderRow {
     $Range.Font.Color = $Theme.White
     $Range.Font.Bold = $true
     $Range.VerticalAlignment = -4108   # xlCenter
+}
+
+function Set-XRayNumericHeader {
+    # 数値列の見出しを右寄せにして、値 (右に半角 1 つ分の余白: 書式 _)) と右端をそろえる
+    param($Range)
+    $Range.HorizontalAlignment = -4152   # xlRight
+    $Range.IndentLevel = 1
 }
 
 function Write-XRaySectionTitle {
@@ -164,7 +192,8 @@ function Write-XRayTimelineTable {
     [void](Write-Rows -Ws $Ws -Row $first -Col 1 -Rows $Rows -AsText)
     $last = $first + $Rows.Count - 1
     Set-XRayHairlines $Ws $first 1 $last $lastCol $Theme
-    (Get-XRayRange $Ws $first $script:ColStart $last $script:ColSelf).NumberFormat = '#,##0.0'
+    (Get-XRayRange $Ws $first $script:ColStart $last $script:ColSelf).NumberFormat = '#,##0.0_)'
+    Set-XRayNumericHeader (Get-XRayRange $Ws $Row $script:ColStart $Row $script:ColSelf)
     (Get-XRayRange $Ws $Row $script:ColCat $last $script:ColHttp).HorizontalAlignment = -4108
     (Get-XRayRange $Ws $Row 1 $last 1).HorizontalAlignment = -4108
     $tl = Get-XRayRange $Ws $first $script:ColTimeline $last ($script:ColTimeline + $Buckets - 1)
@@ -219,11 +248,25 @@ function Write-TraceSheet {
     $after = $script:ColTimeline + $NB
     $lastCol = $after + 5
 
-    # ---- 列幅
-    $widths = @(5, 50, 11, 8, 6, 10, 10, 10)
+    # ---- 列幅: 名前・注記・Origin・URL/SQL は内容の長さに合わせる (長い DB エンドポイントや注記が切れないように)
+    $nameTexts = foreach ($n in $nodes) {
+        $pf = ''; if ($n.Depth -gt 0) { $pf = ('  ' * ($n.Depth - 1)) + '└ ' }
+        $pf + $n.Name
+    }
+    $nameW = Get-XRayFitWidth $nameTexts 36 110 3 -Bold
+    $noteW = Get-XRayFitWidth (@('注記') + @($nodes | ForEach-Object { $_.Note })) 20 90 3
+    $originW = Get-XRayFitWidth (@('Origin / Namespace') + @($nodes | ForEach-Object { $_.Origin })) 20 44 3
+    $resW = Get-XRayFitWidth (@('URL / SQL / 操作') + @($nodes | ForEach-Object { $_.Resource })) 30 110 3
+    # 詳細属性の「キー」は D〜H 列にまたがって表示するので、足りなければ H 列を広げる
+    $keyMax = 0.0
+    foreach ($n in $nodes) { foreach ($kv in @(Get-NodeDetailRows $n)) { $w = Get-XRayTextWidth ([string]$kv[0]); if ($w -gt $keyMax) { $keyMax = $w } } }
+    $hW = 10.0
+    $spanBase = 8 + 6 + 10 + 10   # D〜G
+    if ($keyMax + 3 -gt $spanBase + $hW) { $hW = [math]::Min(40.0, [math]::Ceiling($keyMax + 3 - $spanBase)) }
+    $widths = @(5, $nameW, 11, 8, 6, 10, 10, $hW)
     for ($i = 0; $i -lt $widths.Count; $i++) { $Ws.Columns.Item($i + 1).ColumnWidth = $widths[$i] }
     (Get-XRayRange $Ws 1 $script:ColTimeline 1 ($after - 1)).ColumnWidth = 1.9
-    $tailW = @(44, 22, 8, 60, 18, 18)
+    $tailW = @($noteW, $originW, 8, $resW, 18, 18)
     for ($i = 0; $i -lt $tailW.Count; $i++) { $Ws.Columns.Item($after + $i).ColumnWidth = $tailW[$i] }
 
     # ---- タイトル
@@ -283,7 +326,8 @@ function Write-TraceSheet {
     $sLast = $row + $summary.Count - 1
     $lbl = Get-XRayRange $Ws $row 2 $sLast 2
     $lbl.Font.Color = $T.Sub
-    Set-XRayHairlines $Ws $row 2 $sLast $script:ColSelf $T -NoBottom
+    # 値が長い行 (ルートなど) でも罫線が途中で切れないよう、タイムライン表と同じ幅まで引く
+    Set-XRayHairlines $Ws $row 2 $sLast ($after - 1) $T -NoBottom
     $statusCell = Get-XRayCell $Ws ($row + 5) 3
     $statusCell.Font.Bold = $true
     if ($overall -ne 'OK') {
@@ -328,9 +372,12 @@ function Write-TraceSheet {
     $bLast = $bFirst + $brows.Count - 1
     (Get-XRayRange $Ws $bFirst $script:ColTimeline $bLast ($after - 1)).NumberFormat = ';;;'
     (Get-XRayRange $Ws $bFirst 2 ($bLast - 1) 2).Font.Color = $T.Sub
-    (Get-XRayRange $Ws $bFirst 6 $bLast 6).NumberFormat = '#,##0.0'
-    (Get-XRayRange $Ws $bFirst 7 $bLast 7).NumberFormat = '0.0%'
-    (Get-XRayRange $Ws $bFirst 8 $bLast 8).NumberFormat = '#,##0.0'
+    (Get-XRayRange $Ws $bFirst 5 $bLast 5).NumberFormat = '0_)'
+    (Get-XRayRange $Ws $bFirst 6 $bLast 6).NumberFormat = '#,##0.0_)'
+    (Get-XRayRange $Ws $bFirst 7 $bLast 7).NumberFormat = '0.0%_)'
+    (Get-XRayRange $Ws $bFirst 8 $bLast 8).NumberFormat = '#,##0.0_)'
+    Set-XRayNumericHeader (Get-XRayRange $Ws ($bFirst - 1) 5 ($bFirst - 1) 8)
+    (Get-XRayCell $Ws ($bFirst - 1) $script:ColTimeline).IndentLevel = 1
     (Get-XRayRange $Ws $bFirst 3 $bLast 3).HorizontalAlignment = -4108
     Set-XRayHairlines $Ws $bFirst 1 $bLast ($after - 1) $T
     $tot = Get-XRayRange $Ws $bLast 1 $bLast $script:ColSelf
@@ -513,9 +560,10 @@ function Write-IndexSheet {
     }
     Set-XRayHairlines $Ws $first 1 $last $ncol $T
     (Get-XRayRange $Ws $first 2 $last 2).Font.Color = $T.Ink
-    (Get-XRayRange $Ws $first 5 $last 5).NumberFormat = '#,##0.0'
-    (Get-XRayRange $Ws $first 7 $last 9).NumberFormat = '#,##0.0'
-    (Get-XRayRange $Ws $first 11 $last 11).NumberFormat = '#,##0.0'
+    (Get-XRayRange $Ws $first 5 $last 5).NumberFormat = '#,##0.0_)'
+    (Get-XRayRange $Ws $first 7 $last 9).NumberFormat = '#,##0.0_)'
+    (Get-XRayRange $Ws $first 11 $last 11).NumberFormat = '#,##0.0_)'
+    foreach ($c in @(5, 7, 8, 9, 11)) { Set-XRayNumericHeader (Get-XRayCell $Ws $hr $c) }
     (Get-XRayRange $Ws $hr 6 $last 6).HorizontalAlignment = -4108
     (Get-XRayRange $Ws $hr 10 $last 16).HorizontalAlignment = -4108
     Add-XRayStatusFormats (Get-XRayRange $Ws $first 6 $last 6) $T
@@ -523,7 +571,10 @@ function Write-IndexSheet {
     [void](Add-XRayValueFormat -Range (Get-XRayRange $Ws $first 10 $last 10) -Value 0 -Operator 5 -Fill (ConvertTo-ExcelColor $d.Rgb[0] $d.Rgb[1] $d.Rgb[2]) -FontColor $T.White -Bold)   # 5 = xlGreater
     [void](Add-XRayValueFormat -Range (Get-XRayRange $Ws $first 14 $last 16) -Value 0 -Operator 5 -Fill $null -FontColor $T.StatusFill['Fault'] -Bold)
     [void](Get-XRayRange $Ws $hr 1 $last $ncol).AutoFilter()
-    $iw = @(5, 30, 38, 23, 11, 9, 11, 12, 13, 11, 12, 6, 6, 7, 7, 8, 60, 32)
+    $urlW = Get-XRayFitWidth (@('ルート URL') + @($IndexRows | ForEach-Object { $_.RootUrl })) 30 110 3
+    $srcW = Get-XRayFitWidth (@('ソースファイル') + @($IndexRows | ForEach-Object { $_.Source })) 20 60 3
+    $shW = Get-XRayFitWidth (@('シート') + @($IndexRows | ForEach-Object { $_.Sheet })) 16 34 3
+    $iw = @(5, $shW, 38, 23, 11, 9, 11, 13, 15, 12, 13, 6, 6, 7, 7, 9, $urlW, $srcW)
     for ($k = 0; $k -lt $iw.Count; $k++) { $Ws.Columns.Item($k + 1).ColumnWidth = $iw[$k] }
     Set-XRaySheetView -Workbook $Wb -Ws $Ws -SplitRow $hr
 }

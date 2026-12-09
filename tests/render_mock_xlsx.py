@@ -107,6 +107,7 @@ def main():
         if sh["freeze"]:
             ws.freeze_panes = ws.cell(row=sh["splitRow"] + 1, column=sh["splitCol"] + 1)
         ws.page_setup.orientation = "landscape"
+        ws.page_setup.paperSize = 8  # A3: 使用範囲の全列を 1 ページ幅に収めても読めるサイズ
         ws.page_setup.fitToWidth = 1
         ws.page_setup.fitToHeight = 0
         ws.sheet_properties.pageSetUpPr.fitToPage = True

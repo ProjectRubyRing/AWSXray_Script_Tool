@@ -194,6 +194,19 @@ try {
         & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Root 'samples') -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } | Out-Null
         Assert-True ([IO.File]::ReadAllText($out).Contains('TableStyleMedium1')) 'monotone table'
     }
+    It '名前・注記・URL/SQL の列幅が内容 (長い DB エンドポイント・注記) を収める' {
+        $models = New-Object System.Collections.Generic.List[object]
+        $models.Add([pscustomobject]@{ SheetBase = 'syn'; Model = $syn })
+        $xl = New-Object XRayMock.Application
+        $wb = Export-XRayTraceWorkbook -Excel $xl -Models $models -OutputPath (Join-Path $outDir 'w.json') -Buckets 40 *>&1 | Where-Object { $_ -is [XRayMock.Workbook] } | Select-Object -First 1
+        $ws = $wb.Worksheets.Item('syn')
+        $longName = '  └ ' + (Get-Node $syn 'a000000000000013').Name
+        Assert-True ($ws.ColWidths[2] -ge (Get-XRayTextWidth $longName)) ("name col {0} < {1}" -f $ws.ColWidths[2], (Get-XRayTextWidth $longName))
+        $note = (Get-Node $syn 'b000000000000010').Note
+        $noteCol = $script:ColTimeline + 40
+        Assert-True ($ws.ColWidths[$noteCol] -ge (Get-XRayTextWidth $note)) ("note col {0} < {1}" -f $ws.ColWidths[$noteCol], (Get-XRayTextWidth $note))
+        Assert-True ($ws.ColWidths[$noteCol + 3] -ge (Get-XRayTextWidth (Get-Node $syn 'a000000000000014').Resource)) 'sql col'
+    }
     It '大きなトレース (2,000 サブセグメント) でも COM 呼び出しがノード数に比例しない' {
         $subs = New-Object System.Collections.Generic.List[object]
         for ($i = 0; $i -lt 2000; $i++) {

@@ -30,11 +30,11 @@ function ConvertFrom-JsonText {
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
     if ($null -eq $script:JsonParserKind) {
         $script:JsonParserKind = 'Hashtable'
-        try {
+        # Windows PowerShell 5.1 の .NET Framework 専用。PowerShell 7 では
+        # Add-Type が成功しても依存型が実行時にロードできない場合がある。
+        if ($PSVersionTable.PSEdition -eq 'Desktop') {
             Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
             $script:JsonParserKind = 'JavaScriptSerializer'
-        } catch {
-            if ($PSVersionTable.PSVersion.Major -lt 6) { throw }
         }
     }
     if ($script:JsonParserKind -eq 'JavaScriptSerializer') {

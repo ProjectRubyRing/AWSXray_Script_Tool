@@ -9,7 +9,7 @@ AWS CLI / AWS SDK が使えず、**AWSマネジメントコンソールの閲覧
 - **CloudWatch Logs へのトレース出力・Transaction Search は不要**です
 - **AWS 側の設定変更は一切行いません**
 - **動作環境**: Windows 11 / Windows PowerShell 5.1（標準搭載）/ Microsoft Excel（デスクトップ版）
-  - PowerShell 7 でも動作します（JSON の読み込みは `ConvertFrom-Json` に自動で切り替わります）
+  - PowerShell 7 でも動作します（JSON の読み込みは System.Text.Json に自動で切り替わり、日時らしい文字列も書かれたまま読みます）
 - **実行ポリシーの考慮不要**: 各 `.bat` ファイルが `-ExecutionPolicy Bypass` をそのプロセス限りで指定して PowerShell を起動するため、PC のシステム設定変更や署名対応は不要です
 
 ---

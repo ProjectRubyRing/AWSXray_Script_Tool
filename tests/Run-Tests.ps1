@@ -44,9 +44,25 @@ function New-Doc {
     return (@{ Id = '1-00000000-000000000000000000000000'; Segments = @(@{ Id = 'seg0'; Document = $doc }) } | ConvertTo-Json -Depth 30)
 }
 
-Write-Host ("PowerShell {0} / JSON parser: {1}" -f $PSVersionTable.PSVersion, $(if ($PSVersionTable.PSVersion.Major -lt 6) { 'JavaScriptSerializer' } else { 'ConvertFrom-Json -AsHashtable' }))
+[void](ConvertFrom-JsonText '{}')
+Write-Host ("PowerShell {0} / JSON parser: {1}" -f $PSVersionTable.PSVersion, $script:JsonParserKind)
 
 Write-Host 'JSON / モデル'
+It 'JSON の日時らしい文字列・キーの大文字小文字・小数の表記をそのまま保つ (PowerShell 7 でも)' {
+    $o = ConvertFrom-JsonText '{"ts":"2026-12-10T04:45:00.123Z","Id":"upper","id":"lower","n":1765281100.42,"i":7,"a":[1,"x",{"k":null}],"b":true}'
+    Assert-Equal '2026-12-10T04:45:00.123Z' $o['ts'] 'date-like string'
+    Assert-True ($o['ts'] -is [string]) 'string type'
+    Assert-Equal 'upper' $o['Id'] 'Id'
+    Assert-Equal 'lower' $o['id'] 'id'
+    Assert-Equal '1765281100.42' (ConvertTo-ScalarText $o['n']) 'decimal text'
+    Assert-Equal 7 (ConvertTo-Double $o['i']) 'int'
+    Assert-Equal 3 @($o['a']).Count 'array'
+    Assert-True ($o['a'][2] -is [System.Collections.IDictionary]) 'nested object'
+    Assert-True ($o['b'] -is [bool]) 'bool'
+    $arr = ConvertFrom-JsonText '[{"id":"x"}]'
+    Assert-True ($arr -is [array]) 'top-level array stays array'
+    Assert-Equal 1 $arr.Count 'one element'
+}
 It 'Raw data (Document が文字列) を読み込める' {
     $m = Get-Model ([IO.File]::ReadAllText((Join-Root 'samples\sample_trace_fault.json')))
     Assert-Equal 9 $m.Nodes.Count 'nodes'

@@ -24,9 +24,45 @@ function Resolve-ToolPath {
 }
 
 $script:JsonParserKind = $null
+$script:XRayJsonReaderSource = @'
+using System;
+using System.Collections.Generic;
+using System.Text.Json;
+namespace XRayTool {
+    // JSON を Dictionary<string,object> / object[] / long / decimal / double / string / bool / null に変換する。
+    // 文字列は書かれたまま (日時に変換しない)。キーは大文字小文字を区別し、重複キーは後勝ち。
+    public static class JsonReader {
+        public static object Parse(string text) {
+            var opt = new JsonDocumentOptions { MaxDepth = 1000, AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip };
+            using (var doc = JsonDocument.Parse(text, opt)) { return Convert(doc.RootElement); }
+        }
+        static object Convert(JsonElement e) {
+            switch (e.ValueKind) {
+                case JsonValueKind.Object:
+                    var d = new Dictionary<string, object>(StringComparer.Ordinal);
+                    foreach (var p in e.EnumerateObject()) { d[p.Name] = Convert(p.Value); }
+                    return d;
+                case JsonValueKind.Array:
+                    var list = new List<object>();
+                    foreach (var x in e.EnumerateArray()) { list.Add(Convert(x)); }
+                    return list.ToArray();
+                case JsonValueKind.String: return e.GetString();
+                case JsonValueKind.Number:
+                    long n; if (e.TryGetInt64(out n)) { return n; }
+                    decimal m; if (e.TryGetDecimal(out m)) { return m; }
+                    return e.GetDouble();
+                case JsonValueKind.True: return true;
+                case JsonValueKind.False: return false;
+                default: return null;
+            }
+        }
+    }
+}
+'@
 function ConvertFrom-JsonText {
     # Windows PowerShell 5.1: JavaScriptSerializer を使用 (大文字小文字違いのキーや巨大JSONでも失敗しにくい)
-    # PowerShell 7 以降: JavaScriptSerializer (System.Web.Extensions) が存在しないため ConvertFrom-Json -AsHashtable を使う
+    # PowerShell 7 以降: JavaScriptSerializer (System.Web.Extensions) が無いため System.Text.Json (下の XRayTool.JsonReader) を使う。
+    #   C# をコンパイルできない環境に限り ConvertFrom-Json -AsHashtable に戻す (7.4 以前では日時らしい文字列が変換される)。
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
     if ($null -eq $script:JsonParserKind) {
         $script:JsonParserKind = 'Hashtable'
@@ -35,6 +71,15 @@ function ConvertFrom-JsonText {
         if ($PSVersionTable.PSEdition -eq 'Desktop') {
             Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
             $script:JsonParserKind = 'JavaScriptSerializer'
+        } else {
+            # PowerShell 7.0〜7.4 の ConvertFrom-Json は日時らしい文字列を DateTime に変換してしまう
+            # (例: "2026-12-10T04:45:00.123Z" → "12/10/2026 04:45:00"。ミリ秒とタイムゾーンが消える)。
+            # System.Text.Json で値を書かれたまま (5.1 の JavaScriptSerializer と同じ形) 読む。
+            # C# のコンパイルが使えない環境 (制約付き言語モードなど) では ConvertFrom-Json に戻す。
+            try {
+                if (-not ('XRayTool.JsonReader' -as [type])) { Add-Type -TypeDefinition $script:XRayJsonReaderSource -ErrorAction Stop }
+                $script:JsonParserKind = 'SystemTextJson'
+            } catch { Write-Verbose $_.Exception.Message }
         }
     }
     if ($script:JsonParserKind -eq 'JavaScriptSerializer') {
@@ -43,6 +88,7 @@ function ConvertFrom-JsonText {
         $ser.RecursionLimit = 1000
         return , $ser.DeserializeObject($Text)
     }
+    if ($script:JsonParserKind -eq 'SystemTextJson') { return , [XRayTool.JsonReader]::Parse($Text) }
     $p = @{ AsHashtable = $true; Depth = 1000 }
     # 日時らしい文字列を DateTime に変換させない (PowerShell 7.5 以降)
     if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $p['DateKind'] = 'String' }

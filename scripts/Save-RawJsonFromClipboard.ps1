@@ -43,6 +43,10 @@ function Save-ClipboardJson {
     try {
         $parsed = ConvertFrom-JsonText $json
         $traces = Get-TraceObjects $parsed
+        foreach ($trace in $traces) {
+            if ($trace.Error) { throw $trace.Error }
+            if ($trace.Docs.Count -eq 0) { throw 'セグメントが含まれていません。' }
+        }
     } catch {
         Write-Host ("  X-RayのJSONとして解釈できません: {0}" -f $_.Exception.Message) -ForegroundColor Red
         return $false
@@ -54,10 +58,19 @@ function Save-ClipboardJson {
     if (-not $traceId) { $traceId = 'trace_' + (Get-Date -Format 'yyyyMMdd_HHmmss') }
     $safe = ($traceId -replace '[^0-9A-Za-z\-_]', '_')
     $path = Join-Path $OutputDir ($safe + '.json')
-    $note = '新規'
-    if (Test-Path -LiteralPath $path) { $note = '上書き' }
-    [System.IO.File]::WriteAllText($path, $json, (New-Object System.Text.UTF8Encoding $false))
-    Write-Host ("  保存しました({0}): {1}" -f $note, $path) -ForegroundColor Green
+    $path = Resolve-ToolPath $path
+    $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+    while ($true) {
+        try { $file = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write); break }
+        catch [IO.IOException] {
+            if (-not [IO.File]::Exists($path)) { throw }
+            $suffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
+            $path = Resolve-ToolPath (Join-Path $OutputDir ("${safe}_$suffix.json"))
+        }
+    }
+    try { $file.Write($bytes, 0, $bytes.Length) }
+    finally { $file.Dispose() }
+    Write-Host ("  保存しました: {0}" -f $path) -ForegroundColor Green
     return $true
 }
 

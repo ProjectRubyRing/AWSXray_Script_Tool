@@ -21,6 +21,7 @@ function It {
     catch { $script:fail++; Write-Host ("  [FAIL] {0}`n         {1}" -f $Name, $_.Exception.Message) -ForegroundColor Red }
 }
 function Assert-Equal { param($Expected, $Actual, [string]$What = '')
+    if (($null -eq $Expected) -ne ($null -eq $Actual)) { throw ("{0}: expected <{1}> but was <{2}>" -f $What, $Expected, $Actual) }
     if ($Expected -is [double] -or $Actual -is [double]) {
         if ([math]::Abs([double]$Expected - [double]$Actual) -gt 1e-6) { throw ("{0}: expected <{1}> but was <{2}>" -f $What, $Expected, $Actual) }
     } elseif ($Expected -ne $Actual) { throw ("{0}: expected <{1}> but was <{2}>" -f $What, $Expected, $Actual) }
@@ -59,6 +60,34 @@ It '開始時刻の無いルートは末尾に並ぶ' {
     $j = '{"Segments":[{"Document":{"id":"x","name":"nostart"}},{"Document":{"id":"y","name":"ok","start_time":10,"end_time":11}}]}'
     $m = Get-Model $j
     Assert-Equal 'y' $m.Nodes[0].Id 'first node'
+}
+
+It '独立セグメントは trace_id ごとに分離し、ID 不明分とも混ぜない' {
+    $j = '[{"trace_id":"1-a","id":"a","start_time":10,"end_time":11},{"trace_id":"1-b","id":"b","start_time":100,"end_time":101},{"trace_id":"1-a","id":"a2","start_time":10,"end_time":10.5},{"id":"unknown","start_time":1,"end_time":2}]'
+    $t = Get-TraceObjects (ConvertFrom-JsonText $j)
+    Assert-Equal 3 $t.Count
+    Assert-Equal '1-a' $t[0].TraceId
+    Assert-Equal 2 $t[0].Docs.Count
+    Assert-Equal 1000.0 (New-XRayTraceModel $t[0]).TotalMs
+    Assert-Equal '1-b' $t[1].TraceId
+    Assert-Equal '' $t[2].TraceId
+}
+It '子セグメントの HTTP 503 と処理中のノードを OK としない' {
+    $m = Get-Model (New-Doc @(
+        @{ id = 'remote'; name = 'downstream'; start_time = 1000.1; end_time = 1000.2; http = @{ response = @{ status = 503 } } },
+        @{ id = 'pending'; name = 'pending'; start_time = 1000.3; in_progress = $true }
+    ))
+    Assert-Equal 'Fault' (Get-Node $m 'remote').Status
+    Assert-Equal 'Pending' (Get-Node $m 'pending').Status
+    Assert-Equal 'Fault' (Get-OverallStatus $m.Nodes)
+    Assert-Equal 0 @(Get-NodeErrorRows (Get-Node $m 'pending')).Count
+}
+It '逆転した時刻と非有限値を時間集計に含めない' {
+    $m = Get-Model '{"id":"a","start_time":10,"end_time":11,"subsegments":[{"id":"bad","start_time":999,"end_time":9}]}'
+    Assert-Equal 1000.0 $m.TotalMs
+    Assert-Equal $null (Get-Node $m 'bad').DurationMs
+    Assert-Equal $null (ConvertTo-Double 'NaN')
+    Assert-Equal $null (ConvertTo-Double 'Infinity')
 }
 
 Write-Host '分類 (Java / DB クエリ / DB 借り受け / DB 初期接続)'
@@ -109,6 +138,12 @@ It 'db.system 付きの getConnection (新しい OpenTelemetry エージェン�
 It 'DB の文脈が無い connect は初期接続にしない (例: 名前だけの connect)' {
     $m = Get-Model (New-Doc @(@{ id = 's1'; name = 'connect'; start_time = 1000.1; end_time = 1000.2 }))
     Assert-Equal 'App' (Get-Node $m 's1').Category 'plain connect'
+}
+
+It 'HTTP クライアントの getConnection を DB 借り受けと誤認しない' {
+    $m = Get-Model (New-Doc @(@{ id = 's1'; name = 'ApacheHttpClient.getConnection'; namespace = 'remote'; start_time = 1000.1; end_time = 1000.2 }))
+    Assert-Equal 'Remote' (Get-Node $m 's1').Category
+    Assert-Equal 0 $m.Analysis.DbEvents.Count
 }
 
 Write-Host '自己時間 / バケット'
@@ -193,6 +228,85 @@ try {
         $out = Join-Path $outDir 'list.json'
         & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Root 'samples') -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } | Out-Null
         Assert-True ([IO.File]::ReadAllText($out).Contains('TableStyleMedium1')) 'monotone table'
+    }
+    It 'CSV は引用符付き URL・列順の変更・欠落値を正しく扱う' {
+        $csv = Join-Path $outDir 'input.csv'
+        $lines = @(
+            'Duration,Trace ID,URL address,Response time,HTTP method,Response code,Trace status',
+            '2 s,1-67571503-00112233445566778899aabe,"https://example.com/Orders?q=a,b",14 ms,GET,503,Fault',
+            '3 s,1-67571503-00112233445566778899aabf,https://example.com/orders,,GET,200,OK'
+        )
+        [IO.File]::WriteAllLines($csv, $lines)
+        $out = Join-Path $outDir 'csv.json'
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $out -ExcelFactory { New-Object XRayMock.Application }
+        $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
+        $cells = $j.sheets[0].cells
+        Assert-Equal 'https://example.com/Orders?q=a,b' ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 7 }).v 'quoted URL'
+        Assert-Equal 14 ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 9 }).v 'response ms'
+        Assert-Equal 2000 ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 10 }).v 'duration ms'
+        Assert-Equal $null ($cells | Where-Object { $_.r -eq 3 -and $_.c -eq 9 }).v 'missing response ms'
+        Assert-Equal 2 @($j.sheets[1].cells | Where-Object { $_.r -gt 1 -and $_.c -eq 1 -and $_.v }).Count 'case-sensitive URL groups'
+    }
+    It 'ヘッダーなしの複数行形式では URL 内のトレースIDで行を分割しない' {
+        $input = Join-Path $outDir 'multiline.txt'
+        $out = Join-Path $outDir 'multiline.json'
+        [IO.File]::WriteAllLines($input, @('1-67571503-00112233445566778899aabe', 'OK', '14 ms', 'https://example.com/1-67571503-00112233445566778899aabf', '200'))
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $input -OutputPath $out -ExcelFactory { New-Object XRayMock.Application }
+        $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
+        Assert-Equal 1 @($j.sheets[0].cells | Where-Object { $_.r -gt 1 -and $_.c -eq 2 -and $_.v }).Count 'trace rows'
+        Assert-Equal 200 ($j.sheets[0].cells | Where-Object { $_.r -eq 2 -and $_.c -eq 8 }).v 'HTTP code'
+    }
+    It '壊れたトレースの後にある正常トレースも出力し、部分失敗を終了コード 3 で返す' {
+        $inDir = Join-Path $outDir 'mixed'
+        [void][IO.Directory]::CreateDirectory($inDir)
+        [IO.File]::WriteAllText((Join-Path $inDir 'mixed.json'), '{"Traces":[{"Id":"bad","Segments":[{"Document":"{"}]},{"Id":"good","Segments":[{"Document":{"id":"good","start_time":1,"end_time":2}}]}]}')
+        $out = Join-Path $outDir 'partial.json'
+        & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $inDir -OutputPath $out -ExcelFactory { New-Object XRayMock.Application }
+        Assert-Equal 3 $LASTEXITCODE 'partial exit status'
+        $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
+        Assert-Equal 2 $j.sheets.Count 'index + one trace'
+        Assert-Equal 'mixed_2' $j.sheets[1].name
+    }
+    It '既存レポートを無指定で上書きしない' {
+        $out = Join-Path $outDir 'existing.xlsx'
+        [IO.File]::WriteAllText($out, 'keep')
+        $threw = $false
+        try { & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Root 'samples') -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } }
+        catch { $threw = $true }
+        Assert-True $threw 'existing path rejected'
+        Assert-Equal 'keep' ([IO.File]::ReadAllText($out))
+    }
+    It 'クリップボードから同じトレースを再保存しても前回の JSON を残す' {
+        $stash = Join-Path $outDir 'clipboard'
+        [void][IO.Directory]::CreateDirectory($stash)
+        $id = '1-67571503-00112233445566778899aabe'
+        $dest = Join-Path $stash ($id + '.json')
+        [IO.File]::WriteAllText($dest, 'original')
+        function Get-Clipboard { param([switch]$Raw) '{"trace_id":"1-67571503-00112233445566778899aabe","id":"a","start_time":1,"end_time":2}' }
+        & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -OutputDir $stash -Once
+        Assert-Equal 0 $LASTEXITCODE
+        Assert-Equal 'original' ([IO.File]::ReadAllText($dest))
+        Assert-Equal 2 @(Get-ChildItem -LiteralPath $stash -Filter '*.json').Count
+    }
+    It '正常なガイドを復元でき、破損 Base64 では既存ファイルを保持する' {
+        $restore = Join-Root 'scripts\Restore-XlsxFromBase64.ps1'
+        $orig = Join-Root 'XRay_Guide.xlsx'
+        $out = Join-Path $outDir 'restored.xlsx'
+        $base64 = Join-Root 'XRay_Guide.xlsx.base64.txt'
+        [IO.File]::WriteAllText($out, 'backup content')
+        & $restore -InputPath $base64 -OutputPath $out
+        $hash = (Get-FileHash -LiteralPath $orig).Hash
+        Assert-Equal $hash (Get-FileHash -LiteralPath $out).Hash
+        $bak = @(Get-ChildItem -LiteralPath $outDir -Filter 'restored.xlsx.*.bak')
+        Assert-Equal 1 $bak.Count
+        Assert-Equal 'backup content' ([IO.File]::ReadAllText($bak[0].FullName))
+        $bad = Join-Path $outDir 'broken.base64.txt'
+        [IO.File]::WriteAllText($bad, 'UEsAAA==')
+        & $restore -InputPath $bad -OutputPath $out -Force
+        Assert-Equal 3 $LASTEXITCODE 'invalid ZIP exit status'
+        Assert-Equal $hash (Get-FileHash -LiteralPath $out).Hash
+        & $restore -InputPath $base64 -OutputPath $out -Force
+        Assert-Equal $hash (Get-FileHash -LiteralPath $out).Hash
     }
     It '名前・注記・URL/SQL の列幅が内容 (長い DB エンドポイント・注記) を収める' {
         $models = New-Object System.Collections.Generic.List[object]

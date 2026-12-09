@@ -27,32 +27,52 @@ if (-not (Test-Path -LiteralPath $InputPath -PathType Leaf)) {
     exit 1
 }
 
-$text = [System.IO.File]::ReadAllText($InputPath)
-$clean = [regex]::Replace($text, '[^A-Za-z0-9+/=]', '')
-if ($clean.Length -eq 0 -or ($clean.Length % 4) -ne 0) {
-    Write-Host 'Base64として不正です(文字数が4の倍数ではありません)。ファイルが途中で切れていないか確認してください。' -ForegroundColor Red
-    exit 2
-}
 try {
-    $bytes = [System.Convert]::FromBase64String($clean)
+    # FromBase64String は改行と空白を許可。不正文字は黙って削除しない。
+    $bytes = [Convert]::FromBase64String([IO.File]::ReadAllText($InputPath))
 } catch {
     Write-Host ("Base64のデコードに失敗しました: {0}" -f $_.Exception.Message) -ForegroundColor Red
     exit 2
 }
-# xlsx は ZIP 形式 (先頭 'PK')
-if ($bytes.Length -lt 4 -or $bytes[0] -ne 0x50 -or $bytes[1] -ne 0x4B) {
-    Write-Host '復元データが xlsx(ZIP) 形式ではありません。Base64ファイルの内容を確認してください。' -ForegroundColor Red
+
+try {
+    Add-Type -AssemblyName System.IO.Compression
+    $stream = [IO.MemoryStream]::new($bytes, $false)
+    try {
+        $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read)
+        try {
+            foreach ($required in @('[Content_Types].xml', '_rels/.rels', 'xl/workbook.xml')) {
+                if ($null -eq $zip.GetEntry($required)) { throw "必須パーツがありません: $required" }
+            }
+        } finally { $zip.Dispose() }
+    } finally { $stream.Dispose() }
+} catch {
+    Write-Host ("復元データは有効な Excel ZIP パッケージとして認識できません: {0}" -f $_.Exception.Message) -ForegroundColor Red
     exit 3
 }
 
-if ((Test-Path -LiteralPath $OutputPath) -and -not $Force) {
-    $backup = '{0}.{1:yyyyMMdd_HHmmss}.bak' -f $OutputPath, (Get-Date)
-    Move-Item -LiteralPath $OutputPath -Destination $backup
-    Write-Host ("既存ファイルを退避しました: {0}" -f $backup) -ForegroundColor Yellow
-}
+$OutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
 $dir = Split-Path -Parent $OutputPath
-if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
-[System.IO.File]::WriteAllBytes($OutputPath, $bytes)
+if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
+# 同じディレクトリで書き込みを完了してから置換。失敗時に既存ファイルを退避先へ移動したままにしない。
+$tmp = Join-Path $dir ('.xray-' + [guid]::NewGuid().ToString('N') + '.tmp')
+try {
+    [IO.File]::WriteAllBytes($tmp, $bytes)
+    if ([IO.File]::Exists($OutputPath)) {
+        if ($Force) {
+            # .NET Framework でも利用できる Move の上書き代替。PowerShell の $null は string 引数に空文字として渡ることがある。
+            [IO.File]::Replace($tmp, $OutputPath, [System.Management.Automation.Language.NullString]::Value)
+        } else {
+            $backup = '{0}.{1:yyyyMMdd_HHmmss_fff}.{2}.bak' -f $OutputPath, (Get-Date), [guid]::NewGuid().ToString('N').Substring(0, 8)
+            [IO.File]::Replace($tmp, $OutputPath, $backup)
+            Write-Host ("既存ファイルを退避しました: {0}" -f $backup) -ForegroundColor Yellow
+        }
+    } else {
+        [IO.File]::Move($tmp, $OutputPath)
+    }
+} finally {
+    if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
+}
 
 $hash = (Get-FileHash -LiteralPath $OutputPath -Algorithm SHA256).Hash
 Write-Host ("復元しました: {0} ({1:N0} bytes)" -f $OutputPath, $bytes.Length) -ForegroundColor Green

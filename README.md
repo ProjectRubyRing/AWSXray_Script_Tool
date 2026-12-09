@@ -24,7 +24,7 @@ AWSXray_Script_Tool/
 ├── config.psd1                        # 設定ファイル（既定リージョン・タイムライン列数・遅い借り受けのしきい値）
 │
 ├── 1_SaveRawJsonFromClipboard.bat     # [起動用] クリップボードの Raw data JSON を保存
-├── 2_ConvertJsonToExcel.bat           # [起動用] input\json\*.json を Excel に変換（1JSON=1シート）
+├── 2_ConvertJsonToExcel.bat           # [起動用] input\json\*.json を Excel に変換（1トレース=1シート）
 ├── 3_FormatTraceList.bat              # [起動用] input\tracelist\ のトレース一覧テキストを Excel 化
 ├── 3_FormatTraceList_Clipboard.bat    # [起動用] クリップボードのトレース一覧を直接 Excel 化
 ├── 4_RestoreExcelFromBase64.bat       # [起動用] Base64テキストから XRay_Guide.xlsx を復元
@@ -62,29 +62,36 @@ tests/                                 # 自動テスト（Excel 不要。模擬
    ※ フィルタ式の書き方は [docs/XRay_Filter_Expressions.md](docs/XRay_Filter_Expressions.md) または [XRay_Guide.xlsx](XRay_Guide.xlsx) を参照してください。
 2. **トレース一覧を整形する（任意・件数が多いとき）**  
    検索結果のトレース一覧表を範囲選択してコピー（`Ctrl+C`）し、`3_FormatTraceList_Clipboard.bat`（または `input\tracelist\` に `.txt` 保存して `3_FormatTraceList.bat`）を実行します。  
-   `output\XRay_TraceList_YYYYMMDD_HHMMSS.xlsx` が出力され、Excel上でフィルタ・ソート・URL別の応答時間集計（平均 / P95 / 最大）が確認できます。
+   `output\XRay_TraceList_YYYYMMDD_HHMMSS_mmm.xlsx` が出力され、Excel上でフィルタ・ソート・URL別の応答時間集計（平均 / P95 / 最大）が確認できます。
 3. **詳細を見たいトレースの「Raw data」を取得する**  
    コンソール（または整形したExcelのトレースIDリンク）からトレース詳細画面を開き、**「Raw data（未加工データ）」** タブ/セクションを表示して JSON 全体をコピー（`Ctrl+C`）します。
 4. **JSON を保存する**  
-   - **簡単な方法**: `1_SaveRawJsonFromClipboard.bat` を起動し、コピーした状態で `Enter` を押すと `input\json\<トレースID>.json` として保存されます（複数のトレースを連続でコピー→Enter で保存可能。`q` + `Enter` で終了）。
+   - **簡単な方法**: `1_SaveRawJsonFromClipboard.bat` を起動し、コピーした状態で `Enter` を押すと `input\json\<トレースID>.json` として保存されます（同名があれば別名で保存）（複数のトレースを連続でコピー→Enter で保存可能。`q` + `Enter` で終了）。
    - **手動配置**: メモ帳やエディタに貼り付けて `input\json\任意の名前.json`（UTF-8）として保存しても構いません。
-5. **Excel に変換する（1 JSON ファイル = 1 シート）**  
+5. **Excel に変換する（1 トレース = 1 シート）**
    `2_ConvertJsonToExcel.bat` をダブルクリックします。  
-   `input\json\` 内の全 `.json` ファイルが読み込まれ、`output\XRay_Trace_YYYYMMDD_HHMMSS.xlsx` に出力されます。
+   `input\json\` 内の全 `.json` ファイルが読み込まれ、`output\XRay_Trace_YYYYMMDD_HHMMSS_mmm.xlsx` に出力されます。
 
 ---
+
+## 入力形式と失敗時の動作
+
+- CSV はカンマ区切り、文字コード UTF-8、`Trace ID`（または `トレース ID`）見出し付きです。引用符で囲まれた値にカンマがあっても処理できます。見出し付き TSV も列名で読み、`Response time` と `Duration` を区別します。
+- 見出しなしのコピー形式は従来の推測処理です。応答時間・所要時間の順序や欠落を厳密に区別したい場合は、見出し付きで入力してください。
+- Raw data の JSON に複数トレースがある場合、トレースごとに別シートにします。正常分だけの出力時は終了コード 3、出力できるトレースがない場合は 2 を返します。
+- 2・3 の PowerShell スクリプトで既存の出力に上書きする場合は `-Force` が必要です。既定の出力名の末尾 `mmm` はミリ秒です。
 
 ## 各機能の詳細
 
 ### 1. Raw data JSON → Excel 変換（`2_ConvertJsonToExcel.bat`）
 
-1つの JSON ファイルを 1 つのワークシートに出力し、先頭に全体の `Index` シートを作成します。
+各トレースを別のワークシートに出力し、先頭に全体の `Index` シートを作成します。
 配色はモノトーン（黒・グレー・白）が基調で、色は「処理の分類」と「異常ステータス」にだけ使います。
 
 各トレースシートは次の 6 セクションです。
 
 1. **サマリ**  
-   トレースID、開始時刻（ローカル / UTC）、所要時間（セグメントから算出・JSON の Duration）、ステータス（Fault / Throttle / Error / OK）、セグメント数/サブセグメント数、ルートの HTTP メソッド/URL/ステータス、関与サービス、**DB クエリ / DB プール借り受け / DB 初期接続の件数・合計・最大**、`LimitExceeded`。初期接続が 1 件以上あると紫の太字で表示します。
+   トレースID、開始時刻（ローカル / UTC）、所要時間（セグメントから算出・JSON の Duration）、ステータス（Fault / Throttle / Error / Pending / OK）、セグメント数/サブセグメント数、ルートの HTTP メソッド/URL/ステータス、関与サービス、**DB クエリ / DB プール借り受け / DB 初期接続の件数・合計・最大**、`LimitExceeded`。初期接続が 1 件以上あると紫の太字で表示します。
 2. **処理時間の内訳（自己時間）**  
    分類ごとの件数・自己時間・割合・最大所要をバー付きで表示します。自己時間は「所要時間から子ノードの区間を除いた時間」です（並行処理があると合計が全体の所要を超えることがあります）。
 3. **DB 接続イベント（プール借り受け・初期接続）**  
@@ -102,7 +109,7 @@ tests/                                 # 自動テスト（Excel 不要。模擬
 |---|---|---|
 | Java処理 | グレー | セグメント本体（API Gateway など AWS マネージドの origin 以外）と、namespace の無いローカルのサブセグメント |
 | DBクエリ | 青 | `sql` 属性、`db.system` / `db.statement` などの属性（annotations / metadata）、DynamoDB 呼び出し |
-| DB借り受け | 黄土 | 名前（または `code.function`）が `getConnection` / `borrowConnection` / `acquireConnection` など |
+| DB借り受け | 黄土 | 名前（または `code.function`）が `getConnection` / `borrowConnection` / `acquireConnection` などで、DB 関連属性・クラス名・親ノードなどの根拠がある |
 | DB初期接続 | 紫 | DB の文脈（`sql`・`db.*` 属性、借り受けの内側、名前に jdbc / datasource / pool / Driver など）での `connect` / `createConnection` / `newConnection` など |
 | 外部/AWS | 淡いグレー | namespace が `remote` / `aws`、HTTP の URL、AWS SDK の operation、API Gateway・Lambda サービスなどのセグメント |
 | 初期化 | 茶灰 | Lambda の `Initialization` など |
@@ -113,7 +120,7 @@ tests/                                 # 自動テスト（Excel 不要。模擬
 - **X-Ray SDK for Java の SQL 計装（`TracingDataSource` / `TracingInterceptor`）はクエリしか記録しません。** プールからの借り受けや物理接続はサブセグメントにならないため、この場合は「DB 接続イベント: 検出なし」と表示されます。
 - 借り受け・初期接続を Excel で見えるようにするには、アプリ側で次のどちらかが必要です。
   - OpenTelemetry Java エージェント（ADOT）で `otel.instrumentation.jdbc-datasource.enabled=true` を指定する（既定は無効）。`HikariDataSource.getConnection` / `WrapperDataSource.getConnection` などのスパンが記録され、「DB借り受け」として表示されます。
-  - 自前のサブセグメントを作る。名前は借り受けなら `getConnection`、物理接続なら `connect` / `createConnection` を含めます（例: `OrderDS.getConnection` の内側に `Driver.connect`）。
+  - 自前のサブセグメントを作る。借り受けと物理接続を分け、DB を示す属性やクラス名を付けます（例: `OrderDataSource.getConnection` の内側に `Driver.connect`）。
 - 物理接続のスパンが無く、借り受けが `config.psd1` の `SlowBorrowMs`（既定 50ms）以上かかった場合は、注記に「借り受けが 50ms 以上（推定: 物理接続の新規作成 または プールの空き待ち）」と書きます。これは推定なので、初期接続の件数には数えません。
 
 #### 対応している JSON 形式

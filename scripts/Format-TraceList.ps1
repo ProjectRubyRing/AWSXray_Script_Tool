@@ -18,18 +18,21 @@ param(
     [string]$Region,
     [switch]$Clipboard,
     # テスト用: Excel.Application の代わりに使うオブジェクトを返すスクリプトブロック (通常は指定しない)
-    [scriptblock]$ExcelFactory
+    [scriptblock]$ExcelFactory,
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'XRayCommon.ps1')
 
+$inputWasExplicit = $PSBoundParameters.ContainsKey('InputPath')
 $root = Get-ToolRoot
 $cfg = Get-ToolConfig
 if (-not $Region) { $Region = [string]$cfg.Region }
 if (-not $InputPath) { $InputPath = Join-Path (Join-Path $root 'input') 'tracelist' }
-if (-not $OutputPath) { $OutputPath = Join-Path (Join-Path $root 'output') ('XRay_TraceList_{0:yyyyMMdd_HHmmss}.xlsx' -f (Get-Date)) }
+if (-not $OutputPath) { $OutputPath = Join-Path (Join-Path $root 'output') ('XRay_TraceList_{0:yyyyMMdd_HHmmss_fff}.xlsx' -f (Get-Date)) }
 $OutputPath = Resolve-ToolPath $OutputPath
+if (-not $Force -and (Test-Path -LiteralPath $OutputPath)) { throw "既存の出力を上書きしません。別名を指定するか -Force を使ってください: $OutputPath" }
 
 $IdRegex = '1-[0-9a-fA-F]{8}-[0-9a-fA-F]{24}'
 $StatusRegex = '^(OK|Error|Fault|Throttle|Throttled|Pending|Partial|正常|エラー|障害|エラー率|スロットル)$'
@@ -51,7 +54,8 @@ function ConvertTo-Ms {
     param([string]$Text)
     $m = [regex]::Match($Text.Trim(), $TimeRegex)
     if (-not $m.Success) { return $null }
-    $v = [double]::Parse($m.Groups[1].Value, [System.Globalization.CultureInfo]::InvariantCulture)
+    $v = ConvertTo-Double $m.Groups[1].Value
+    if ($null -eq $v) { return $null }
     switch ($m.Groups[3].Value) {
         's' { return $v * 1000.0 }
         'ms' { return $v }
@@ -65,12 +69,13 @@ function Read-TraceListRecords {
     $cur = $null
     foreach ($line in $Lines) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
-        if ($line -match $IdRegex) {
+        $cells = @(Split-LineCells $line)
+        if (@($cells | Where-Object { $_.Trim() -match ('^' + $IdRegex + '$') }).Count -gt 0) {
             $cur = [pscustomobject]@{ Cells = (New-Object System.Collections.Generic.List[string]); Source = $Source }
             $records.Add($cur)
         }
         if ($null -eq $cur) { continue }   # ヘッダ行などID出現前は読み飛ばす
-        foreach ($c in (Split-LineCells $line)) {
+        foreach ($c in $cells) {
             $t = $c.Trim()
             if ($t) { $cur.Cells.Add($t) }
         }
@@ -89,12 +94,10 @@ function ConvertTo-TraceEntry {
     foreach ($cell in $Record.Cells) {
         $c = $cell
         if (-not $e.TraceId) {
-            $m = [regex]::Match($c, $IdRegex)
+            $m = [regex]::Match($c, ('^' + $IdRegex + '$'))
             if ($m.Success) {
                 $e.TraceId = $m.Value.ToLowerInvariant()
-                $rest = ($c.Replace($m.Value, '')).Trim()
-                if (-not $rest) { continue }
-                $c = $rest
+                continue
             }
         }
         $mAge = [regex]::Match($c, '^(.*?)\s*\((' + $TimestampRegex + '[^)]*)\)$')
@@ -120,6 +123,98 @@ function ConvertTo-TraceEntry {
     return [pscustomobject]$e
 }
 
+# CSV / 見出し付き TSV は列名でマッピングする。位置や値の見た目では推測しない。
+$TraceListHeaders = @{
+    'Trace ID' = 'TraceId'; 'トレース ID' = 'TraceId'; 'トレースID' = 'TraceId'
+    'Trace status' = 'Status'; 'Status' = 'Status'; 'ステータス' = 'Status'; 'トレースステータス' = 'Status'
+    'Timestamp (Age)' = 'Timestamp'; 'Timestamp' = 'Timestamp'; 'タイムスタンプ' = 'Timestamp'; 'タイムスタンプ (経過時間)' = 'Timestamp'
+    'Age' = 'Age'; '経過時間' = 'Age'
+    'Response code' = 'Code'; 'レスポンスコード' = 'Code'; 'HTTP status code' = 'Code'
+    'Response time' = 'ResponseMs'; 'レスポンスタイム' = 'ResponseMs'; '応答時間' = 'ResponseMs'
+    'Response time [ms]' = 'ResponseMsNumber'; 'レスポンスタイム[ms]' = 'ResponseMsNumber'
+    'Duration' = 'DurationMs'; '所要時間' = 'DurationMs'; 'Duration [ms]' = 'DurationMsNumber'; 'Duration[ms]' = 'DurationMsNumber'
+    'HTTP method' = 'Method'; 'HTTPメソッド' = 'Method'; 'メソッド' = 'Method'
+    'URL address' = 'Url'; 'URL' = 'Url'; 'URL アドレス' = 'Url'
+    'Client IP' = 'ClientIp'; 'クライアント IP' = 'ClientIp'; 'クライアントIP' = 'ClientIp'
+}
+
+function Read-TabularTraceEntries {
+    param([string]$Text, [string]$Source, [string]$Delimiter)
+    if ($PSVersionTable.PSVersion.Major -le 5) { Add-Type -AssemblyName Microsoft.VisualBasic }
+    $reader = [IO.StringReader]::new($Text)
+    $parser = $null
+    try {
+        $parser = [Microsoft.VisualBasic.FileIO.TextFieldParser]::new($reader)
+        $parser.SetDelimiters($Delimiter)
+        $header = $parser.ReadFields()
+        $fields = @($header | ForEach-Object { $TraceListHeaders[$_.Trim()] })
+        if (@($fields | Where-Object { $_ -eq 'TraceId' }).Count -ne 1) {
+            throw "Trace ID 列を1つ含む見出しが必要です: $Source"
+        }
+        $seenFields = @{}
+        foreach ($field in $fields) {
+            if (-not $field) { continue }
+            $key = $field -replace 'Number$'
+            if ($seenFields.ContainsKey($key)) { throw "同じ意味の列が複数あります ($key): $Source" }
+            $seenFields[$key] = $true
+        }
+        $invalid = 0
+        while (-not $parser.EndOfData) {
+            $values = $parser.ReadFields()
+            if ($values.Count -ne $header.Count) { $invalid++; continue }
+            $e = ConvertTo-TraceEntry ([pscustomobject]@{ Source = $Source; Cells = @() })
+            $other = New-Object 'System.Collections.Generic.List[string]'
+            for ($i = 0; $i -lt $values.Count; $i++) {
+                $v = $values[$i]
+                if (-not $v) { continue }
+                switch ($fields[$i]) {
+                    'TraceId' { if ($v -match ('^' + $IdRegex + '$')) { $e.TraceId = $v.ToLowerInvariant() } }
+                    'Code' { if ($v -match '^[1-5]\d{2}$') { $e.Code = [int]$v } }
+                    'Method' { $e.Method = $v.ToUpperInvariant() }
+                    'ResponseMs' { $e.ResponseMs = ConvertTo-Ms $v }
+                    'DurationMs' { $e.DurationMs = ConvertTo-Ms $v }
+                    'ResponseMsNumber' { $e.ResponseMs = ConvertTo-Double $v }
+                    'DurationMsNumber' { $e.DurationMs = ConvertTo-Double $v }
+                    'Timestamp' {
+                        $m = [regex]::Match($v, '^(.*?)\s*\((' + $TimestampRegex + '[^)]*)\)$')
+                        if ($m.Success) {
+                            $e.Timestamp = $m.Groups[2].Value.Trim()
+                            if (-not $e.Age) { $e.Age = $m.Groups[1].Value.Trim() }
+                        } else { $e.Timestamp = $v }
+                    }
+                    default {
+                        if ($fields[$i]) { $e.($fields[$i]) = $v }
+                        else { $other.Add($v) }
+                    }
+                }
+            }
+            if (-not $e.TraceId) { $invalid++; continue }
+            $e.Other = $other -join ' ; '
+            $e
+        }
+        if ($invalid -gt 0) { Write-Warning "$Source : 列数または Trace ID が不正な $invalid 行を除外しました。" }
+    } finally {
+        if ($null -ne $parser) { $parser.Dispose() }
+        $reader.Dispose()
+    }
+}
+
+function Read-TraceListEntries {
+    param([string]$Text, [string]$Source, [switch]$Csv)
+    if ($Csv) { Read-TabularTraceEntries -Text $Text -Source $Source -Delimiter ','; return }
+    $lines = $Text -split "\r?\n"
+    $first = $lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
+    if ($first -and $first.Contains("`t")) {
+        foreach ($label in ($first -split "`t")) {
+            if ($TraceListHeaders[$label.Trim().Trim('"')] -eq 'TraceId') {
+                Read-TabularTraceEntries -Text $Text -Source $Source -Delimiter "`t"
+                return
+            }
+        }
+    }
+    foreach ($r in (Read-TraceListRecords -Lines $lines -Source $Source)) { ConvertTo-TraceEntry $r }
+}
+
 function Get-UrlKey {
     param([string]$Url)
     if (-not $Url) { return '(URLなし)' }
@@ -130,8 +225,6 @@ function Get-UrlKey {
 }
 
 # ================================================================ 入力
-$lines = @()
-$sources = New-Object System.Collections.Generic.List[string]
 $useClipboard = [bool]$Clipboard
 $fileList = @()
 if (-not $useClipboard) {
@@ -140,35 +233,36 @@ if (-not $useClipboard) {
     } elseif (Test-Path -LiteralPath $InputPath -PathType Leaf) {
         $fileList = @(Get-Item -LiteralPath $InputPath)
     }
-    if ($fileList.Count -eq 0) { $useClipboard = $true }
+    if ($fileList.Count -eq 0) {
+        if ($inputWasExplicit) { throw "指定した入力に対象ファイルがありません: $InputPath" }
+        $useClipboard = $true
+    }
 }
 
-$records = New-Object System.Collections.Generic.List[object]
-if ($useClipboard) {
+$parsedEntries = if ($useClipboard) {
     $text = Get-Clipboard -Raw
     if ([string]::IsNullOrWhiteSpace($text)) {
         Write-Host "入力がありません。$InputPath にトレース一覧を貼り付けた .txt を置くか、一覧をコピーしてください。" -ForegroundColor Yellow
         exit 1
     }
     Write-Host '入力: クリップボード'
-    foreach ($r in (Read-TraceListRecords -Lines ($text -split "\r?\n") -Source '(clipboard)')) { $records.Add($r) }
+    Read-TraceListEntries -Text $text -Source '(clipboard)'
 } else {
     foreach ($f in $fileList) {
         Write-Host ("入力: {0}" -f $f.FullName)
-        $t = [System.IO.File]::ReadAllText($f.FullName, [System.Text.Encoding]::UTF8)
-        foreach ($r in (Read-TraceListRecords -Lines ($t -split "\r?\n") -Source $f.Name)) { $records.Add($r) }
+        $t = [IO.File]::ReadAllText($f.FullName, [Text.Encoding]::UTF8)
+        Read-TraceListEntries -Text $t -Source $f.Name -Csv:($f.Extension -eq '.csv')
     }
 }
-if ($records.Count -eq 0) {
-    Write-Host 'トレースID (1-xxxxxxxx-xxxxxxxxxxxxxxxxxxxxxxxx) を含む行が見つかりませんでした。' -ForegroundColor Red
+if (@($parsedEntries).Count -eq 0) {
+    Write-Host 'トレースID (1-xxxxxxxx-xxxxxxxxxxxxxxxxxxxxxxxx) を持つ行が見つかりませんでした。' -ForegroundColor Red
     exit 2
 }
 
 $entries = New-Object System.Collections.Generic.List[object]
 $seen = @{}
 $dups = 0
-foreach ($r in $records) {
-    $e = ConvertTo-TraceEntry $r
+foreach ($e in $parsedEntries) {
     if (-not $e.TraceId) { continue }
     if ($seen.ContainsKey($e.TraceId)) { $dups++; continue }
     $seen[$e.TraceId] = $true
@@ -177,7 +271,7 @@ foreach ($r in $records) {
 Write-Host ("トレース: {0} 件 (重複除外 {1} 件)" -f $entries.Count, $dups)
 
 # ================================================================ 集計
-$groups = @{}
+$groups = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
 foreach ($e in $entries) {
     $key = '{0} {1}' -f $e.Method, (Get-UrlKey $e.Url)
     if (-not $groups.ContainsKey($key)) { $groups[$key] = New-Object System.Collections.Generic.List[object] }

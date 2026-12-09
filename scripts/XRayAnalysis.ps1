@@ -104,7 +104,7 @@ function Get-XRayNodeCategory {
     }
 
     if ((Test-XRayAnyMatch $cands $script:XRayConnectRegex) -and $inDbContext -and -not $hasStatement) { return 'DbConnect' }
-    if ((Test-XRayAnyMatch $cands $script:XRayBorrowRegex) -and -not $hasStatement -and $ns -ne 'aws') { return 'DbBorrow' }
+    if ((Test-XRayAnyMatch $cands $script:XRayBorrowRegex) -and $inDbContext -and -not $hasStatement -and $ns -ne 'aws') { return 'DbBorrow' }
     if ($hasDbAttr) { return 'DbQuery' }
     # 外部呼び出し / DB クエリの内側にある名前だけのサブセグメント (例: HTTP の connect / wait) は親の分類を引き継ぐ
     if (-not $ns -and ($parentCat -in @('Remote', 'DbQuery'))) { return $parentCat }
@@ -159,11 +159,11 @@ function Invoke-XRayTraceAnalysis {
         $n.Category = Get-XRayNodeCategory $n
         $n.CategoryCode = (Get-XRayCategoryDef $n.Category).Code
         $n.DurationMs = $null
-        if ($null -ne $n.Start -and $null -ne $n.End) { $n.DurationMs = ($n.End - $n.Start) * 1000.0 }
+        if ($null -ne $n.Start -and $null -ne $n.End -and $n.End -ge $n.Start) { $n.DurationMs = ($n.End - $n.Start) * 1000.0 }
     }
 
     foreach ($n in $nodes) {
-        if ($null -eq $n.Start -or $null -eq $n.End) { continue }
+        if ($null -eq $n.DurationMs) { continue }
         $ivs = New-Object System.Collections.Generic.List[object]
         foreach ($c in $n.Children) {
             if ($null -eq $c.Start) { continue }
@@ -191,7 +191,10 @@ function Invoke-XRayTraceAnalysis {
     $events = New-Object System.Collections.Generic.List[object]
     foreach ($n in $nodes) {
         $notes = New-Object System.Collections.Generic.List[string]
-        if ($n.InProgress -or ($null -ne $n.Start -and $null -eq $n.End)) { $notes.Add('処理中 (end_time なし): バーはトレース終端まで薄色で表示') }
+        if ($null -ne $n.Start -and $null -ne $n.End -and $n.End -lt $n.Start) { $notes.Add('時刻不整合: 終了が開始より前のため、時間を集計しません') }
+        elseif ($null -ne $n.Start -and $null -eq $n.End) {
+            $notes.Add('終了時刻なし: バーはトレース終端まで薄色で表示')
+        }
         if ($n.Category -eq 'DbConnect') {
             $notes.Add('DB への物理接続を新規作成 (初期接続)')
             $events.Add($n)

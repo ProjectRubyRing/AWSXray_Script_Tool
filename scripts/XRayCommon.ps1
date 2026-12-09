@@ -64,7 +64,12 @@ function Test-Truthy {
 function ConvertTo-Double {
     param($Value)
     if ($null -eq $Value) { return $null }
-    try { return [double]$Value } catch { return $null }
+    if ($Value -is [bool] -or ($Value -is [string] -and [string]::IsNullOrWhiteSpace($Value))) { return $null }
+    try {
+        $number = [double]$Value
+        if ([double]::IsNaN($number) -or [double]::IsInfinity($number)) { return $null }
+        return $number
+    } catch { return $null }
 }
 
 function ConvertTo-ScalarText {
@@ -87,24 +92,33 @@ function Get-TraceObjects {
     $addTrace = {
         param($t)
         $docs = New-Object System.Collections.Generic.List[object]
-        foreach ($seg in @(Get-Val $t 'Segments')) {
-            if ($null -eq $seg) { continue }
-            $d = Get-Val $seg 'Document'
-            if ($null -eq $d) { $d = $seg }
-            if ($d -is [string]) { $d = ConvertFrom-JsonText $d }
-            if ($d -is [System.Collections.IDictionary]) { $docs.Add($d) }
+        $parseError = $null
+        try {
+            foreach ($seg in @(Get-Val $t 'Segments')) {
+                if ($null -eq $seg) { continue }
+                $d = Get-Val $seg 'Document'
+                if ($null -eq $d) { $d = $seg }
+                if ($d -is [string]) { $d = ConvertFrom-JsonText $d }
+                if ($d -is [System.Collections.IDictionary]) { $docs.Add($d) }
+                else { throw 'Segment.Document が JSON オブジェクトではありません。' }
+            }
+        } catch {
+            $parseError = 'Segment.Document の解析に失敗しました。'
+            $docs.Clear()
         }
         $result.Add([pscustomobject]@{
                 TraceId       = [string](Get-Val $t 'Id')
                 Duration      = ConvertTo-Double (Get-Val $t 'Duration')
                 LimitExceeded = (Get-Val $t 'LimitExceeded')
                 Docs          = $docs
+                Error         = $parseError
             })
     }
 
     $items = @($Root)
 
-    $looseDocs = New-Object System.Collections.Generic.List[object]
+    # 独立したセグメントの配列は trace_id ごとに分ける (ID 不明分は別扱い)。
+    $looseTraces = [ordered]@{}
     foreach ($item in $items) {
         if ($item -isnot [System.Collections.IDictionary]) { continue }
         if ($item.ContainsKey('Traces')) {
@@ -112,12 +126,15 @@ function Get-TraceObjects {
         } elseif ($item.ContainsKey('Segments')) {
             & $addTrace $item
         } elseif ($item.ContainsKey('start_time') -or $item.ContainsKey('trace_id')) {
-            $looseDocs.Add($item)
+            $tid = [string](Get-Val $item 'trace_id')
+            if (-not $looseTraces.Contains($tid)) {
+                $looseTraces[$tid] = New-Object System.Collections.Generic.List[object]
+            }
+            $looseTraces[$tid].Add($item)
         }
     }
-    if ($looseDocs.Count -gt 0) {
-        $tid = [string](Get-Val $looseDocs[0] 'trace_id')
-        $result.Add([pscustomobject]@{ TraceId = $tid; Duration = $null; LimitExceeded = $null; Docs = $looseDocs })
+    foreach ($entry in $looseTraces.GetEnumerator()) {
+        $result.Add([pscustomobject]@{ TraceId = [string]$entry.Key; Duration = $null; LimitExceeded = $null; Docs = $entry.Value; Error = $null })
     }
     if ($result.Count -eq 0) { throw 'X-Rayトレース形式(Segments / Traces / セグメントドキュメント)として認識できません。' }
     return , $result
@@ -136,13 +153,13 @@ function New-XRayNode {
     $fault = Test-Truthy (Get-Val $Doc 'fault')
     $err = Test-Truthy (Get-Val $Doc 'error')
     $thr = Test-Truthy (Get-Val $Doc 'throttle')
-    if ($Kind -eq 'Segment' -and $null -ne $httpStatus) {
+    if ($null -ne $httpStatus) {
         if ($httpStatus -ge 500) { $fault = $true }
         elseif ($httpStatus -eq 429) { $thr = $true; $err = $true }
         elseif ($httpStatus -ge 400) { $err = $true }
     }
     $status = 'OK'
-    if ($fault) { $status = 'Fault' } elseif ($thr) { $status = 'Throttle' } elseif ($err) { $status = 'Error' }
+    if ($fault) { $status = 'Fault' } elseif ($thr) { $status = 'Throttle' } elseif ($err) { $status = 'Error' } elseif (Test-Truthy (Get-Val $Doc 'in_progress')) { $status = 'Pending' }
 
     $origin = Get-Val $Doc 'origin'
     if (-not $origin) { $origin = Get-Val $Doc 'namespace' }
@@ -247,8 +264,9 @@ function New-XRayTraceModel {
     foreach ($r in @($roots | Sort-Object @{ Expression = { $null -eq $_.Start } }, Start)) { Add-FlatNode -Node $r -Depth 0 -Out $flat -Visited $visited }
     foreach ($n in $nodes) { if (-not $visited.Contains($n)) { Add-FlatNode -Node $n -Depth 0 -Out $flat -Visited $visited } }
 
-    $starts = @($flat | Where-Object { $null -ne $_.Start } | ForEach-Object { $_.Start })
-    $ends = @($flat | ForEach-Object { if ($null -ne $_.End) { $_.End } elseif ($null -ne $_.Start) { $_.Start } } | Where-Object { $null -ne $_ })
+    $timed = @($flat | Where-Object { $null -ne $_.Start -and ($null -eq $_.End -or $_.End -ge $_.Start) })
+    $starts = @($timed | ForEach-Object { $_.Start })
+    $ends = @($timed | ForEach-Object { if ($null -ne $_.End) { $_.End } else { $_.Start } })
     $traceStart = $null; $traceEnd = $null
     if ($starts.Count -gt 0) { $traceStart = ($starts | Measure-Object -Minimum).Minimum }
     if ($ends.Count -gt 0) { $traceEnd = ($ends | Measure-Object -Maximum).Maximum }
@@ -273,7 +291,9 @@ function New-XRayTraceModel {
 function ConvertTo-LocalTimeText {
     param($Epoch, [switch]$Utc)
     if ($null -eq $Epoch) { return '' }
-    $dt = [DateTimeOffset]::FromUnixTimeMilliseconds([long][math]::Round($Epoch * 1000)).UtcDateTime
+    $ms = [math]::Round($Epoch * 1000)
+    if ($ms -lt -62135596800000 -or $ms -gt 253402300799999) { return '' }
+    $dt = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$ms).UtcDateTime
     if (-not $Utc) { $dt = $dt.ToLocalTime() }
     return $dt.ToString('yyyy-MM-dd HH:mm:ss.fff', [System.Globalization.CultureInfo]::InvariantCulture)
 }
@@ -319,7 +339,7 @@ function Get-NodeErrorRows {
     $out = New-Object System.Collections.Generic.List[object]
     $cause = Get-Val $Node.Doc 'cause'
     $hasExceptions = ($cause -is [System.Collections.IDictionary]) -and (@(Get-Val $cause 'exceptions' | Where-Object { $_ -is [System.Collections.IDictionary] }).Count -gt 0)
-    if ($Node.Status -eq 'OK' -and -not $hasExceptions) { return }
+    if ($Node.Status -in @('OK', 'Pending') -and -not $hasExceptions) { return }
     $found = $false
     if ($cause -is [System.Collections.IDictionary]) {
         foreach ($ex in @(Get-Val $cause 'exceptions')) {

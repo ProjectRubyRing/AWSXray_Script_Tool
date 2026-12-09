@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  X-Ray コンソールの「Raw data」JSON を Excel に変換する (1 JSON ファイル = 1 シート)。
+  X-Ray コンソールの「Raw data」JSON を Excel に変換する (1 トレース = 1 シート)。
 .DESCRIPTION
   input\json フォルダ内の *.json を読み込み、トレースごとに 1 シートを出力する。
   シート構成: サマリ / 処理時間の内訳 (自己時間) / DB 接続イベント / セグメント タイムライン / エラー・例外 / 詳細属性
@@ -17,7 +17,8 @@ param(
     [switch]$NoIndex,
     [switch]$Visible,
     # テスト用: Excel.Application の代わりに使うオブジェクトを返すスクリプトブロック (通常は指定しない)
-    [scriptblock]$ExcelFactory
+    [scriptblock]$ExcelFactory,
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,8 +28,9 @@ $ErrorActionPreference = 'Stop'
 $root = Get-ToolRoot
 $cfg = Get-ToolConfig
 if (-not $InputDir) { $InputDir = Join-Path (Join-Path $root 'input') 'json' }
-if (-not $OutputPath) { $OutputPath = Join-Path (Join-Path $root 'output') ('XRay_Trace_{0:yyyyMMdd_HHmmss}.xlsx' -f (Get-Date)) }
+if (-not $OutputPath) { $OutputPath = Join-Path (Join-Path $root 'output') ('XRay_Trace_{0:yyyyMMdd_HHmmss_fff}.xlsx' -f (Get-Date)) }
 $OutputPath = Resolve-ToolPath $OutputPath
+if (-not $Force -and (Test-Path -LiteralPath $OutputPath)) { throw "既存の出力を上書きしません。別名を指定するか -Force を使ってください: $OutputPath" }
 if ($Buckets -le 0) { $Buckets = [int]$cfg.TimelineBuckets }
 if ($Buckets -lt 10) { $Buckets = 10 }
 if ($Buckets -gt 200) { $Buckets = 200 }
@@ -62,17 +64,19 @@ foreach ($f in $files) {
             $name = [System.IO.Path]::GetFileNameWithoutExtension($f.Name)
             if ($traces.Count -gt 1) { $name = "${name}_$idx" }
             $idx++
-            $m = New-XRayTraceModel -TraceInfo $t -SourceName $f.Name
-            if ($m.Nodes.Count -eq 0) {
-                Write-Host ("  [スキップ] {0} : トレース {1} にセグメントが含まれていません。" -f $f.Name, $t.TraceId) -ForegroundColor Yellow
-                continue
+            try {
+                if ($t.Error) { throw $t.Error }
+                $m = New-XRayTraceModel -TraceInfo $t -SourceName $f.Name
+                if ($m.Nodes.Count -eq 0) { throw 'セグメントが含まれていません。' }
+                [void](Invoke-XRayTraceAnalysis -Model $m -SlowBorrowMs $SlowBorrowMs)
+                $models.Add([pscustomobject]@{ SheetBase = $name; Model = $m })
+                $okCount++
+            } catch {
+                $failed.Add(('{0} ({1})' -f $f.Name, $t.TraceId))
+                Write-Warning ('{0} : トレース {1} : {2}' -f $f.Name, $t.TraceId, $_.Exception.Message)
             }
-            [void](Invoke-XRayTraceAnalysis -Model $m -SlowBorrowMs $SlowBorrowMs)
-            $models.Add([pscustomobject]@{ SheetBase = $name; Model = $m })
-            $okCount++
         }
-        if ($okCount -eq 0) { throw 'セグメントが含まれていません。' }
-        Write-Host ("  [解析OK] {0}" -f $f.Name)
+        if ($okCount -gt 0) { Write-Host ("  [解析OK] {0} ({1}/{2} トレース)" -f $f.Name, $okCount, $traces.Count) }
     } catch {
         $failed.Add($f.Name)
         Write-Host ("  [解析NG] {0} : {1}" -f $f.Name, $_.Exception.Message) -ForegroundColor Red
@@ -91,3 +95,4 @@ try {
     Close-ExcelApplication -Excel $xl -Workbook $wb
 }
 if ($Visible) { Start-Process -FilePath $OutputPath }
+if ($failed.Count -gt 0) { exit 3 }

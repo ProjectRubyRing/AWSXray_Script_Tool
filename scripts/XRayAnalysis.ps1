@@ -1,0 +1,265 @@
+﻿# XRayAnalysis.ps1 - トレースの処理分類 (Java / DB クエリ / DB プール借り受け / DB 初期接続 など) と自己時間の算出
+# XRayCommon.ps1 から dot-source される。Excel には依存しない (単体テスト可能)。
+# 注意: このファイルは UTF-8 (BOM付き) で保存すること (Windows PowerShell 5.1 で日本語を正しく読むため)
+
+# ---------------------------------------------------------------- 分類定義
+# Code はタイムラインのセルに書き込む値 (条件付き書式で色を付ける)。Rgb はモノトーン基調の中で区別できる落ち着いた色。
+$script:XRayCategoryDefs = @(
+    [pscustomobject]@{ Key = 'App';       Code = 1; Label = 'Java処理';   Rgb = @(107, 107, 107); Description = 'Java などアプリ自身の処理' }
+    [pscustomobject]@{ Key = 'DbQuery';   Code = 2; Label = 'DBクエリ';   Rgb = @(43, 93, 140);   Description = 'SQL などの DB 呼び出し' }
+    [pscustomobject]@{ Key = 'DbBorrow';  Code = 3; Label = 'DB借り受け'; Rgb = @(192, 138, 46);  Description = 'コネクションプールからの借り受け' }
+    [pscustomobject]@{ Key = 'DbConnect'; Code = 4; Label = 'DB初期接続'; Rgb = @(122, 78, 140);  Description = 'DB への物理接続の新規作成' }
+    [pscustomobject]@{ Key = 'Remote';    Code = 5; Label = '外部/AWS';   Rgb = @(181, 181, 181); Description = 'HTTP・AWS SDK 呼び出し / AWS サービス' }
+    [pscustomobject]@{ Key = 'Init';      Code = 6; Label = '初期化';     Rgb = @(140, 123, 107); Description = 'Lambda の初期化 (コールドスタート)' }
+)
+$script:XRayInProgressCode = 9
+
+function Get-XRayCategoryDefs { return $script:XRayCategoryDefs }
+
+$script:XRayCategoryByKey = @{}
+foreach ($d in $script:XRayCategoryDefs) { $script:XRayCategoryByKey[$d.Key] = $d }
+
+function Get-XRayCategoryDef {
+    param([string]$Key)
+    return $script:XRayCategoryByKey[$Key]
+}
+
+# クラス名やメソッド名の前置き (例: "com.zaxxer.hikari.HikariDataSource.", "## ", "Driver ") を許す
+$script:XRayNamePrefix = '^(?:#+\s*)?(?:[\w$<>]+(?:\.|#|::|\s+))*'
+$script:XRayConnectRegex = $script:XRayNamePrefix + '(?:connect|reconnect|forceConnect|initialConnect|createConnection|newConnection|openConnection|establishConnection|createPhysicalConnection|getPhysicalConnection|createManagedConnection|createPoolEntry|addConnection)(?:\(\))?$'
+$script:XRayBorrowRegex = $script:XRayNamePrefix + '(?:getConnection|borrowConnection|borrowObject|acquireConnection|getPooledConnection|reserveConnection|checkoutConnection|getManagedConnection|allocateConnection)(?:\(\))?$'
+$script:XRayDbContextRegex = '(?i)jdbc|sql|datasource|data\s*source|(?:^|[^a-z])db(?:[^a-z]|$)|database|pool|hikari|c3p0|dbcp|ironjacamar|jca|rds|aurora|postgres|pgjdbc|mysql|mariadb|oracle|driver'
+$script:XRayInitRegex = '^(?:Initialization|Init|Restore|Cold\s*Start)$'
+$script:XRayManagedOriginRegex = '^AWS::(?:ApiGateway|Lambda$|ElasticLoadBalancing|AppSync|StepFunctions|SNS|SQS|EventBridge|AppRunner::Service$)'
+
+function Get-XRayAttributeIndex {
+    # annotations / metadata の キー→値 を 1 段の索引にする。
+    # X-Ray の annotation キーはドットを使えない (OpenTelemetry の "db.system" は "db_system" になる) ため '_' を '.' に揃える。
+    param($Doc)
+    $idx = @{}
+    $add = {
+        param($k, $v)
+        if ($null -eq $v -or $v -is [System.Collections.IDictionary]) { return }
+        $nk = ([string]$k).ToLowerInvariant().Replace('_', '.')
+        if (-not $idx.ContainsKey($nk)) { $idx[$nk] = $v }
+    }
+    $ann = Get-Val $Doc 'annotations'
+    if ($ann -is [System.Collections.IDictionary]) { foreach ($k in @($ann.Keys)) { & $add $k $ann[$k] } }
+    $meta = Get-Val $Doc 'metadata'
+    if ($meta -is [System.Collections.IDictionary]) {
+        foreach ($ns in @($meta.Keys)) {
+            $m = $meta[$ns]
+            if ($m -is [System.Collections.IDictionary]) { foreach ($k in @($m.Keys)) { & $add $k $m[$k] } }
+        }
+    }
+    return $idx
+}
+
+function Get-XRayNameCandidates {
+    param($Node, $Attr)
+    $list = New-Object System.Collections.Generic.List[string]
+    if ($Node.Name) { $list.Add($Node.Name.Trim()) }
+    $fn = [string]$Attr['code.function']
+    if ($fn) {
+        $list.Add($fn)
+        $cns = [string]$Attr['code.namespace']
+        if ($cns) { $list.Add("$cns.$fn") }
+    }
+    return , $list
+}
+
+function Test-XRayAnyMatch {
+    param($Candidates, [string]$Pattern)
+    foreach ($c in $Candidates) { if ([regex]::IsMatch($c, $Pattern, 'IgnoreCase')) { return $true } }
+    return $false
+}
+
+function Get-XRayNodeCategory {
+    # 戻り値: 分類キー (App / DbQuery / DbBorrow / DbConnect / Remote / Init)
+    # トレースに書かれている事実 (サブセグメント名・sql 属性・db.* 属性・namespace) だけで判定し、推測で DB 処理を作り出さない。
+    param($Node)
+    $doc = $Node.Doc
+    $attr = Get-XRayAttributeIndex $doc
+    $cands = Get-XRayNameCandidates $Node $attr
+    $sql = Get-Val $doc 'sql'
+    $hasSql = ($sql -is [System.Collections.IDictionary]) -and $sql.Count -gt 0
+    $hasStatement = ($hasSql -and ((Get-Val $sql 'sanitized_query') -or (Get-Val $sql 'preparation'))) -or $attr.ContainsKey('db.statement') -or $attr.ContainsKey('db.operation') -or $attr.ContainsKey('db.query.text')
+    $hasDbAttr = $hasSql -or $attr.ContainsKey('db.system') -or $attr.ContainsKey('db.system.name')
+    $ns = [string](Get-Val $doc 'namespace')
+    $aws = Get-Val $doc 'aws'
+
+    if ($Node.Kind -eq 'Segment') {
+        if ($Node.Origin -and [regex]::IsMatch($Node.Origin, $script:XRayManagedOriginRegex)) { return 'Remote' }
+        if ($hasDbAttr) { return 'DbQuery' }
+        return 'App'
+    }
+
+    $parentCat = $null
+    if ($null -ne $Node.Parent) { $parentCat = $Node.Parent.Category }
+    $inDbContext = $hasDbAttr -or ($parentCat -in @('DbBorrow', 'DbConnect', 'DbQuery'))
+    if (-not $inDbContext) {
+        foreach ($c in $cands) { if ([regex]::IsMatch($c, $script:XRayDbContextRegex)) { $inDbContext = $true; break } }
+        $cns = [string]$attr['code.namespace']
+        if ($cns -and [regex]::IsMatch($cns, $script:XRayDbContextRegex)) { $inDbContext = $true }
+    }
+
+    if ((Test-XRayAnyMatch $cands $script:XRayConnectRegex) -and $inDbContext -and -not $hasStatement) { return 'DbConnect' }
+    if ((Test-XRayAnyMatch $cands $script:XRayBorrowRegex) -and -not $hasStatement -and $ns -ne 'aws') { return 'DbBorrow' }
+    if ($hasDbAttr) { return 'DbQuery' }
+    # 外部呼び出し / DB クエリの内側にある名前だけのサブセグメント (例: HTTP の connect / wait) は親の分類を引き継ぐ
+    if (-not $ns -and ($parentCat -in @('Remote', 'DbQuery'))) { return $parentCat }
+    if ($ns -eq 'aws' -and ($Node.Name -eq 'DynamoDB' -or (Get-Val $aws 'table_name'))) { return 'DbQuery' }
+    if ([regex]::IsMatch([string]$Node.Name, $script:XRayInitRegex, 'IgnoreCase') -and -not $ns) { return 'Init' }
+    if ($ns -eq 'remote' -or $ns -eq 'aws' -or (Get-Val (Get-Val (Get-Val $doc 'http') 'request') 'url') -or (Get-Val $aws 'operation')) { return 'Remote' }
+    return 'App'
+}
+
+function Get-XRayIntervalUnion {
+    # [s,e] の配列の和集合 (開始順) を返す
+    param($Intervals)
+    # 注意: @(List[object]) は要素が配列のとき失敗するため ToArray() を使う
+    if ($Intervals -is [System.Collections.Generic.List[object]]) { $sorted = $Intervals.ToArray() } else { $sorted = @($Intervals) }
+    if ($sorted.Count -gt 1) { $sorted = @($sorted | Sort-Object { $_[0] }) }
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($iv in $sorted) {
+        if ($out.Count -gt 0 -and $iv[0] -le $out[$out.Count - 1][1]) {
+            if ($iv[1] -gt $out[$out.Count - 1][1]) { $out[$out.Count - 1][1] = $iv[1] }
+        } else {
+            $out.Add(@([double]$iv[0], [double]$iv[1]))
+        }
+    }
+    return , $out
+}
+
+function Get-XRayBucketRange {
+    # 区間 [StartMs, EndMs] (トレース先頭からの相対ms) が占めるタイムライン列の範囲 (0 始まり) を返す。最低 1 列。
+    param([double]$StartMs, [double]$EndMs, [double]$TotalMs, [int]$Buckets)
+    if ($TotalMs -le 0) { return @(0, 0) }
+    $eps = 1e-9
+    $b0 = [int][math]::Floor($StartMs / $TotalMs * $Buckets + $eps)
+    $b1 = [int][math]::Ceiling($EndMs / $TotalMs * $Buckets - $eps) - 1
+    if ($b0 -lt 0) { $b0 = 0 }
+    if ($b0 -gt $Buckets - 1) { $b0 = $Buckets - 1 }
+    if ($b1 -lt $b0) { $b1 = $b0 }
+    if ($b1 -gt $Buckets - 1) { $b1 = $Buckets - 1 }
+    return @($b0, $b1)
+}
+
+function Invoke-XRayTraceAnalysis {
+    # モデルの各ノードに Category / CategoryCode / SelfMs / SelfIntervals / DurationMs / Note を付け、
+    # 分類別の集計と DB 接続イベント一覧を Model.Analysis に格納する。
+    param($Model, [double]$SlowBorrowMs = 50)
+    $nodes = $Model.Nodes
+    $traceEnd = $null
+    if ($null -ne $Model.TraceStart) { $traceEnd = $Model.TraceStart + $Model.TotalMs / 1000.0 }
+
+    $no = 1
+    foreach ($n in $nodes) {
+        $n.Row = $no; $no++
+        $n.Category = Get-XRayNodeCategory $n
+        $n.CategoryCode = (Get-XRayCategoryDef $n.Category).Code
+        $n.DurationMs = $null
+        if ($null -ne $n.Start -and $null -ne $n.End) { $n.DurationMs = ($n.End - $n.Start) * 1000.0 }
+    }
+
+    foreach ($n in $nodes) {
+        if ($null -eq $n.Start -or $null -eq $n.End) { continue }
+        $ivs = New-Object System.Collections.Generic.List[object]
+        foreach ($c in $n.Children) {
+            if ($null -eq $c.Start) { continue }
+            $ce = $c.End
+            if ($null -eq $ce) { $ce = $traceEnd }
+            $s = [math]::Max([double]$c.Start, [double]$n.Start)
+            $e = [math]::Min([double]$ce, [double]$n.End)
+            if ($e -gt $s) { $ivs.Add(@($s, $e)) }
+        }
+        $union = Get-XRayIntervalUnion $ivs
+        $self = New-Object System.Collections.Generic.List[object]
+        $cursor = [double]$n.Start
+        foreach ($u in $union) {
+            if ($u[0] -gt $cursor) { $self.Add(@($cursor, $u[0])) }
+            if ($u[1] -gt $cursor) { $cursor = $u[1] }
+        }
+        if ($n.End -gt $cursor) { $self.Add(@($cursor, [double]$n.End)) }
+        $sum = 0.0
+        foreach ($s in $self) { $sum += ($s[1] - $s[0]) }
+        $n.SelfMs = $sum * 1000.0
+        $n.SelfIntervals = $self
+    }
+
+    # 注記 (事実ベース / 推定は「推定」と明記)
+    $events = New-Object System.Collections.Generic.List[object]
+    foreach ($n in $nodes) {
+        $notes = New-Object System.Collections.Generic.List[string]
+        if ($n.InProgress -or ($null -ne $n.Start -and $null -eq $n.End)) { $notes.Add('処理中 (end_time なし): バーはトレース終端まで薄色で表示') }
+        if ($n.Category -eq 'DbConnect') {
+            $notes.Add('DB への物理接続を新規作成 (初期接続)')
+            $events.Add($n)
+        } elseif ($n.Category -eq 'DbBorrow') {
+            $connectChild = @($n.Children | Where-Object { $_.Category -eq 'DbConnect' })
+            if ($connectChild.Count -gt 0) {
+                $notes.Add('借り受け中に初期接続が発生')
+            } elseif ($null -ne $n.DurationMs -and $n.DurationMs -ge $SlowBorrowMs) {
+                $notes.Add(('借り受けが {0}ms 以上 (推定: 物理接続の新規作成 または プールの空き待ち)' -f $SlowBorrowMs))
+                $n.SlowBorrow = $true
+            }
+            $events.Add($n)
+        }
+        $n.Note = ($notes -join ' / ')
+    }
+
+    $stats = [ordered]@{}
+    foreach ($d in $script:XRayCategoryDefs) {
+        $stats[$d.Key] = [pscustomobject]@{ Key = $d.Key; Count = 0; SelfMs = 0.0; DurationMs = 0.0; MaxMs = $null }
+    }
+    foreach ($n in $nodes) {
+        $st = $stats[$n.Category]
+        $st.Count++
+        if ($null -ne $n.SelfMs) { $st.SelfMs += $n.SelfMs }
+        if ($null -ne $n.DurationMs) {
+            $st.DurationMs += $n.DurationMs
+            if ($null -eq $st.MaxMs -or $n.DurationMs -gt $st.MaxMs) { $st.MaxMs = $n.DurationMs }
+        }
+    }
+    $selfTotal = 0.0
+    foreach ($k in $stats.Keys) { $selfTotal += $stats[$k].SelfMs }
+
+    $slow = @($nodes | Where-Object { $_.SlowBorrow }).Count
+    $Model | Add-Member -Force -NotePropertyName Analysis -NotePropertyValue ([pscustomobject]@{
+            Stats        = $stats
+            SelfTotalMs  = $selfTotal
+            DbEvents     = $events
+            SlowBorrows  = $slow
+            SlowBorrowMs = $SlowBorrowMs
+        })
+    return $Model
+}
+
+function Get-XRayCompositeCodes {
+    # タイムライン各列で「最も長く自己時間を占めた分類」のコードを返す (0 = 何も記録されていない)
+    param($Model, [int]$Buckets)
+    $codes = New-Object 'int[]' $Buckets
+    $total = [double]$Model.TotalMs
+    if ($total -le 0 -or $null -eq $Model.TraceStart) { return , $codes }
+    $cov = New-Object 'double[,]' $Buckets, 10
+    $t0 = [double]$Model.TraceStart
+    foreach ($n in $Model.Nodes) {
+        if ($null -eq $n.SelfIntervals) { continue }
+        foreach ($iv in $n.SelfIntervals) {
+            $s = ($iv[0] - $t0) * 1000.0; $e = ($iv[1] - $t0) * 1000.0
+            if ($e -le $s) { continue }
+            $r = Get-XRayBucketRange $s $e $total $Buckets
+            for ($b = $r[0]; $b -le $r[1]; $b++) {
+                $bs = $total * $b / $Buckets; $be = $total * ($b + 1) / $Buckets
+                $ov = [math]::Min($e, $be) - [math]::Max($s, $bs)
+                if ($ov -gt 0) { $cov[$b, $n.CategoryCode] += $ov }
+            }
+        }
+    }
+    for ($b = 0; $b -lt $Buckets; $b++) {
+        $best = 0; $bestV = 0.0
+        for ($c = 1; $c -lt 10; $c++) { if ($cov[$b, $c] -gt $bestV) { $bestV = $cov[$b, $c]; $best = $c } }
+        $codes[$b] = $best
+    }
+    return , $codes
+}

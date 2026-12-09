@@ -4,7 +4,7 @@
 .DESCRIPTION
   X-Ray トレース詳細画面の Raw data をコピー(Ctrl+C)してから実行する。
   Enter を押すたびにクリップボードを取り込むので、トレースを開いてはコピーして連続保存できる。
-  空 Enter で終了。-Once を付けると 1 回だけ保存して終了。
+  q + Enter で終了。-Once を付けると 1 回だけ保存して終了。
 #>
 [CmdletBinding()]
 param(
@@ -67,7 +67,7 @@ if ($Once) {
     if (Save-ClipboardJson) { exit 0 } else { exit 1 }
 }
 Write-Host 'X-Ray のトレース詳細で Raw data をコピー(Ctrl+C)してから Enter を押してください。'
-Write-Host '(何も入力せず Enter だけで終了)'
+Write-Host '(終了するときは q を入力して Enter)'
 $count = 0
 while ($true) {
     $in = Read-Host ('[{0}件保存済] コピーしたら Enter (終了: q + Enter)' -f $count)

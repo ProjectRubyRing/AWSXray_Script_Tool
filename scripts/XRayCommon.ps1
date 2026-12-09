@@ -6,7 +6,7 @@ function Get-ToolRoot {
 }
 
 function Get-ToolConfig {
-    $cfg = @{ Region = 'ap-northeast-1'; TimelineBuckets = 40 }
+    $cfg = @{ Region = 'ap-northeast-1'; TimelineBuckets = 40; SlowBorrowMs = 50 }
     $path = Join-Path (Get-ToolRoot) 'config.psd1'
     if (Test-Path -LiteralPath $path) {
         $user = Import-PowerShellDataFile -LiteralPath $path
@@ -16,14 +16,37 @@ function Get-ToolConfig {
 }
 
 # ---------------------------------------------------------------- JSON
+function Resolve-ToolPath {
+    # 相対パスを PowerShell のカレントフォルダ基準の絶対パスにする。
+    # Excel の SaveAs は相対パスを Excel 側のカレント (通常はドキュメント) 基準で解釈するため、必ず絶対パスで渡す。
+    param([Parameter(Mandatory)][string]$Path)
+    return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+}
+
+$script:JsonParserKind = $null
 function ConvertFrom-JsonText {
-    # JavaScriptSerializer を使用: 大文字小文字違いのキーや巨大JSONでも失敗しにくい
-    param([Parameter(Mandatory)][string]$Text)
-    Add-Type -AssemblyName System.Web.Extensions
-    $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
-    $ser.MaxJsonLength = [int]::MaxValue
-    $ser.RecursionLimit = 1000
-    return , $ser.DeserializeObject($Text)
+    # Windows PowerShell 5.1: JavaScriptSerializer を使用 (大文字小文字違いのキーや巨大JSONでも失敗しにくい)
+    # PowerShell 7 以降: JavaScriptSerializer (System.Web.Extensions) が存在しないため ConvertFrom-Json -AsHashtable を使う
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
+    if ($null -eq $script:JsonParserKind) {
+        $script:JsonParserKind = 'Hashtable'
+        try {
+            Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
+            $script:JsonParserKind = 'JavaScriptSerializer'
+        } catch {
+            if ($PSVersionTable.PSVersion.Major -lt 6) { throw }
+        }
+    }
+    if ($script:JsonParserKind -eq 'JavaScriptSerializer') {
+        $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+        $ser.MaxJsonLength = [int]::MaxValue
+        $ser.RecursionLimit = 1000
+        return , $ser.DeserializeObject($Text)
+    }
+    $p = @{ AsHashtable = $true; Depth = 1000 }
+    # 日時らしい文字列を DateTime に変換させない (PowerShell 7.5 以降)
+    if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $p['DateKind'] = 'String' }
+    return , ($Text | ConvertFrom-Json @p)
 }
 
 function Get-Val {
@@ -53,6 +76,8 @@ function ConvertTo-ScalarText {
 }
 
 # ---------------------------------------------------------------- X-Ray モデル
+. (Join-Path $PSScriptRoot 'XRayAnalysis.ps1')
+
 function Get-TraceObjects {
     # 入力JSON(ルート)から トレース単位の情報を取り出す
     # 対応形式: Raw data({Id,Duration,Segments:[{Id,Document}]}) / BatchGetTraces({Traces:[...]}) / セグメントドキュメント単体 / それらの配列
@@ -139,9 +164,13 @@ function New-XRayNode {
     if (-not $resource) { $resource = Get-Val (Get-Val $Doc 'sql') 'url' }
     if (-not $resource) { $resource = Get-Val $Doc 'resource_arn' }
 
+    $parentId = [string](Get-Val $Doc 'parent_id')
+    # 埋め込みサブセグメントは parent_id を持たないので、親ノードの ID を表示用に補う
+    if (-not $parentId -and $null -ne $Parent) { $parentId = $Parent.Id }
+
     $node = [pscustomobject]@{
         Id         = [string](Get-Val $Doc 'id')
-        ParentId   = [string](Get-Val $Doc 'parent_id')
+        ParentId   = $parentId
         Name       = [string](Get-Val $Doc 'name')
         Kind       = $Kind
         Origin     = [string]$origin
@@ -156,6 +185,14 @@ function New-XRayNode {
         Children   = (New-Object System.Collections.Generic.List[object])
         Parent     = $Parent
         Depth      = 0
+        Row        = 0
+        Category   = $null
+        CategoryCode = 0
+        DurationMs = $null
+        SelfMs     = $null
+        SelfIntervals = $null
+        Note       = ''
+        SlowBorrow = $false
     }
     $Nodes.Add($node)
     foreach ($sub in @(Get-Val $Doc 'subsegments')) {
@@ -172,7 +209,11 @@ function Add-FlatNode {
     if (-not $Visited.Add($Node)) { return }
     $Node.Depth = $Depth
     $Out.Add($Node)
-    foreach ($c in @($Node.Children | Sort-Object Start)) { Add-FlatNode -Node $c -Depth ($Depth + 1) -Out $Out -Visited $Visited }
+    if ($Node.Children.Count -eq 0) { return }
+    $kids = $Node.Children.ToArray()
+    # 子が 2 つ以上のときだけ並べ替える (Sort-Object の起動コストが大きいため)。開始時刻の無いノードは末尾へ
+    if ($kids.Count -gt 1) { $kids = @($kids | Sort-Object @{ Expression = { $null -eq $_.Start } }, Start) }
+    foreach ($c in $kids) { Add-FlatNode -Node $c -Depth ($Depth + 1) -Out $Out -Visited $Visited }
 }
 
 function New-XRayTraceModel {
@@ -202,7 +243,8 @@ function New-XRayTraceModel {
 
     $flat = New-Object System.Collections.Generic.List[object]
     $visited = New-Object 'System.Collections.Generic.HashSet[object]'
-    foreach ($r in @($roots | Sort-Object Start)) { Add-FlatNode -Node $r -Depth 0 -Out $flat -Visited $visited }
+    # 開始時刻の無いノードは末尾へ (Sort-Object は $null を先頭に並べるため)
+    foreach ($r in @($roots | Sort-Object @{ Expression = { $null -eq $_.Start } }, Start)) { Add-FlatNode -Node $r -Depth 0 -Out $flat -Visited $visited }
     foreach ($n in $nodes) { if (-not $visited.Contains($n)) { Add-FlatNode -Node $n -Depth 0 -Out $flat -Visited $visited } }
 
     $starts = @($flat | Where-Object { $null -ne $_.Start } | ForEach-Object { $_.Start })
@@ -272,11 +314,12 @@ function Get-NodeDetailRows {
 }
 
 function Get-NodeErrorRows {
-    # 戻り値: @{ Type; Message; Stack } の配列。異常ノードのみ。
+    # 戻り値: @{ Type; Message; Stack } の配列。異常ノードと、例外が記録されたノード (ステータスOKでも) が対象。
     param($Node)
     $out = New-Object System.Collections.Generic.List[object]
-    if ($Node.Status -eq 'OK') { return $out }
     $cause = Get-Val $Node.Doc 'cause'
+    $hasExceptions = ($cause -is [System.Collections.IDictionary]) -and (@(Get-Val $cause 'exceptions' | Where-Object { $_ -is [System.Collections.IDictionary] }).Count -gt 0)
+    if ($Node.Status -eq 'OK' -and -not $hasExceptions) { return }
     $found = $false
     if ($cause -is [System.Collections.IDictionary]) {
         foreach ($ex in @(Get-Val $cause 'exceptions')) {
@@ -285,7 +328,11 @@ function Get-NodeErrorRows {
             $frames = @()
             foreach ($f in @(Get-Val $ex 'stack' | Select-Object -First 8)) {
                 if ($f -is [System.Collections.IDictionary]) {
-                    $frames += ('{0} ({1}:{2})' -f (Get-Val $f 'label'), (Get-Val $f 'path'), (Get-Val $f 'line'))
+                    $loc = [string](Get-Val $f 'path')
+                    $ln = Get-Val $f 'line'
+                    if ($null -ne $ln) { $loc = '{0}:{1}' -f $loc, $ln }
+                    $label = [string](Get-Val $f 'label')
+                    if ($loc) { $frames += ('{0} ({1})' -f $label, $loc) } else { $frames += $label }
                 }
             }
             $type = [string](Get-Val $ex 'type')
@@ -304,7 +351,7 @@ function Get-NodeErrorRows {
         if ($cause -is [string]) { $msg = ("$msg cause=$cause").Trim() }
         $out.Add([pscustomobject]@{ Type = $Node.Status; Message = $msg; Stack = '' })
     }
-    return $out
+    return $out.ToArray()
 }
 
 # ---------------------------------------------------------------- Excel 共通
@@ -324,8 +371,9 @@ function Close-ExcelApplication {
     param($Excel, $Workbook)
     try { if ($null -ne $Workbook) { $Workbook.Close($false) } } catch { Write-Verbose $_.Exception.Message }
     try { if ($null -ne $Excel) { $Excel.Quit() } } catch { Write-Verbose $_.Exception.Message }
-    if ($null -ne $Workbook) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($Workbook) }
-    if ($null -ne $Excel) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($Excel) }
+    foreach ($o in @($Workbook, $Excel)) {
+        if ($null -ne $o -and [System.Runtime.InteropServices.Marshal]::IsComObject($o)) { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
+    }
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
 }
@@ -342,7 +390,12 @@ function ConvertTo-CellText {
 
 function Write-Rows {
     # object[] の配列を (Row,Col) 起点で一括書き込みし、書き込んだ Range を返す
-    param($Ws, [int]$Row, [int]$Col, $Rows, [switch]$AsText)
+    # -AsText: 数式・日付・TRUE/FALSE への自動変換を防ぐため文字列書式 ('@') にする。
+    #   ただし数値だけの列は数値のまま残す (文字列書式のセルに数値を入れると文字列として格納され、
+    #   後から数値書式を当てても効かず、並べ替えも文字列順になるため)。
+    #   文字列と数値が混在する列は、数値も文字列にして '@' で書き込む。
+    # -HeaderRows: 先頭 n 行を見出しとして扱い、列の判定から除外する (見出しは常に文字列)。
+    param($Ws, [int]$Row, [int]$Col, $Rows, [switch]$AsText, [int]$HeaderRows = 0)
     # 注意: この環境では @(List[object]) が失敗するため ToArray() を使う
     if ($Rows -is [System.Collections.Generic.List[object]]) { $list = $Rows.ToArray() } else { $list = @($Rows) }
     if ($list.Count -eq 0) { return $null }
@@ -354,13 +407,45 @@ function Write-Rows {
         for ($j = 0; $j -lt $r.Count; $j++) {
             $v = $r[$j]
             if ($v -is [System.Management.Automation.PSObject]) { $v = $v.PSObject.BaseObject }
-            if (($v -is [double]) -or ($v -is [int]) -or ($v -is [long]) -or ($v -is [decimal])) { $v = [double]$v }
+            if (($v -is [double]) -or ($v -is [int]) -or ($v -is [long]) -or ($v -is [decimal]) -or ($v -is [single])) { $v = [double]$v }
             $arr[$i, $j] = $v
         }
     }
     $rng = $Ws.Range($Ws.Cells.Item($Row, $Col), $Ws.Cells.Item($Row + $list.Count - 1, $Col + $maxC - 1))
-    # AsText: 日付・数値・TRUE/FALSE への自動変換を防ぐため、書き込み前に書式を文字列にする
-    if ($AsText) { $rng.NumberFormat = '@' }
+    if ($AsText) {
+        $kinds = New-Object 'string[]' $maxC
+        for ($j = 0; $j -lt $maxC; $j++) {
+            $hasNum = $false; $hasOther = $false
+            for ($i = $HeaderRows; $i -lt $list.Count; $i++) {
+                $v = $arr[$i, $j]
+                if ($null -eq $v) { continue }
+                if ($v -is [double]) { $hasNum = $true } else { $hasOther = $true }
+            }
+            if ($hasNum -and -not $hasOther) { $kinds[$j] = 'num' } else { $kinds[$j] = 'text' }
+            for ($i = 0; $i -lt $list.Count; $i++) {
+                $v = $arr[$i, $j]
+                if ($null -eq $v -or $v -is [string]) { continue }
+                if ($kinds[$j] -eq 'text' -or $i -lt $HeaderRows) { $arr[$i, $j] = ConvertTo-ScalarText $v }
+            }
+        }
+        $dataRow = $Row + $HeaderRows
+        $lastRow = $Row + $list.Count - 1
+        if ($HeaderRows -gt 0) {
+            $Ws.Range($Ws.Cells.Item($Row, $Col), $Ws.Cells.Item($dataRow - 1, $Col + $maxC - 1)).NumberFormat = '@'
+        }
+        if ($dataRow -le $lastRow) {
+            # 同じ種類の連続した列はまとめて 1 回で書式設定する (COM 呼び出しを減らす)
+            $j = 0
+            while ($j -lt $maxC) {
+                $k = $j
+                while ($k + 1 -lt $maxC -and $kinds[$k + 1] -eq $kinds[$j]) { $k++ }
+                $fmt = 'General'
+                if ($kinds[$j] -eq 'text') { $fmt = '@' }
+                $Ws.Range($Ws.Cells.Item($dataRow, $Col + $j), $Ws.Cells.Item($lastRow, $Col + $k)).NumberFormat = $fmt
+                $j = $k + 1
+            }
+        }
+    }
     $rng.Value2 = $arr
     return , $rng
 }
@@ -370,10 +455,90 @@ function ConvertTo-ExcelColor {
     return ($R + ($G * 256) + ($B * 65536))
 }
 
+function Format-XRayMs {
+    # ミリ秒を短い表記にする (ロケールに依存しないよう InvariantCulture で整形)
+    param([double]$Ms)
+    $ci = [System.Globalization.CultureInfo]::InvariantCulture
+    if ($Ms -ge 1000) { return ($Ms / 1000.0).ToString('0.###', $ci) + 's' }
+    return $Ms.ToString('0.#', $ci) + 'ms'
+}
+
+# ---------------------------------------------------------------- 出力 Excel 共通のモノトーン テーマ
+function Get-XRayTheme {
+    $c = { param($r, $g, $b) ConvertTo-ExcelColor $r $g $b }
+    return @{
+        Font        = 'Meiryo UI'
+        FontSize    = 10
+        Ink         = (& $c 38 38 38)       # 本文
+        Sub         = (& $c 118 118 118)    # 補足テキスト
+        Faint       = (& $c 166 166 166)
+        White       = (& $c 255 255 255)
+        HeaderFill  = (& $c 38 38 38)       # 表ヘッダ (黒)
+        LabelFill   = (& $c 243 243 243)    # 項目名
+        GroupFill   = (& $c 246 246 246)    # セグメント行 (サービスの区切り)
+        Rule        = (& $c 191 191 191)    # 罫線 (濃)
+        Hair        = (& $c 228 228 228)    # 罫線 (淡)
+        Tick        = (& $c 236 236 236)    # タイムラインの目盛り線
+        InProgress  = (& $c 222 222 222)
+        StatusFill  = @{
+            'Fault'    = (& $c 158 42 43)
+            'Error'    = (& $c 180 105 31)
+            'Throttle' = (& $c 141 122 30)
+        }
+    }
+}
+
+function Set-XRayWorkbookFont {
+    # ブックの既定フォント (標準スタイル) を揃える。失敗しても出力は続ける。
+    param($Workbook, $Theme)
+    # 組み込みスタイル名は日本語版 Excel では「標準」の場合があるため両方試す
+    foreach ($styleName in @('Normal', '標準')) {
+        try {
+            $f = $Workbook.Styles.Item($styleName).Font
+            $f.Name = $Theme.Font
+            $f.Size = $Theme.FontSize
+            return
+        } catch { Write-Verbose $_.Exception.Message }
+    }
+}
+
+function Set-XRaySheetView {
+    # 目盛線を消し、必要なら行・列を固定する (ウィンドウ操作が使えない環境では無視)
+    param($Workbook, $Ws, [int]$SplitRow = 0, [int]$SplitColumn = 0, [int]$Zoom = 0)
+    try {
+        $Ws.Activate()
+        $win = $Workbook.Windows.Item(1)
+        $win.DisplayGridlines = $false
+        if ($Zoom -gt 0) { $win.Zoom = $Zoom }
+        if ($SplitRow -gt 0 -or $SplitColumn -gt 0) {
+            $win.FreezePanes = $false
+            $win.SplitRow = $SplitRow
+            $win.SplitColumn = $SplitColumn
+            $win.FreezePanes = $true
+        }
+    } catch { Write-Verbose $_.Exception.Message }
+}
+
+function Add-XRayValueFormat {
+    # 範囲に「セルの値 = Value」の条件付き書式 (塗り + 文字色) を追加する。
+    # 行ごとに書式を当てるより COM 呼び出しが桁違いに少なく、大きなトレースでも速い。
+    param($Range, $Value, $Fill, $FontColor, [switch]$Bold, [int]$Operator = 3)
+    $formula = $null
+    if ($Value -is [string]) { $formula = '="' + $Value.Replace('"', '""') + '"' } else { $formula = '=' + [string]$Value }
+    $fc = $Range.FormatConditions.Add(1, $Operator, $formula)   # 1 = xlCellValue
+    if ($null -ne $Fill) { $fc.Interior.Color = $Fill }
+    if ($null -ne $FontColor) { $fc.Font.Color = $FontColor }
+    if ($Bold) { $fc.Font.Bold = $true }
+    return $fc
+}
+
 function ConvertTo-SafeSheetName {
     param([string]$Name, $Used)
     $n = ($Name -replace '[\\/\?\*\[\]:'']', '_').Trim()
+    $n = $n.Trim("'")
     if (-not $n) { $n = 'Sheet' }
+    # "History" は Excel の予約名でシート名に使えない
+    if ($n -ieq 'History') { $n = 'History_' }
     if ($n.Length -gt 31) { $n = $n.Substring(0, 31) }
     $base = $n; $i = 2
     while ($Used -contains $n.ToLowerInvariant()) {

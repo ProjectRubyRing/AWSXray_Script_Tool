@@ -49,7 +49,7 @@ function Test-IpAddress {
     if ([string]::IsNullOrWhiteSpace($Text)) { return $false }
     $t = $Text.Trim()
     if (-not ($t.Contains('.') -or $t.Contains(':'))) { return $false }
-    if ($t.Contains('.') -and ($t -notmatch '^\d{1,3}(\.\d{1,3}){3}$')) { return $false }
+    if ($t.Contains('.') -and -not $t.Contains(':') -and ($t -notmatch '^\d{1,3}(\.\d{1,3}){3}$')) { return $false }
     if ($t.Contains(':') -and -not $t.Contains('.')) {
         # 時刻 (HH:MM:SS) はコロン区切り3要素のため、IPv6 はコロン3つ以上または '::' を必須にする
         $colonCount = ($t.Length - $t.Replace(':', '').Length)
@@ -72,7 +72,7 @@ function ConvertTo-Ms {
     if (-not $m.Success) { return $null }
     $numStr = ($m.Groups[1].Value -replace ',', '') + $m.Groups[2].Value
     $v = ConvertTo-Double $numStr
-    if ($null -eq $v) { return $null }
+    if ($null -eq $v -or $v -lt 0 -or $v -gt ([double]::MaxValue / 60000.0)) { return $null }
     switch ($m.Groups[3].Value.ToLowerInvariant()) {
         'min' { return $v * 60000.0 }
         'mins' { return $v * 60000.0 }
@@ -112,6 +112,8 @@ function ConvertTo-TraceEntry {
     }
     $others = New-Object System.Collections.Generic.List[string]
     $times = New-Object System.Collections.Generic.List[double]
+    # 単位が Age と時間の両方に該当する値は、コードより前にあり後続の時間値が2個以上ある場合だけ Age と推定する。
+    $remainingTimes = @($Record.Cells | Where-Object { $null -ne (ConvertTo-Ms $_) }).Count
     foreach ($cell in $Record.Cells) {
         $c = $cell
         if (-not $e.TraceId) {
@@ -129,9 +131,14 @@ function ConvertTo-TraceEntry {
         }
         if ($c -match $StatusRegex -and -not $e.Status) { $e.Status = $c; continue }
         if ($c -match ('^' + $TimestampRegex) -and -not $e.Timestamp) { $e.Timestamp = $c; continue }
-        if ($c -match $AgeRegex -and -not $e.Age) { $e.Age = $c; continue }
         $ms = ConvertTo-Ms $c
-        if ($null -ne $ms -and $times.Count -lt 2) { $times.Add($ms); continue }
+        if ($null -ne $ms) { $remainingTimes-- }
+        if ($c -match $AgeRegex -and -not $e.Age -and ($null -eq $ms -or ($null -eq $e.Code -and $remainingTimes -ge 2))) { $e.Age = $c; continue }
+        if ($null -ne $ms -and $times.Count -lt 2) {
+            $times.Add($ms)
+            if ($c -match '^<') { $others.Add(('時間{0}: {1} (上限値で集計)' -f $times.Count, $c)) }
+            continue
+        }
         if ($c -match '^[1-5]\d{2}$' -and $null -eq $e.Code) { $e.Code = [int]$c; continue }
         if ($c -match $MethodRegex -and -not $e.Method) { $e.Method = $c.ToUpperInvariant(); continue }
         if ((Test-IpAddress $c) -and -not $e.ClientIp) { $e.ClientIp = $c; continue }
@@ -159,6 +166,17 @@ $TraceListHeaders = @{
     'Client IP' = 'ClientIp'; 'クライアント IP' = 'ClientIp'; 'クライアントIP' = 'ClientIp'
 }
 
+$script:TraceListInvalidRows = 0
+
+function ConvertTo-TraceListMsNumber {
+    param([string]$Text)
+    if ($Text -match '^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$') {
+        $num = ConvertTo-Double ($Text -replace ',', '')
+        if ($null -ne $num -and $num -ge 0) { return $num }
+    }
+    return ConvertTo-Ms $Text
+}
+
 function Read-TabularTraceEntries {
     param([string]$Text, [string]$Source, [string]$Delimiter)
     if ($PSVersionTable.PSVersion.Major -le 5) { Add-Type -AssemblyName Microsoft.VisualBasic }
@@ -177,7 +195,8 @@ function Read-TabularTraceEntries {
             }
         }
         if ($null -eq $header) { throw "見出し行が見つかりません: $Source" }
-        $fields = @($header | ForEach-Object { $TraceListHeaders[$_.Trim()] })
+        # 既知でない列も空のプレースホルダーを保持し、後続列の位置をずらさない。
+        $fields = @($header | ForEach-Object { [string]$TraceListHeaders[$_.Trim()] })
         if (@($fields | Where-Object { $_ -eq 'TraceId' }).Count -ne 1) {
             throw "Trace ID 列を1つ含む見出しが必要です: $Source"
         }
@@ -204,14 +223,8 @@ function Read-TabularTraceEntries {
                     'Method' { $e.Method = $v.ToUpperInvariant() }
                     'ResponseMs' { $e.ResponseMs = ConvertTo-Ms $v }
                     'DurationMs' { $e.DurationMs = ConvertTo-Ms $v }
-                    'ResponseMsNumber' {
-                        $num = ConvertTo-Double ($v -replace ',', '')
-                        if ($null -ne $num) { $e.ResponseMs = $num } else { $e.ResponseMs = ConvertTo-Ms $v }
-                    }
-                    'DurationMsNumber' {
-                        $num = ConvertTo-Double ($v -replace ',', '')
-                        if ($null -ne $num) { $e.DurationMs = $num } else { $e.DurationMs = ConvertTo-Ms $v }
-                    }
+                    'ResponseMsNumber' { $e.ResponseMs = ConvertTo-TraceListMsNumber $v }
+                    'DurationMsNumber' { $e.DurationMs = ConvertTo-TraceListMsNumber $v }
                     'Timestamp' {
                         $m = [regex]::Match($v, '^(.*?)\s*\((' + $TimestampRegex + '[^)]*)\)$')
                         if ($m.Success) {
@@ -224,11 +237,20 @@ function Read-TabularTraceEntries {
                         else { $other.Add($v) }
                     }
                 }
+                $field = $fields[$i] -replace 'Number$'
+                if ($field -in @('ResponseMs', 'DurationMs', 'Code') -and $null -eq $e.$field) {
+                    $other.Add(('不正な {0}: {1}' -f $header[$i], $v))
+                    $script:TraceListInvalidRows++
+                    Write-Warning ('{0}: 不正な {1} を欠測値として扱います。' -f $Source, $header[$i])
+                } elseif ($field -in @('ResponseMs', 'DurationMs') -and $v -match '^<') {
+                    $other.Add(('{0}: {1} (上限値で集計)' -f $header[$i], $v))
+                }
             }
             if (-not $e.TraceId) { $invalid++; continue }
             $e.Other = $other -join ' ; '
             $e
         }
+        $script:TraceListInvalidRows += $invalid
         if ($invalid -gt 0) { Write-Warning "$Source : 列数または Trace ID が不正な $invalid 行を除外しました。" }
     } finally {
         if ($null -ne $parser) { $parser.Dispose() }
@@ -315,7 +337,7 @@ foreach ($e in $entries) {
     $groups[$key].Add($e)
 }
 $summaryRows = New-Object System.Collections.Generic.List[object]
-$summaryRows.Add(@('メソッド + URL(クエリ除く)', '件数', 'Fault', 'Error', 'Throttle', '平均応答[ms]', '最小[ms]', 'P95[ms]', '最大[ms]'))
+$summaryRows.Add(@('メソッド + URL(クエリ除く)', '件数', 'Fault', 'Error', 'Throttle', '平均応答[ms]', '最小[ms]', 'P95[ms]', '最大[ms]', '応答時間有効件数'))
 foreach ($k in ($groups.Keys | Sort-Object { - $groups[$_].Count }, { $_ })) {
     $g = $groups[$k].ToArray()
     $rt = @($g | Where-Object { $null -ne $_.ResponseMs } | ForEach-Object { [double]$_.ResponseMs } | Sort-Object)
@@ -329,7 +351,7 @@ foreach ($k in ($groups.Keys | Sort-Object { - $groups[$_].Count }, { $_ })) {
             @($g | Where-Object { $_.Status -match '^(Fault|障害)$' }).Count,
             @($g | Where-Object { $_.Status -match '^(Error|エラー)$' }).Count,
             @($g | Where-Object { $_.Status -match '^(Throttle|Throttled|スロットル)$' }).Count,
-            $avg, $min, $p95, $max))
+            $avg, $min, $p95, $max, $rt.Count))
 }
 
 # ================================================================ Excel 出力
@@ -418,7 +440,7 @@ try {
         [void](Add-XRayValueFormat -Range $errCols -Value 0 -Operator 5 -Fill $null -FontColor $T.StatusFill['Fault'] -Bold)   # 5 = xlGreater
     }
     $keyW = Get-XRayFitWidth (@($summaryRows | ForEach-Object { $_[0] })) 36 110 3
-    $w2 = @($keyW, 10, 10, 10, 12, 16, 12, 12, 12)
+    $w2 = @($keyW, 10, 10, 10, 12, 16, 12, 12, 12, 24)
     for ($c = 0; $c -lt $w2.Count; $c++) { $ws2.Columns.Item($c + 1).ColumnWidth = [double]$w2[$c] }
     Set-XRaySheetView -Workbook $wb -Ws $ws2 -SplitRow 1
 
@@ -429,4 +451,8 @@ try {
     Write-Host ('次の手順: 気になるトレースIDのリンクを開き、Raw data をコピー → 1_SaveRawJsonFromClipboard.bat → 2_ConvertJsonToExcel.bat')
 } finally {
     Close-ExcelApplication -Excel $xl -Workbook $wb
+}
+if ($script:TraceListInvalidRows -gt 0) {
+    Write-Warning ('入力に不正な行または項目が {0} 件ありました。集計は有効なデータのみです。' -f $script:TraceListInvalidRows)
+    exit 3
 }

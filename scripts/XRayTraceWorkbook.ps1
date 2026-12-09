@@ -12,7 +12,7 @@ $script:ColStart = 6; $script:ColDur = 7; $script:ColSelf = 8; $script:ColTimeli
 
 function Get-OverallStatus {
     param($Nodes)
-    $order = @('Fault', 'Throttle', 'Error')
+    $order = @('Fault', 'Throttle', 'Error', 'Pending')
     foreach ($s in $order) { if (@($Nodes | Where-Object { $_.Status -eq $s }).Count -gt 0) { return $s } }
     return 'OK'
 }
@@ -139,7 +139,7 @@ function Get-XRayTimelineRow {
     $vals.Add($startMs); $vals.Add($durMs); $vals.Add($selfMs)
 
     $bars = New-Object 'object[]' $Buckets
-    if ($null -ne $startMs) {
+    if ($null -ne $startMs -and ($null -eq $Node.End -or $null -ne $Node.DurationMs)) {
         if ($total -gt 0) {
             if ($null -ne $durMs) {
                 $r = Get-XRayBucketRange $startMs ($startMs + $durMs) $total $Buckets

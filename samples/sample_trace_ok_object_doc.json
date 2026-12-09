@@ -1,0 +1,71 @@
+{
+    "Id":  "1-675714ff-aabbccddeeff001122334455",
+    "Duration":  0.356,
+    "Segments":  [
+                     {
+                         "Id":  "1111222233334444",
+                         "Document":  {
+                                          "id":  "1111222233334444",
+                                          "name":  "items-service",
+                                          "trace_id":  "1-675714ff-aabbccddeeff001122334455",
+                                          "start_time":  1765281040.1,
+                                          "end_time":  1765281040.4559999,
+                                          "origin":  "AWS::ECS::Container",
+                                          "http":  {
+                                                       "response":  {
+                                                                        "status":  200,
+                                                                        "content_length":  2048
+                                                                    },
+                                                       "request":  {
+                                                                       "client_ip":  "10.0.1.5",
+                                                                       "method":  "GET",
+                                                                       "url":  "http://items.internal/items?limit=20",
+                                                                       "user_agent":  "Mozilla/5.0"
+                                                                   }
+                                                   },
+                                          "annotations":  {
+                                                              "userId":  "u-42",
+                                                              "cache":  "miss"
+                                                          },
+                                          "subsegments":  [
+                                                              {
+                                                                  "id":  "1111222233335551",
+                                                                  "name":  "items-db",
+                                                                  "namespace":  "remote",
+                                                                  "start_time":  1765281040.11,
+                                                                  "end_time":  1765281040.2199998,
+                                                                  "sql":  {
+                                                                              "user":  "app",
+                                                                              "database_type":  "PostgreSQL",
+                                                                              "sanitized_query":  "SELECT * FROM items WHERE tenant_id = ? LIMIT ?"
+                                                                          }
+                                                              },
+                                                              {
+                                                                  "id":  "1111222233335552",
+                                                                  "name":  "SQS",
+                                                                  "namespace":  "aws",
+                                                                  "start_time":  1765281040.23,
+                                                                  "end_time":  1765281040.3999999,
+                                                                  "error":  true,
+                                                                  "throttle":  true,
+                                                                  "aws":  {
+                                                                              "queue_url":  "https://sqs.ap-northeast-1.amazonaws.com/123456789012/q1",
+                                                                              "operation":  "SendMessage"
+                                                                          },
+                                                                  "http":  {
+                                                                               "response":  {
+                                                                                                "status":  429
+                                                                                            }
+                                                                           }
+                                                              },
+                                                              {
+                                                                  "id":  "1111222233335553",
+                                                                  "name":  "render",
+                                                                  "start_time":  1765281040.3999999,
+                                                                  "in_progress":  true
+                                                              }
+                                                          ]
+                                      }
+                     }
+                 ]
+}

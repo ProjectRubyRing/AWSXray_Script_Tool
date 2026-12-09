@@ -1,0 +1,118 @@
+﻿<#
+.SYNOPSIS
+  X-Ray 調査ガイド Excel (XRay_Guide.xlsx) を生成する。
+.DESCRIPTION
+  シート: 使い方 / フィルタ式 / 調査の観点 / 出力シートの見方
+  生成後は Encode-XlsxToBase64.ps1 で Base64 テキスト化する。
+#>
+[CmdletBinding()]
+param([string]$OutputPath)
+
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'XRayCommon.ps1')
+if (-not $OutputPath) { $OutputPath = Join-Path (Get-ToolRoot) 'XRay_Guide.xlsx' }
+
+function New-Rows { return , (New-Object System.Collections.Generic.List[object]) }
+
+# ------------------------------------------------------------ 使い方
+$usage = New-Rows
+$usage.Add(@('手順', '操作', '詳細'))
+$usage.Add(@('0', '前提', 'AWS CLI/SDK は使わない。マネジメントコンソールの閲覧のみ。AWS側の設定変更なし。Windows11 + Excel + PowerShell 5.1。'))
+$usage.Add(@('1', 'フィルタ式で絞り込む', 'CloudWatch コンソール > X-Ray トレース > トレース で期間とフィルタ式(例: http.method = "POST" AND fault)を指定して検索。式は「フィルタ式」シート参照。'))
+$usage.Add(@('2', 'トレース一覧をコピー', '検索結果の一覧表をマウスで範囲選択して Ctrl+C。input\tracelist\ にメモ帳で貼り付けて .txt 保存(または保存せずクリップボードのまま)。'))
+$usage.Add(@('3', '一覧を整形', '3_FormatTraceList.bat (ファイル) / 3_FormatTraceList_Clipboard.bat (クリップボード) をダブルクリック。output\XRay_TraceList_*.xlsx が作られる。'))
+$usage.Add(@('4', '詳細を見たいトレースを開く', '整形したExcelのトレースIDリンクからトレース詳細画面を開く(リージョンは config.psd1)。'))
+$usage.Add(@('5', 'Raw data をコピー', 'トレース詳細の「Raw data」(未加工データ)を全選択してコピー。'))
+$usage.Add(@('6', 'JSON保存', '1_SaveRawJsonFromClipboard.bat を起動し、コピー後に Enter。input\json\<トレースID>.json に保存される。複数トレースは 5→Enter を繰り返す。q で終了。'))
+$usage.Add(@('7', 'Excel化', '2_ConvertJsonToExcel.bat をダブルクリック。input\json の全JSONが 1ファイル=1シートで output\XRay_Trace_*.xlsx に出力される。'))
+$usage.Add(@('8', '分析', 'Index シートで一覧 → 各シートでタイムライン(ガント)・エラー・詳細属性を確認。'))
+$usage.Add(@('', '', ''))
+$usage.Add(@('補足', '実行ポリシー', 'bat が -ExecutionPolicy Bypass を付けて起動する (そのプロセスのみ)。ps1 を直接実行する必要はない。'))
+$usage.Add(@('補足', 'このExcelの復元', 'XRay_Guide.xlsx.base64.txt と scripts\Restore-XlsxFromBase64.ps1 があれば 4_RestoreExcelFromBase64.bat で復元できる。'))
+
+# ------------------------------------------------------------ フィルタ式
+$f = New-Rows
+$f.Add(@('分類', '構文', '説明', '例', '備考'))
+$f.Add(@('真偽キーワード', 'ok', 'HTTP 2xx の正常なリクエスト', 'ok', ''))
+$f.Add(@('真偽キーワード', 'error', 'クライアントエラー (4xx)', 'error', ''))
+$f.Add(@('真偽キーワード', 'fault', 'サーバーエラー (5xx)', 'fault', ''))
+$f.Add(@('真偽キーワード', 'throttle', 'スロットリング (429)', 'throttle', ''))
+$f.Add(@('真偽キーワード', 'partial / inferred / first / remote / root', '未完了セグメントを含む / 推論ノードを含む / その他の補助的な真偽キーワード', 'partial', '意味の詳細は公式ドキュメント「Filter expressions」を参照'))
+$f.Add(@('数値キーワード', 'responsetime', 'リクエスト処理時間 (秒)', 'responsetime > 5', 'ミリ秒ではなく秒'))
+$f.Add(@('数値キーワード', 'duration', 'トレース全体の所要時間 (秒)', 'duration >= 10', ''))
+$f.Add(@('数値キーワード', 'http.status', 'HTTP ステータスコード', 'http.status = 502', ''))
+$f.Add(@('文字列キーワード', 'http.method', 'HTTP メソッド', 'http.method = "POST"', 'POSTのみに絞る代表例'))
+$f.Add(@('文字列キーワード', 'http.url', 'リクエスト URL', 'http.url CONTAINS "/orders"', ''))
+$f.Add(@('文字列キーワード', 'http.useragent', 'User-Agent', 'http.useragent CONTAINS "curl"', ''))
+$f.Add(@('文字列キーワード', 'http.clientip', 'クライアント IP', 'http.clientip = "203.0.113.10"', ''))
+$f.Add(@('文字列キーワード', 'user', 'セグメントの user フィールド', 'user = "alice"', ''))
+$f.Add(@('注釈', 'annotation.<キー>', 'アプリが付与した annotations で検索 (文字列/数値/真偽)', 'annotation.tenant = "acme"', 'annotations はインデックス化され検索可能。metadata は検索不可'))
+$f.Add(@('サービス', 'service("名前")', '指定サービスを通ったトレース', 'service("orders-fn")', ''))
+$f.Add(@('サービス', 'service("名前") { 条件 }', '指定サービスの中で条件を満たすもの', 'service("orders-fn") { fault }', '波括弧内の書き方は画面のヘルプで要確認'))
+$f.Add(@('エッジ', 'edge("送信元","送信先")', '2サービス間の呼び出しに限定', 'edge("orders-api/prod","orders-fn")', '同上'))
+$f.Add(@('根本原因', 'rootcause.fault.service など', 'Fault/Error の根本原因サービスで絞り込み', 'rootcause.fault.service = "payment-api"', '指定可能な項目は画面のヘルプで要確認'))
+$f.Add(@('演算子', '= != < <= > >=', '数値・文字列の比較', 'responsetime >= 3', ''))
+$f.Add(@('演算子', 'BEGINSWITH / ENDSWITH / CONTAINS', '文字列の前方一致 / 後方一致 / 部分一致', 'http.url BEGINSWITH "https://api."', ''))
+$f.Add(@('演算子', 'AND / OR / ( )', '条件の結合とグルーピング', '(error OR fault) AND http.method = "POST"', ''))
+$f.Add(@('組合せ例', 'POSTだけ', 'POSTリクエストのみ', 'http.method = "POST"', ''))
+$f.Add(@('組合せ例', 'POSTのサーバーエラー', 'POSTで5xxのもの', 'http.method = "POST" AND fault', ''))
+$f.Add(@('組合せ例', 'POSTで遅い', 'POSTで処理が3秒超', 'http.method = "POST" AND responsetime > 3', ''))
+$f.Add(@('組合せ例', '特定URLのPOST', 'URLに /orders を含むPOST', 'http.method = "POST" AND http.url CONTAINS "/orders"', ''))
+$f.Add(@('組合せ例', 'GET以外', 'GET以外のメソッド', 'http.method != "GET"', ''))
+$f.Add(@('組合せ例', '4xxまたは5xx', 'クライアント/サーバーエラー全て', 'error OR fault', ''))
+$f.Add(@('組合せ例', '特定テナントの障害', 'annotation と fault の組合せ', 'annotation.tenant = "acme" AND fault', ''))
+$f.Add(@('組合せ例', '特定サービス経由の障害', 'サービス指定 + fault', 'service("orders-fn") AND fault', ''))
+
+# ------------------------------------------------------------ 調査の観点
+$v = New-Rows
+$v.Add(@('観点', '見る場所', '判断のしかた'))
+$v.Add(@('どこが遅いか', 'タイムライン 所要[ms] / ガント', '所要の大きい行と、親子で所要が一致する行(待ち)を探す。開始[ms]の空き=未計装区間。'))
+$v.Add(@('どこで失敗したか', 'ステータス列 (Fault/Error/Throttle) と エラー/例外セクション', '最も深い(インデントの深い)異常行が根本原因の候補。例外タイプ・メッセージを確認。'))
+$v.Add(@('リトライ・多重呼び出し', '同名サブセグメントの繰り返し', 'annotations.retry など。呼び出し間隔(開始[ms])も見る。'))
+$v.Add(@('下流サービスの影響', 'namespace=remote/aws の行', 'HTTP/URL/操作 列で呼び先を特定。Fault 率が高い呼び先は一覧の集計シートで再確認。'))
+$v.Add(@('再現条件', '詳細属性: http.request.*, annotations.*', 'メソッド・URL・クライアントIP・テナント等の共通点を探し、フィルタ式で同条件のトレースを再検索。'))
+$v.Add(@('データ欠落', 'サマリ LimitExceeded / ステータス partial', 'セグメント数が多いと Raw data が切り詰められることがある。タイムラインに空きがないか確認。'))
+
+# ------------------------------------------------------------ 出力シートの見方
+$o = New-Rows
+$o.Add(@('セクション', '列/項目', '内容'))
+$o.Add(@('サマリ', 'トレースID / 開始時刻 / Duration', 'Duration[ms] はJSONのDuration(秒)をmsに換算した値と、セグメントの最小開始〜最大終了から算出した値の2種。'))
+$o.Add(@('サマリ', 'ステータス', 'Fault > Throttle > Error > OK の順で最も重いもの。'))
+$o.Add(@('タイムライン', '名前', 'インデント(└)が親子関係。セグメントは太字、サブセグメントは通常。他サービスのセグメントは呼び出し元サブセグメントの下に配置。'))
+$o.Add(@('タイムライン', 'Origin / Namespace', 'セグメントは origin (AWS::Lambda 等)、サブセグメントは namespace (aws/remote)。'))
+$o.Add(@('タイムライン', '開始[ms] / 所要[ms]', 'トレース開始からの相対ミリ秒 / そのセグメントの所要。in_progress のものは所要が空欄。'))
+$o.Add(@('タイムライン', '右側の色付きセル(ガント)', '横軸=トレース全体を設定列数(config.psd1 TimelineBuckets)に分割。青=OK, 赤=Fault, オレンジ=Error, 黄=Throttle。'))
+$o.Add(@('エラー/例外', '例外タイプ / メッセージ / スタック', 'cause.exceptions の内容。例外情報が無い異常行は HTTP ステータスのみ表示。'))
+$o.Add(@('詳細属性', 'キー / 値', 'http / aws / sql / annotations / metadata など全属性を キー.パス 形式に展開。Excelのフィルタで絞り込める。'))
+$o.Add(@('Index', 'シート別一覧', '各トレースシートへのリンク付き。ステータスや所要で並べ替えて着目点を選ぶ。'))
+
+$xl = $null; $wb = $null
+try {
+    $xl = New-ExcelApplication
+    $xl.SheetsInNewWorkbook = 4
+    $wb = $xl.Workbooks.Add()
+    $defs = @(
+        @{ Name = '使い方'; Rows = $usage; Widths = @(8, 28, 130) },
+        @{ Name = 'フィルタ式'; Rows = $f; Widths = @(18, 40, 55, 55, 55) },
+        @{ Name = '調査の観点'; Rows = $v; Widths = @(24, 48, 100) },
+        @{ Name = '出力シートの見方'; Rows = $o; Widths = @(16, 36, 120) }
+    )
+    for ($i = 0; $i -lt $defs.Count; $i++) {
+        $d = $defs[$i]
+        $ws = $wb.Worksheets.Item($i + 1)
+        $ws.Name = $d.Name
+        $rng = Write-Rows -Ws $ws -Row 1 -Col 1 -Rows $d.Rows -AsText
+        $rng.WrapText = $true
+        $rng.VerticalAlignment = -4160   # top
+        $lo = $ws.ListObjects.Add(1, $rng, [System.Reflection.Missing]::Value, 1)
+        $lo.Name = 'Tbl' + ($i + 1)
+        $lo.TableStyle = 'TableStyleMedium2'
+        for ($c = 0; $c -lt $d.Widths.Count; $c++) { $ws.Columns.Item($c + 1).ColumnWidth = $d.Widths[$c] }
+        $ws.Rows.AutoFit() | Out-Null
+    }
+    $wb.Worksheets.Item(1).Activate()
+    $wb.SaveAs($OutputPath, 51)
+    Write-Host ("作成しました: {0}" -f $OutputPath) -ForegroundColor Green
+} finally {
+    Close-ExcelApplication -Excel $xl -Workbook $wb
+}

@@ -161,6 +161,7 @@ function Write-XRayTimelineTable {
     param($Ws, [int]$Row, $Rows, $Model, [int]$Buckets, $Theme, [string]$NameTitle, [switch]$Composite)
     $lastCol = $script:ColTimeline + $Buckets + 5
     $hdr = New-Object System.Collections.Generic.List[object]
+    if ([string]::IsNullOrEmpty($NameTitle)) { $NameTitle = '名前 (親子関係を └ で表示)' }
     $hdr.Add((Get-XRayTimelineHeader $Model.TotalMs $Buckets $NameTitle))
     $hr = Write-Rows -Ws $Ws -Row $Row -Col 1 -Rows $hdr -AsText -HeaderRows 1
     Set-XRayHeaderRow $hr $Theme
@@ -247,10 +248,10 @@ function Write-TraceSheet {
     # 詳細属性の「キー」は D〜H 列にまたがって表示する。タイムラインの「自己[ms]」列が間延びしないよう H 列の上限は 18 に抑える
     $keyMax = 0.0
     foreach ($n in $nodes) { foreach ($kv in @(Get-NodeDetailRows $n)) { $w = Get-XRayTextWidth ([string]$kv[0]); if ($w -gt $keyMax) { $keyMax = $w } } }
-    $hW = 10.0
-    $spanBase = 8 + 6 + 10 + 10   # D〜G
+    $hW = 11.0
+    $spanBase = 9 + 7 + 11 + 11   # D〜G
     if ($keyMax + 3 -gt $spanBase + $hW) { $hW = [math]::Min(18.0, [math]::Ceiling($keyMax + 3 - $spanBase)) }
-    $widths = @($noW, $nameW, 11, 8, 6, 10, 10, $hW)
+    $widths = @($noW, $nameW, 13, 9, 7, 11, 11, $hW)
     for ($i = 0; $i -lt $widths.Count; $i++) { $Ws.Columns.Item($i + 1).ColumnWidth = [double]$widths[$i] }
     (Get-XRayRange $Ws 1 $script:ColTimeline 1 ($after - 1)).ColumnWidth = 1.9
     $tailW = @($noteW, $originW, 8, $resW, 18, 18)
@@ -572,6 +573,8 @@ function Write-IndexSheet {
     $srcW = Get-XRayFitWidth (@('ソースファイル') + @($IndexRows | ForEach-Object { $_.Source })) 20 60 3
     $shW = Get-XRayFitWidth (@('シート') + @($IndexRows | ForEach-Object { $_.Sheet })) 16 34 3
     $iw = @($noW, $shW, 38, 23, 11, 9, 11, 13, 15, 12, 13, 6, 6, 7, 7, 9, $urlW, $srcW)
+    # 見出しはオートフィルタのボタン・右寄せの字下げ・太字の分まで収める (固定幅だと「DB借り受け[ms]」などが切れる)
+    for ($k = 0; $k -lt $iw.Count; $k++) { $iw[$k] = [math]::Max([double]$iw[$k], (Get-XRayHeaderWidth ([string]$hdr[0][$k]))) }
     for ($k = 0; $k -lt $iw.Count; $k++) { $Ws.Columns.Item($k + 1).ColumnWidth = [double]$iw[$k] }
     Set-XRaySheetView -Workbook $Wb -Ws $Ws -SplitRow $hr
 }

@@ -307,6 +307,10 @@ try {
         Assert-True ($j.Contains('"name":"Index"')) 'index sheet'
         Assert-True ($j.Contains('DB初期接続')) 'connect label'
         Assert-True ($j.Contains('借り受け中に初期接続が発生')) 'borrow note'
+        # タイムライン表の「名前」見出しが空にならない (NameTitle 未指定で空文字が渡る不具合の回帰)
+        $jo = $j | ConvertFrom-Json
+        $titleCells = @($jo.sheets[1].cells | Where-Object { $_.c -eq 2 -and $_.v -like '名前 (親子関係を*' })
+        Assert-True ($titleCells.Count -ge 1) 'timeline name header'
     }
     It 'Format-TraceList.ps1 をサンプルで最後まで実行できる' {
         $out = Join-Path $outDir 'list.json'

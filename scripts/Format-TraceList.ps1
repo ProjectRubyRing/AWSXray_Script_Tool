@@ -418,6 +418,8 @@ try {
     $otherW = Get-XRayFitWidth (@('その他') + @($entries | ForEach-Object { $_.Other })) 14 60 3
     $srcW = Get-XRayFitWidth (@('ソース') + @($entries | ForEach-Object { $_.Source })) 18 48 3
     $w = @(6, 38, 12, 22, 12, 10, $urlW, 18, 22, 15, $ipW, $otherW, $srcW)
+    # 見出しはテーブルのフィルタ ボタン・右寄せの字下げ・太字の分まで収める
+    for ($c = 0; $c -lt $w.Count; $c++) { $w[$c] = [math]::Max([double]$w[$c], (Get-XRayHeaderWidth ([string]$rows[0][$c]))) }
     for ($c = 0; $c -lt $w.Count; $c++) { $ws.Columns.Item($c + 1).ColumnWidth = [double]$w[$c] }
     Set-XRaySheetView -Workbook $wb -Ws $ws -SplitRow 1
 
@@ -441,6 +443,7 @@ try {
     }
     $keyW = Get-XRayFitWidth (@($summaryRows | ForEach-Object { $_[0] })) 36 110 3
     $w2 = @($keyW, 10, 10, 10, 12, 16, 12, 12, 12, 24)
+    for ($c = 0; $c -lt $w2.Count; $c++) { $w2[$c] = [math]::Max([double]$w2[$c], (Get-XRayHeaderWidth ([string]$summaryRows[0][$c]))) }
     for ($c = 0; $c -lt $w2.Count; $c++) { $ws2.Columns.Item($c + 1).ColumnWidth = [double]$w2[$c] }
     Set-XRaySheetView -Workbook $wb -Ws $ws2 -SplitRow 1
 

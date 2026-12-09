@@ -472,6 +472,12 @@ function Get-XRayTextWidth {
     return $w
 }
 
+function Get-XRayHeaderWidth {
+    # 見出しセルが切れない最小幅。太字・右寄せの字下げ・フィルタ ボタン (▼) の分の余白を含む。
+    param([string]$Text, [double]$Extra = 4.5)
+    return [double][math]::Ceiling((Get-XRayTextWidth $Text -Bold) + $Extra)
+}
+
 function Get-XRayFitWidth {
     # 値の一覧から、切れずに読める列幅を決める (最小・最大でクランプ)
     param($Texts, [double]$Min, [double]$Max, [double]$Pad = 2.5, [switch]$Bold)

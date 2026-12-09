@@ -246,8 +246,14 @@ function Write-TraceSheet {
     $originW = Get-XRayFitWidth (@('Origin / Namespace') + @($nodes | ForEach-Object { ConvertTo-CellText $_.Origin -SingleLine })) 20 44 3
     $resW = Get-XRayFitWidth (@('URL / SQL / 操作') + @($nodes | ForEach-Object { ConvertTo-CellText $_.Resource -SingleLine })) 30 110 3
     # 詳細属性の「キー」は D〜H 列にまたがって表示する。タイムラインの「自己[ms]」列が間延びしないよう H 列の上限は 18 に抑える
+    # 詳細属性の展開は重い (属性ごとに並べ替え) ため 1 回だけ行い、列幅の計算と「詳細属性」セクションで使い回す
+    $detailByNode = New-Object System.Collections.Generic.List[object]
     $keyMax = 0.0
-    foreach ($n in $nodes) { foreach ($kv in @(Get-NodeDetailRows $n)) { $w = Get-XRayTextWidth ([string]$kv[0]); if ($w -gt $keyMax) { $keyMax = $w } } }
+    foreach ($n in $nodes) {
+        $kvs = @(Get-NodeDetailRows $n)
+        $detailByNode.Add($kvs)
+        foreach ($kv in $kvs) { $w = Get-XRayTextWidth ([string]$kv[0]); if ($w -gt $keyMax) { $keyMax = $w } }
+    }
     $hW = 11.0
     $spanBase = 9 + 7 + 11 + 11   # D〜G
     if ($keyMax + 3 -gt $spanBase + $hW) { $hW = [math]::Min(18.0, [math]::Ceiling($keyMax + 3 - $spanBase)) }
@@ -283,14 +289,15 @@ function Write-TraceSheet {
     $st = $an.Stats
     $fmtStat = {
         param($s)
-        if ($s.Count -eq 0) { return '検出なし' }
+        # 件数・合計は同じ分類の入れ子を除いた回数 (例: ラッパーの getConnection の内側の getConnection は 1 回と数える)
+        if ($s.Events -eq 0) { return '検出なし' }
         $mx = 0.0; if ($null -ne $s.MaxMs) { $mx = $s.MaxMs }
-        return ('{0} 件   合計 {1:#,##0.0} ms   最大 {2:#,##0.0} ms' -f $s.Count, $s.DurationMs, $mx)
+        return ('{0} 件   合計 {1:#,##0.0} ms   最大 {2:#,##0.0} ms' -f $s.Events, $s.DurationMs, $mx)
     }
     $borrowText = & $fmtStat $st['DbBorrow']
     if ($an.SlowBorrows -gt 0) { $borrowText += ('   (うち {0}ms 以上: {1} 件)' -f $an.SlowBorrowMs, $an.SlowBorrows) }
     $connectText = '検出なし'
-    if ($st['DbConnect'].Count -gt 0) { $connectText = ('{0} 件 発生   合計 {1:#,##0.0} ms' -f $st['DbConnect'].Count, $st['DbConnect'].DurationMs) }
+    if ($st['DbConnect'].Events -gt 0) { $connectText = ('{0} 件 発生   合計 {1:#,##0.0} ms' -f $st['DbConnect'].Events, $st['DbConnect'].DurationMs) }
     $summary = New-Object System.Collections.Generic.List[object]
     $summary.Add(@($null, 'ソースファイル', (ConvertTo-CellText $Model.SourceName -SingleLine)))
     $summary.Add(@($null, '開始時刻 (ローカル)', (ConvertTo-LocalTimeText $Model.TraceStart)))
@@ -324,7 +331,7 @@ function Write-TraceSheet {
         $statusCell.Interior.Color = $T.StatusFill[$overall]; $statusCell.Font.Color = $T.White
         $statusCell.HorizontalAlignment = -4108
     }
-    if ($st['DbConnect'].Count -gt 0) {
+    if ($st['DbConnect'].Events -gt 0) {
         $d = Get-XRayCategoryDef 'DbConnect'
         $cc = Get-XRayCell $Ws ($row + $connectRowOffset) 3
         $cc.Font.Bold = $true; $cc.Font.Color = (ConvertTo-ExcelColor $d.Rgb[0] $d.Rgb[1] $d.Rgb[2])
@@ -332,7 +339,7 @@ function Write-TraceSheet {
     $row = $sLast + 2
 
     # ---- 処理時間の内訳 (自己時間)
-    Write-XRaySectionTitle -Ws $Ws -Row $row -Text '処理時間の内訳 (自己時間)' -Note '自己時間 = 所要時間から子ノードの区間を除いた時間 (並行処理時は合計が全体所要を超えることがあります)。バーは割合。' -LastCol $lastCol -Theme $T
+    Write-XRaySectionTitle -Ws $Ws -Row $row -Text '処理時間の内訳 (自己時間)' -Note '自己時間 = 所要時間から子ノードの区間を除いた時間 (並行処理時は合計が全体所要を超えることがあります)。件数 = ノード数。バーは割合。' -LastCol $lastCol -Theme $T
     $row++
     $bh = New-Object System.Collections.Generic.List[object]
     $bline = @($null, '内容', '分類', $null, '件数', '自己[ms]', '割合', '最大[ms]', '自己時間の割合')
@@ -465,8 +472,9 @@ function Write-TraceSheet {
     $row++
     $detailRows = New-Object System.Collections.Generic.List[object]
     $groupRows = New-Object System.Collections.Generic.List[int]
-    foreach ($n in $nodes) {
-        $kvs = @(Get-NodeDetailRows $n)
+    for ($ni = 0; $ni -lt $nodes.Count; $ni++) {
+        $n = $nodes[$ni]
+        $kvs = $detailByNode[$ni]
         $firstOfNode = $true
         foreach ($kv in $kvs) {
             if ($firstOfNode) {
@@ -506,7 +514,7 @@ function Write-TraceSheet {
         Segments = $segCount; Subsegments = $subCount; Faults = $faults; Errors = $errors; Throttles = $throttles
         Status = $overall; RootUrl = $(if ($null -ne $rootNode) { ConvertTo-CellText $rootNode.Resource -SingleLine } else { '' })
         AppMs = $sx['App'].SelfMs; DbQueryMs = $sx['DbQuery'].SelfMs; DbBorrowMs = $sx['DbBorrow'].SelfMs
-        DbConnects = $sx['DbConnect'].Count; DbConnectMs = $sx['DbConnect'].SelfMs; RemoteMs = $sx['Remote'].SelfMs
+        DbConnects = $sx['DbConnect'].Events; DbConnectMs = $sx['DbConnect'].SelfMs; RemoteMs = $sx['Remote'].SelfMs
         TimelineRow = $tlHeaderRow
     }
 }

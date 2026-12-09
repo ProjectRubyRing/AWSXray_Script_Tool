@@ -23,10 +23,70 @@ function Resolve-ToolPath {
     return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
 }
 
+function Get-ToolAnsiEncoding {
+    # Windows の「ANSI」文字コード (日本語 Windows では CP932 / Shift_JIS)
+    if ($PSVersionTable.PSEdition -eq 'Desktop') { return [System.Text.Encoding]::Default }
+    try { return [System.Text.Encoding]::GetEncoding([System.Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage) }
+    catch { return [System.Text.Encoding]::GetEncoding(932) }
+}
+
+function Read-ToolTextFile {
+    # テキストファイルを読む。BOM があればその文字コード、無ければ UTF-8 として厳密に読み、
+    # UTF-8 として不正なバイト列なら ANSI (メモ帳の「ANSI」保存。日本語 Windows では Shift_JIS) として読み直す。
+    # ([IO.File]::ReadAllText(path, UTF8) は不正なバイトを黙って U+FFFD に置き換え、日本語の見出しや値が文字化けする)
+    param([Parameter(Mandatory)][string]$Path, [System.Text.Encoding]$Fallback)
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    $n = $bytes.Length
+    if ($n -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { return [System.Text.Encoding]::UTF8.GetString($bytes, 3, $n - 3) }
+    if ($n -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) { return [System.Text.Encoding]::Unicode.GetString($bytes, 2, $n - 2) }
+    if ($n -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) { return [System.Text.Encoding]::BigEndianUnicode.GetString($bytes, 2, $n - 2) }
+    $strict = New-Object System.Text.UTF8Encoding($false, $true)
+    try { return $strict.GetString($bytes) } catch { Write-Verbose $_.Exception.Message }
+    if ($null -eq $Fallback) { $Fallback = Get-ToolAnsiEncoding }
+    Write-Warning ('{0} は UTF-8 ではないため {1} として読み込みました。文字化けする場合は UTF-8 で保存し直してください。' -f $Path, $Fallback.WebName)
+    return $Fallback.GetString($bytes)
+}
+
 $script:JsonParserKind = $null
+$script:XRayJsonReaderSource = @'
+using System;
+using System.Collections.Generic;
+using System.Text.Json;
+namespace XRayTool {
+    // JSON を Dictionary<string,object> / object[] / long / decimal / double / string / bool / null に変換する。
+    // 文字列は書かれたまま (日時に変換しない)。キーは大文字小文字を区別し、重複キーは後勝ち。
+    public static class JsonReader {
+        public static object Parse(string text) {
+            var opt = new JsonDocumentOptions { MaxDepth = 1000, AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip };
+            using (var doc = JsonDocument.Parse(text, opt)) { return Convert(doc.RootElement); }
+        }
+        static object Convert(JsonElement e) {
+            switch (e.ValueKind) {
+                case JsonValueKind.Object:
+                    var d = new Dictionary<string, object>(StringComparer.Ordinal);
+                    foreach (var p in e.EnumerateObject()) { d[p.Name] = Convert(p.Value); }
+                    return d;
+                case JsonValueKind.Array:
+                    var list = new List<object>();
+                    foreach (var x in e.EnumerateArray()) { list.Add(Convert(x)); }
+                    return list.ToArray();
+                case JsonValueKind.String: return e.GetString();
+                case JsonValueKind.Number:
+                    long n; if (e.TryGetInt64(out n)) { return n; }
+                    decimal m; if (e.TryGetDecimal(out m)) { return m; }
+                    return e.GetDouble();
+                case JsonValueKind.True: return true;
+                case JsonValueKind.False: return false;
+                default: return null;
+            }
+        }
+    }
+}
+'@
 function ConvertFrom-JsonText {
     # Windows PowerShell 5.1: JavaScriptSerializer を使用 (大文字小文字違いのキーや巨大JSONでも失敗しにくい)
-    # PowerShell 7 以降: JavaScriptSerializer (System.Web.Extensions) が存在しないため ConvertFrom-Json -AsHashtable を使う
+    # PowerShell 7 以降: JavaScriptSerializer (System.Web.Extensions) が無いため System.Text.Json (下の XRayTool.JsonReader) を使う。
+    #   C# をコンパイルできない環境に限り ConvertFrom-Json -AsHashtable に戻す (7.4 以前では日時らしい文字列が変換される)。
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
     if ($null -eq $script:JsonParserKind) {
         $script:JsonParserKind = 'Hashtable'
@@ -35,6 +95,15 @@ function ConvertFrom-JsonText {
         if ($PSVersionTable.PSEdition -eq 'Desktop') {
             Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
             $script:JsonParserKind = 'JavaScriptSerializer'
+        } else {
+            # PowerShell 7.0〜7.4 の ConvertFrom-Json は日時らしい文字列を DateTime に変換してしまう
+            # (例: "2026-12-10T04:45:00.123Z" → "12/10/2026 04:45:00"。ミリ秒とタイムゾーンが消える)。
+            # System.Text.Json で値を書かれたまま (5.1 の JavaScriptSerializer と同じ形) 読む。
+            # C# のコンパイルが使えない環境 (制約付き言語モードなど) では ConvertFrom-Json に戻す。
+            try {
+                if (-not ('XRayTool.JsonReader' -as [type])) { Add-Type -TypeDefinition $script:XRayJsonReaderSource -ErrorAction Stop }
+                $script:JsonParserKind = 'SystemTextJson'
+            } catch { Write-Verbose $_.Exception.Message }
         }
     }
     if ($script:JsonParserKind -eq 'JavaScriptSerializer') {
@@ -43,6 +112,7 @@ function ConvertFrom-JsonText {
         $ser.RecursionLimit = 1000
         return , $ser.DeserializeObject($Text)
     }
+    if ($script:JsonParserKind -eq 'SystemTextJson') { return , [XRayTool.JsonReader]::Parse($Text) }
     $p = @{ AsHashtable = $true; Depth = 1000 }
     # 日時らしい文字列を DateTime に変換させない (PowerShell 7.5 以降)
     if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $p['DateKind'] = 'String' }
@@ -115,16 +185,20 @@ function Get-TraceObjects {
         }
         $docs = New-Object System.Collections.Generic.List[object]
         $parseError = $null
+        $segIndex = 0
         try {
             foreach ($seg in @(Get-Val $t 'Segments')) {
                 if ($seg -isnot [System.Collections.IDictionary]) { throw 'Segment が JSON オブジェクトではありません。' }
                 if ($seg.ContainsKey('Document')) { $d = Get-Val $seg 'Document' } else { $d = $seg }
                 if ($d -is [string]) { $d = ConvertFrom-JsonText $d }
-                if ($d -is [System.Collections.IDictionary] -and -not [string]::IsNullOrWhiteSpace([string](Get-Val $d 'id'))) { $docs.Add($d) }
-                else { throw 'Segment.Document が JSON オブジェクトではありません。' }
+                if ($d -isnot [System.Collections.IDictionary]) { throw 'Segment.Document が JSON オブジェクトではありません。' }
+                if ([string]::IsNullOrWhiteSpace([string](Get-Val $d 'id'))) { throw 'Segment.Document に id がありません。' }
+                $docs.Add($d)
+                $segIndex++
             }
         } catch {
-            $parseError = 'Segment.Document の解析に失敗しました。'
+            # どのセグメントで何が起きたかを残す (例: Raw data のコピーが途中で切れて Document の JSON が壊れている)
+            $parseError = ('Segments[{0}] の解析に失敗しました: {1}' -f $segIndex, $_.Exception.Message)
             $docs.Clear()
         }
         $result.Add([pscustomobject]@{

@@ -44,13 +44,37 @@ function New-Doc {
     return (@{ Id = '1-00000000-000000000000000000000000'; Segments = @(@{ Id = 'seg0'; Document = $doc }) } | ConvertTo-Json -Depth 30)
 }
 
-Write-Host ("PowerShell {0} / JSON parser: {1}" -f $PSVersionTable.PSVersion, $(if ($PSVersionTable.PSVersion.Major -lt 6) { 'JavaScriptSerializer' } else { 'ConvertFrom-Json -AsHashtable' }))
+[void](ConvertFrom-JsonText '{}')
+Write-Host ("PowerShell {0} / JSON parser: {1}" -f $PSVersionTable.PSVersion, $script:JsonParserKind)
 
 Write-Host 'JSON / モデル'
+It 'JSON の日時らしい文字列・キーの大文字小文字・小数の表記をそのまま保つ (PowerShell 7 でも)' {
+    $o = ConvertFrom-JsonText '{"ts":"2026-12-10T04:45:00.123Z","Id":"upper","id":"lower","n":1765281100.42,"i":7,"a":[1,"x",{"k":null}],"b":true}'
+    Assert-Equal '2026-12-10T04:45:00.123Z' $o['ts'] 'date-like string'
+    Assert-True ($o['ts'] -is [string]) 'string type'
+    Assert-Equal 'upper' $o['Id'] 'Id'
+    Assert-Equal 'lower' $o['id'] 'id'
+    Assert-Equal '1765281100.42' (ConvertTo-ScalarText $o['n']) 'decimal text'
+    Assert-Equal 7 (ConvertTo-Double $o['i']) 'int'
+    Assert-Equal 3 @($o['a']).Count 'array'
+    Assert-True ($o['a'][2] -is [System.Collections.IDictionary]) 'nested object'
+    Assert-True ($o['b'] -is [bool]) 'bool'
+    $arr = ConvertFrom-JsonText '[{"id":"x"}]'
+    Assert-True ($arr -is [array]) 'top-level array stays array'
+    Assert-Equal 1 $arr.Count 'one element'
+}
 It 'Raw data (Document が文字列) を読み込める' {
     $m = Get-Model ([IO.File]::ReadAllText((Join-Root 'samples\sample_trace_fault.json')))
     Assert-Equal 9 $m.Nodes.Count 'nodes'
     Assert-Equal 912.0 ([math]::Round($m.TotalMs, 3)) 'total'
+}
+It '壊れた Segment.Document の位置と理由をエラーに残す' {
+    $j = '{"Id":"1-a","Segments":[{"Id":"s1","Document":"{\"id\":\"s1\",\"start_time\":1,\"end_time\":2}"},{"Id":"s2","Document":"{\"id\":\"s2\",\"start_ti"}]}'
+    $t = Get-TraceObjects (ConvertFrom-JsonText $j)
+    Assert-True ($t[0].Error -like 'Segments`[1`] の解析に失敗しました: *') ("error: " + $t[0].Error)
+    Assert-True ($t[0].Error.Length -gt 'Segments[1] の解析に失敗しました: '.Length) 'has inner reason'
+    $t2 = Get-TraceObjects (ConvertFrom-JsonText '{"Segments":[{"Document":{"name":"noid"}}]}')
+    Assert-True ($t2[0].Error -like '*id がありません*') ("error: " + $t2[0].Error)
 }
 It '埋め込みサブセグメントの親IDを補う' {
     $m = Get-Model ([IO.File]::ReadAllText((Join-Root 'samples\sample_trace_ok_object_doc.json')))
@@ -139,14 +163,42 @@ It '遅い借り受けは「推定」と注記し、初期接続とは数えな�
     $n = Get-Node $syn 'b000000000000010'
     Assert-True $n.SlowBorrow 'slow flag'
     Assert-True ($n.Note -like '*推定*') 'note'
-    Assert-Equal 1 $syn.Analysis.Stats['DbConnect'].Count 'connect count'
+    Assert-Equal 1 $syn.Analysis.Stats['DbConnect'].Events 'connect count'
     Assert-Equal 1 $syn.Analysis.SlowBorrows 'slow borrows'
     Assert-Equal 4 $syn.Analysis.DbEvents.Count 'events'
+}
+It '入れ子の getConnection / connect (ラッパー DataSource → Hikari、createPoolEntry → Driver.connect) は 1 回と数える' {
+    $m = Get-Model (New-Doc @(
+        @{ id = 'w'; name = 'LazyConnectionDataSourceProxy.getConnection'; start_time = 1000.1; end_time = 1000.3; subsegments = @(
+            @{ id = 'h'; name = 'HikariDataSource.getConnection'; start_time = 1000.11; end_time = 1000.29; subsegments = @(
+                @{ id = 'pe'; name = 'HikariPool.createPoolEntry'; start_time = 1000.12; end_time = 1000.28; subsegments = @(
+                    @{ id = 'dc'; name = 'PgDriver.connect'; start_time = 1000.13; end_time = 1000.27 }) }) }) },
+        @{ id = 'q'; name = 'db@host'; namespace = 'remote'; start_time = 1000.4; end_time = 1000.5; sql = @{ sanitized_query = 'SELECT 1' }; subsegments = @(
+            @{ id = 'ql'; name = 'ResultSet.next'; start_time = 1000.41; end_time = 1000.49 }) }
+    ))
+    Assert-Equal 'DbBorrow' (Get-Node $m 'h').Category 'inner borrow category'
+    Assert-Equal 'DbConnect' (Get-Node $m 'dc').Category 'inner connect category'
+    $st = $m.Analysis.Stats
+    Assert-Equal 1 $st['DbBorrow'].Events 'borrow events'
+    Assert-Equal 2 $st['DbBorrow'].Count 'borrow nodes'
+    Assert-Equal 200.0 ([math]::Round($st['DbBorrow'].DurationMs, 3)) 'borrow total = outer only'
+    Assert-Equal 1 $st['DbConnect'].Events 'connect events'
+    Assert-Equal 160.0 ([math]::Round($st['DbConnect'].DurationMs, 3)) 'connect total = outer only'
+    Assert-Equal 1 $st['DbQuery'].Events 'query events'
+    Assert-Equal 100.0 ([math]::Round($st['DbQuery'].DurationMs, 3)) 'query total'
+    Assert-Equal 0 $m.Analysis.SlowBorrows 'connect recorded -> not a slow-borrow estimate'
+    $m2 = Get-Model (New-Doc @(
+        @{ id = 'w'; name = 'LazyConnectionDataSourceProxy.getConnection'; start_time = 1000.1; end_time = 1000.3; subsegments = @(
+            @{ id = 'h'; name = 'HikariDataSource.getConnection'; start_time = 1000.11; end_time = 1000.29 }) }))
+    Assert-Equal 1 $m2.Analysis.SlowBorrows 'nested slow borrow counted once'
+    Assert-Equal 1 $m2.Analysis.Stats['DbBorrow'].Events 'nested borrow events'
+    Assert-True ((Get-Node $m 'h').Note -like '*No.2*') ("inner note: " + (Get-Node $m 'h').Note)
+    Assert-True (-not ((Get-Node $m 'w').Note -like '*内側*')) 'outer has no nested note'
 }
 It 'HTTP 呼び出し内の connect は DB初期接続にしない' {
     $m = Get-Model ([IO.File]::ReadAllText((Join-Root 'samples\sample_trace_fault.json')))
     Assert-Equal 'Remote' (Get-Node $m 'b000000000000014').Category 'http connect'
-    Assert-Equal 0 $m.Analysis.Stats['DbConnect'].Count 'connect count'
+    Assert-Equal 0 $m.Analysis.Stats['DbConnect'].Events 'connect count'
     Assert-Equal 'DbQuery' (Get-Node $m 'b000000000000012').Category 'DynamoDB'
     Assert-Equal 'Init' (Get-Node $m 'b000000000000011').Category 'Lambda init'
     Assert-Equal 'Remote' (Get-Node $m '70de5b6f19ff9a0a').Category 'API Gateway'
@@ -262,6 +314,26 @@ It 'ミリ秒表記はロケールに依存しない' {
         Assert-Equal '12.5ms' (Format-XRayMs 12.5) 'ms'
     } finally { [Threading.Thread]::CurrentThread.CurrentCulture = $old }
 }
+It 'テキスト読み込み: UTF-8 (BOM 有無)・UTF-16 はそのまま、Shift_JIS は文字化けさせずに読む' {
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ('xray_enc_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    try {
+        $text = "トレース ID`t状態`r`n1-00000000-000000000000000000000000`t障害"
+        $sjis = [Text.Encoding]::GetEncoding(932)
+        $cases = @(
+            @{ Name = 'utf8.txt'; Bytes = (New-Object Text.UTF8Encoding($false)).GetBytes($text) },
+            @{ Name = 'utf8bom.txt'; Bytes = ([byte[]](0xEF, 0xBB, 0xBF) + (New-Object Text.UTF8Encoding($false)).GetBytes($text)) },
+            @{ Name = 'utf16.txt'; Bytes = ([byte[]](0xFF, 0xFE) + [Text.Encoding]::Unicode.GetBytes($text)) },
+            @{ Name = 'sjis.txt'; Bytes = $sjis.GetBytes($text) }
+        )
+        foreach ($c in $cases) {
+            $p = Join-Path $dir $c.Name
+            [IO.File]::WriteAllBytes($p, [byte[]]$c.Bytes)
+            $read = Read-ToolTextFile -Path $p -Fallback $sjis -WarningAction SilentlyContinue
+            Assert-Equal $text $read $c.Name
+        }
+    } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
 It '相対パスを絶対パスにする (Excel の SaveAs 用)' {
     Assert-True ([IO.Path]::IsPathRooted((Resolve-ToolPath 'out.xlsx'))) 'rooted'
 }
@@ -311,6 +383,24 @@ try {
         $jo = $j | ConvertFrom-Json
         $titleCells = @($jo.sheets[1].cells | Where-Object { $_.c -eq 2 -and $_.v -like '名前 (親子関係を*' })
         Assert-True ($titleCells.Count -ge 1) 'timeline name header'
+    }
+    It '.bat は CRLF 改行 (LF だけだと cmd.exe が行を誤認することがある)' {
+        foreach ($bat in @(Get-ChildItem -LiteralPath $root -Filter '*.bat' -File)) {
+            $b = [IO.File]::ReadAllBytes($bat.FullName)
+            for ($i = 0; $i -lt $b.Length; $i++) {
+                if ($b[$i] -eq 10 -and ($i -eq 0 -or $b[$i - 1] -ne 13)) { throw ('{0}: LF without CR at byte {1}' -f $bat.Name, $i) }
+            }
+            Assert-True ($b.Length -gt 0 -and $b[$b.Length - 1] -eq 10) ('{0} ends with a newline' -f $bat.Name)
+        }
+    }
+    It '取得直後 (input\json が無い) でも既定の入力フォルダを作って案内し、例外にしない' {
+        $tool = Join-Path $outDir 'freshclone'
+        New-Item -ItemType Directory -Path $tool | Out-Null
+        Copy-Item -LiteralPath (Join-Root 'scripts') -Destination $tool -Recurse
+        $log = & (Join-Path (Join-Path $tool 'scripts') 'ConvertTo-XRayExcel.ps1') -ExcelFactory { New-Object XRayMock.Application } *>&1 | Out-String
+        Assert-Equal 1 $LASTEXITCODE 'exit code (no JSON yet)'
+        Assert-True (Test-Path -LiteralPath (Join-Path (Join-Path $tool 'input') 'json') -PathType Container) 'input\json created'
+        Assert-True ($log.Contains('JSONファイルが見つかりません')) 'guidance shown'
     }
     It 'Format-TraceList.ps1 をサンプルで最後まで実行できる' {
         $out = Join-Path $outDir 'list.json'

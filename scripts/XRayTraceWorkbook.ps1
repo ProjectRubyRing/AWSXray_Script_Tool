@@ -246,8 +246,14 @@ function Write-TraceSheet {
     $originW = Get-XRayFitWidth (@('Origin / Namespace') + @($nodes | ForEach-Object { ConvertTo-CellText $_.Origin -SingleLine })) 20 44 3
     $resW = Get-XRayFitWidth (@('URL / SQL / 操作') + @($nodes | ForEach-Object { ConvertTo-CellText $_.Resource -SingleLine })) 30 110 3
     # 詳細属性の「キー」は D〜H 列にまたがって表示する。タイムラインの「自己[ms]」列が間延びしないよう H 列の上限は 18 に抑える
+    # 詳細属性の展開は重い (属性ごとに並べ替え) ため 1 回だけ行い、列幅の計算と「詳細属性」セクションで使い回す
+    $detailByNode = New-Object System.Collections.Generic.List[object]
     $keyMax = 0.0
-    foreach ($n in $nodes) { foreach ($kv in @(Get-NodeDetailRows $n)) { $w = Get-XRayTextWidth ([string]$kv[0]); if ($w -gt $keyMax) { $keyMax = $w } } }
+    foreach ($n in $nodes) {
+        $kvs = @(Get-NodeDetailRows $n)
+        $detailByNode.Add($kvs)
+        foreach ($kv in $kvs) { $w = Get-XRayTextWidth ([string]$kv[0]); if ($w -gt $keyMax) { $keyMax = $w } }
+    }
     $hW = 11.0
     $spanBase = 9 + 7 + 11 + 11   # D〜G
     if ($keyMax + 3 -gt $spanBase + $hW) { $hW = [math]::Min(18.0, [math]::Ceiling($keyMax + 3 - $spanBase)) }
@@ -466,8 +472,9 @@ function Write-TraceSheet {
     $row++
     $detailRows = New-Object System.Collections.Generic.List[object]
     $groupRows = New-Object System.Collections.Generic.List[int]
-    foreach ($n in $nodes) {
-        $kvs = @(Get-NodeDetailRows $n)
+    for ($ni = 0; $ni -lt $nodes.Count; $ni++) {
+        $n = $nodes[$ni]
+        $kvs = $detailByNode[$ni]
         $firstOfNode = $true
         foreach ($kv in $kvs) {
             if ($firstOfNode) {

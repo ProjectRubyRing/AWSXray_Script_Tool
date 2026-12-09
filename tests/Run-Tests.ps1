@@ -254,6 +254,25 @@ It 'DB借り受けの孫ノードに初期接続がある場合も「借り受�
     Assert-True ((Get-Node $m 'b1').Note -like '*初期接続*') 'grandchild connect note'
     Assert-Equal $false (Get-Node $m 'b1').SlowBorrow 'not slow borrow estimate'
 }
+It 'JBoss IronJacamar の各クラス名や引数付きメソッド名でも DB借り受け・初期接続を分類できる' {
+    $m = Get-Model (New-Doc @(
+            @{
+                id = 'jb1'; name = 'WrapperDataSource.getConnection(String, String)'; start_time = 1000.1; end_time = 1000.2
+                subsegments = @(
+                    @{ id = 'jb2'; name = 'TxConnectionManager.getManagedConnection'; start_time = 1000.11; end_time = 1000.19
+                       subsegments = @(
+                           @{ id = 'jb3'; name = 'LocalManagedConnectionFactory.createManagedConnection'; start_time = 1000.12; end_time = 1000.18 }
+                       )
+                    }
+                )
+            }
+        ))
+    Assert-Equal 'DbBorrow' (Get-Node $m 'jb1').Category 'WrapperDataSource.getConnection(String, String)'
+    Assert-Equal 'DbBorrow' (Get-Node $m 'jb2').Category 'TxConnectionManager.getManagedConnection'
+    Assert-Equal 'DbConnect' (Get-Node $m 'jb3').Category 'LocalManagedConnectionFactory.createManagedConnection'
+    Assert-Equal 1 $m.Analysis.Stats['DbBorrow'].Events 'nested DbBorrow counted once'
+    Assert-Equal 1 $m.Analysis.Stats['DbConnect'].Events 'DbConnect counted once'
+}
 
 Write-Host '自己時間 / バケット'
 It '自己時間 = 所要 - 子の区間の和集合' {

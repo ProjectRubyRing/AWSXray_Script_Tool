@@ -1,15 +1,25 @@
 ﻿<#
 .SYNOPSIS
-  クリップボードの X-Ray「Raw data」JSON を input\json\<トレースID>.json として保存する。
+  クリップボードの X-Ray「Raw data」JSON とトレース一覧を input フォルダに保存する。
 .DESCRIPTION
-  X-Ray トレース詳細画面の Raw data をコピー(Ctrl+C)してから実行する。
-  Enter を押すたびにクリップボードを取り込むので、トレースを開いてはコピーして連続保存できる。
-  q + Enter で終了。-Once を付けると 1 回だけ保存して終了。
+  既定 (自動取り込み): 起動したままブラウザでコピー (Ctrl+C) するだけで、内容を判定して保存する。
+    - トレース詳細の Raw data (JSON)  → input\json\<トレースID>.json
+    - トレース一覧の表 (行を選択してコピー) → input\tracelist\tracelist_<日時>.txt
+    - 同じ内容は二重に保存しない (コピーし直しや Enter の押し直しで重複しない)。
+    - Enter で現在のクリップボードを取り込み直す。q で終了。
+  -Manual: 従来どおり Enter を押したときだけ取り込む。-Once: 1 回だけ取り込んで終了。
+  AWS への接続は行わない (クリップボードを読むだけ)。
 #>
 [CmdletBinding()]
 param(
     [string]$OutputDir,
-    [switch]$Once
+    [string]$TraceListDir,
+    [switch]$Once,
+    [switch]$Manual,
+    [ValidateRange(100, 10000)][int]$PollMs = 500,
+    # テスト用: クリップボードの代わりに文字列を返すスクリプトブロックと、自動取り込みの最大ポーリング回数 (通常は指定しない)
+    [scriptblock]$ClipboardProvider,
+    [int]$MaxPolls = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,25 +27,62 @@ $ErrorActionPreference = 'Stop'
 
 $root = Get-ToolRoot
 if (-not $OutputDir) { $OutputDir = Join-Path (Join-Path $root 'input') 'json' }
+if (-not $TraceListDir) { $TraceListDir = Join-Path (Join-Path $root 'input') 'tracelist' }
 $OutputDir = Resolve-ToolPath $OutputDir
-if (-not (Test-Path -LiteralPath $OutputDir)) { New-Item -ItemType Directory -Path $OutputDir | Out-Null }
+$TraceListDir = Resolve-ToolPath $TraceListDir
+if (-not (Test-Path -LiteralPath $OutputDir)) { New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null }
 
-function Save-ClipboardJson {
-    $text = Get-Clipboard -Raw
-    if ([string]::IsNullOrWhiteSpace($text)) {
-        Write-Host '  クリップボードが空です。X-Rayの Raw data をコピーしてください。' -ForegroundColor Yellow
-        return $false
+function Read-ClipboardText {
+    if ($ClipboardProvider) { return [string](& $ClipboardProvider) }
+    # 他のアプリがクリップボードを開いている瞬間は失敗するので、呼び出し側で次の機会に読み直す
+    return [string](Get-Clipboard -Raw)
+}
+
+function Find-SameContentFile {
+    # フォルダ内に同じバイト列のファイルがあればそのパスを返す (サイズが同じファイルだけ比較する)
+    param([string]$Dir, [byte[]]$Bytes, [string]$Filter)
+    foreach ($f in @(Get-ChildItem -LiteralPath $Dir -Filter $Filter -File -ErrorAction SilentlyContinue)) {
+        if ($f.Length -ne $Bytes.Length) { continue }
+        $other = [IO.File]::ReadAllBytes($f.FullName)
+        if ([Collections.StructuralComparisons]::StructuralEqualityComparer.Equals($other, $Bytes)) { return $f.FullName }
     }
+    return $null
+}
+
+function Save-NewFile {
+    # 既存ファイルを上書きせずに保存する。同名があれば短いサフィックスを付ける。戻り値: 保存したパス
+    param([string]$Dir, [string]$Stem, [string]$Ext, [byte[]]$Bytes)
+    $path = Resolve-ToolPath (Join-Path $Dir ($Stem + $Ext))
+    while ($true) {
+        try { $file = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write); break }
+        catch [IO.IOException] {
+            if (-not [IO.File]::Exists($path)) { throw }
+            $suffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
+            $path = Resolve-ToolPath (Join-Path $Dir ("${Stem}_$suffix$Ext"))
+        }
+    }
+    $written = $false
+    try { $file.Write($Bytes, 0, $Bytes.Length); $file.Flush(); $written = $true }
+    finally {
+        $file.Dispose()
+        if (-not $written) { [IO.File]::Delete($path) }
+    }
+    return $path
+}
+
+function Save-RawJsonText {
+    # 戻り値: 'saved' / 'duplicate' / 'invalid'
+    param([string]$Text)
     # 外側の括弧を維持する。解析失敗後に内側の配列やオブジェクトを拾うと、欠損データを正常として保存してしまう。
-    $trim = $text.Trim() -replace '^[^\[\]{}]*\[JSON\]\s*', ''
+    $trim = $Text.Trim() -replace '^[^\[\]{}]*\[JSON\]\s*', ''
     $brackets = [char[]]'{}[]'
     $start = $trim.IndexOfAny($brackets)
     if ($start -lt 0) {
         Write-Host '  JSONが見つかりません({ ... } または [ ... ] が見つかりません)。Raw data 全体をコピーしてください。' -ForegroundColor Yellow
-        return $false
+        return 'invalid'
     }
-
     $json = $trim.Substring($start, $trim.LastIndexOfAny($brackets) - $start + 1)
+    $traceId = $null
     try {
         $traces = Get-TraceObjects (ConvertFrom-JsonText $json)
         foreach ($trace in $traces) {
@@ -46,43 +93,135 @@ function Save-ClipboardJson {
         }
     } catch {
         Write-Host ("  X-RayのJSONとして解釈できません: {0}" -f $_.Exception.Message) -ForegroundColor Red
-        return $false
+        Write-Host '  Raw data の表示欄で Ctrl+A → Ctrl+C を使い、先頭の { から末尾の } まで全体をコピーしてください。' -ForegroundColor Yellow
+        return 'invalid'
     }
 
+    $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+    $same = Find-SameContentFile -Dir $OutputDir -Bytes $bytes -Filter '*.json'
+    if ($same) {
+        Write-Host ("  保存済みです (同じ内容): {0}" -f $same) -ForegroundColor DarkGray
+        return 'duplicate'
+    }
     if ($traces.Count -gt 1) { $traceId = 'traces_' + (Get-Date -Format 'yyyyMMdd_HHmmss') }
     if (-not $traceId) { $traceId = 'trace_' + (Get-Date -Format 'yyyyMMdd_HHmmss') }
     $safe = ($traceId -replace '[^0-9A-Za-z\-_]', '_')
-    $path = Resolve-ToolPath (Join-Path $OutputDir ($safe + '.json'))
-    $bytes = [Text.Encoding]::UTF8.GetBytes($json)
-    while ($true) {
-        try { $file = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write); break }
-        catch [IO.IOException] {
-            if (-not [IO.File]::Exists($path)) { throw }
-            $suffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
-            $path = Resolve-ToolPath (Join-Path $OutputDir ("${safe}_$suffix.json"))
-        }
+    $existsSameId = Test-Path -LiteralPath (Join-Path $OutputDir ($safe + '.json'))
+    $path = Save-NewFile -Dir $OutputDir -Stem $safe -Ext '.json' -Bytes $bytes
+    Write-Host ("  [Raw data] 保存しました: {0}" -f $path) -ForegroundColor Green
+    if ($existsSameId) {
+        Write-Host '  同じトレース ID で内容の異なるファイルがあります (処理中だったトレースの更新版など)。不要な方は削除してください。' -ForegroundColor Yellow
     }
-    $written = $false
-    try { $file.Write($bytes, 0, $bytes.Length); $file.Flush(); $written = $true }
-    finally {
-        $file.Dispose()
-        if (-not $written) { [IO.File]::Delete($path) }
-    }
-    Write-Host ("  保存しました: {0}" -f $path) -ForegroundColor Green
-    return $true
+    return 'saved'
 }
 
-Write-Host '=== X-Ray Raw data JSON をクリップボードから保存 ==='
+function Save-TraceListText {
+    param([string]$Text)
+    # 一覧はメモ帳でも開けるよう UTF-8 (BOM 付き) で保存する。改行は CRLF に揃える。
+    $body = ($Text.Trim() -split "\r?\n") -join "`r`n"
+    $enc = [Text.UTF8Encoding]::new($true)
+    $bytes = [byte[]]($enc.GetPreamble() + $enc.GetBytes($body + "`r`n"))
+    # 一覧のフォルダは一覧を取り込んだときだけ作る
+    if (-not (Test-Path -LiteralPath $TraceListDir)) { New-Item -ItemType Directory -Path $TraceListDir -Force | Out-Null }
+    $same = Find-SameContentFile -Dir $TraceListDir -Bytes $bytes -Filter '*.txt'
+    if ($same) {
+        Write-Host ("  保存済みです (同じ内容): {0}" -f $same) -ForegroundColor DarkGray
+        return 'duplicate'
+    }
+    $path = Save-NewFile -Dir $TraceListDir -Stem ('tracelist_{0:yyyyMMdd_HHmmss_fff}' -f (Get-Date)) -Ext '.txt' -Bytes $bytes
+    Write-Host ("  [トレース一覧] 保存しました: {0}" -f $path) -ForegroundColor Green
+    Write-Host '  一覧の Excel 化: 3_FormatTraceList.bat (input\tracelist のファイルをまとめて整形)' -ForegroundColor DarkGray
+    return 'saved'
+}
+
+function Import-ClipboardText {
+    # 戻り値: 'json' / 'tracelist' (保存した種類) / 'duplicate' / 'invalid' / 'ignored'
+    param([string]$Text, [switch]$Quiet)
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        if (-not $Quiet) { Write-Host '  クリップボードが空です。X-Rayの Raw data またはトレース一覧をコピーしてください。' -ForegroundColor Yellow }
+        return 'ignored'
+    }
+    $kind = Get-ClipboardContentKind $Text
+    if ($kind -eq 'tracelist') {
+        $r = Save-TraceListText $Text
+        if ($r -eq 'saved') { return 'tracelist' }
+        return $r
+    }
+    if ($kind -eq 'json') {
+        $r = Save-RawJsonText $Text
+        if ($r -eq 'saved') { return 'json' }
+        return $r
+    }
+    if (-not $Quiet) {
+        Write-Host '  X-Ray の Raw data (JSON) でもトレース一覧でもないため取り込みません。' -ForegroundColor Yellow
+    } else {
+        Write-Host '  (X-Ray のデータではないコピーを無視しました)' -ForegroundColor DarkGray
+    }
+    return 'ignored'
+}
+
+$script:Counts = @{ json = 0; tracelist = 0 }
+function Add-Count { param([string]$Result) if ($script:Counts.ContainsKey($Result)) { $script:Counts[$Result]++ } }
+function Get-CountText { return ('Raw data {0} 件 / 一覧 {1} 件' -f $script:Counts['json'], $script:Counts['tracelist']) }
+
+Write-Host '=== X-Ray Raw data / トレース一覧 をクリップボードから保存 ==='
 Write-Host ("保存先: {0}" -f $OutputDir)
+Write-Host ("        {0} (トレース一覧)" -f $TraceListDir)
 if ($Once) {
-    if (Save-ClipboardJson) { exit 0 } else { exit 1 }
+    $r = Import-ClipboardText (Read-ClipboardText)
+    if ($r -in @('json', 'tracelist', 'duplicate')) { exit 0 } else { exit 1 }
 }
-Write-Host 'X-Ray のトレース詳細で Raw data をコピー(Ctrl+C)してから Enter を押してください。'
-Write-Host '(終了するときは q を入力して Enter)'
-$count = 0
+
+# 自動取り込みはキー入力をブロックせずに調べる必要がある。入力がリダイレクトされている・ISE などで使えない場合は手動モードにする。
+$canWatch = -not $Manual
+if ($canWatch -and -not $ClipboardProvider) {
+    try { [void][Console]::KeyAvailable } catch { $canWatch = $false }
+}
+
+if (-not $canWatch) {
+    Write-Host 'X-Ray のトレース詳細で Raw data (またはトレース一覧) をコピー(Ctrl+C)してから Enter を押してください。'
+    Write-Host '(終了するときは q を入力して Enter)'
+    while ($true) {
+        $in = Read-Host ('[{0}] コピーしたら Enter (終了: q + Enter)' -f (Get-CountText))
+        if ($in -match '^[qQ]') { break }
+        try { Add-Count (Import-ClipboardText (Read-ClipboardText)) }
+        catch { Write-Host ("  クリップボードを読めませんでした: {0}" -f $_.Exception.Message) -ForegroundColor Yellow }
+    }
+    Write-Host ("終了: {0} を保存しました。" -f (Get-CountText))
+    exit 0
+}
+
+Write-Host ''
+Write-Host '自動取り込み中: ブラウザで Raw data やトレース一覧をコピー(Ctrl+C)するだけで保存します。この画面に戻る必要はありません。' -ForegroundColor Cyan
+Write-Host '  Enter: 今のクリップボードを取り込み直す    q: 終了' -ForegroundColor Cyan
+$last = $null
+$polls = 0
+$force = $false
 while ($true) {
-    $in = Read-Host ('[{0}件保存済] コピーしたら Enter (終了: q + Enter)' -f $count)
-    if ($in -match '^[qQ]') { break }
-    if (Save-ClipboardJson) { $count++ }
+    if (-not $ClipboardProvider) {
+        while ([Console]::KeyAvailable) {
+            $key = [Console]::ReadKey($true)
+            if ($key.KeyChar -eq 'q' -or $key.KeyChar -eq 'Q' -or $key.Key -eq [ConsoleKey]::Escape) {
+                Write-Host ("終了: {0} を保存しました。" -f (Get-CountText))
+                exit 0
+            }
+            if ($key.Key -eq [ConsoleKey]::Enter) { $force = $true }
+        }
+    }
+    $text = $null
+    try { $text = Read-ClipboardText } catch { Write-Verbose $_.Exception.Message }
+    if ($null -ne $text -and ($force -or -not [string]::Equals($text, $last, [StringComparison]::Ordinal))) {
+        $last = $text
+        if ($force -or -not [string]::IsNullOrWhiteSpace($text)) {
+            Write-Host ('{0:HH:mm:ss} クリップボードが変わりました' -f (Get-Date))
+            Add-Count (Import-ClipboardText $text -Quiet:(-not $force))
+            Write-Host ('  [{0}]' -f (Get-CountText)) -ForegroundColor DarkGray
+        }
+        $force = $false
+    }
+    $polls++
+    if ($MaxPolls -gt 0 -and $polls -ge $MaxPolls) { break }
+    Start-Sleep -Milliseconds $PollMs
 }
-Write-Host ("終了: {0} 件保存しました。" -f $count)
+Write-Host ("終了: {0} を保存しました。" -f (Get-CountText))
+exit 0

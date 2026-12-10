@@ -411,6 +411,31 @@ It '相対パスを絶対パスにする (Excel の SaveAs 用)' {
     Assert-True ([IO.Path]::IsPathRooted((Resolve-ToolPath 'out.xlsx'))) 'rooted'
 }
 
+It '辞書の存在しないキーは $null (直接参照の前提: Dictionary / Hashtable / JSON パーサーの戻り値)' {
+    $d = [System.Collections.Generic.Dictionary[string, object]]::new()
+    $d['a'] = 1
+    Assert-True ($null -eq $d['missing']) 'generic dictionary'
+    Assert-True ($null -eq @{}['missing']) 'hashtable'
+    $o = ConvertFrom-JsonText '{"a":{"b":1}}'
+    Assert-True ($null -eq $o['x']) 'parser root'
+    Assert-True ($null -eq $o['a']['y']) 'parser nested'
+}
+It '詳細属性のキー順は Sort-Object と同じ (カルチャ依存・大文字小文字を区別しない)' {
+    $d = @{}
+    foreach ($k in @('b', 'A', 'a_b', 'aB', 'Zeta', '_x', 'http', 'HTTP2', '10', '9', 'é', 'e')) { $d[$k] = 1 }
+    $expected = @($d.Keys | Sort-Object { [string]$_ }) -join '|'
+    Assert-Equal $expected ((Get-XRaySortedKeys $d) -join '|')
+}
+It 'クリップボードの内容を Raw data / トレース一覧 / その他 に判定する' {
+    Assert-Equal 'json' (Get-ClipboardContentKind '  {"Id":"1-a","Segments":[]}')
+    Assert-Equal 'json' (Get-ClipboardContentKind 'Raw data [JSON] [{"id":"a"}] Copied!')
+    Assert-Equal 'tracelist' (Get-ClipboardContentKind ([IO.File]::ReadAllText((Join-Root 'samples\sample_tracelist_tab.txt'))))
+    Assert-Equal 'tracelist' (Get-ClipboardContentKind ("ID`tStatus`n...cf1fcaa6065bc2f6c06c6684`tOK"))
+    Assert-Equal 'tracelist' (Get-ClipboardContentKind ('"Trace ID","Status"' + "`n" + '"1-67571503-00112233445566778899aabe","OK"'))
+    Assert-Equal $null (Get-ClipboardContentKind 'see https://example.com/1-67571503-00112233445566778899aabe for details')
+    Assert-Equal $null (Get-ClipboardContentKind 'hello')
+    Assert-Equal $null (Get-ClipboardContentKind '   ')
+}
 Write-Host 'Excel 出力 (模擬 Excel)'
 It 'ブックの作成後に Excel の既定のシート数を戻す' {
     $xl = New-Object XRayMock.Application
@@ -699,18 +724,19 @@ try {
         Assert-True $threw 'existing path rejected'
         Assert-Equal 'keep' ([IO.File]::ReadAllText($out))
     }
-    It '解析開始後に同名レポートができても保存時に上書きしない' {
+    It '解析開始後に同名レポートができても上書きせず、作成した結果は別名で残す' {
         $out = Join-Path $outDir 'competing.xlsx'
-        $threw = $false
-        try {
-            & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Root 'samples\sample_tracelist_tab.txt') -OutputPath $out -ExcelFactory {
-                [IO.File]::WriteAllText($out, 'first-writer')
-                New-Object XRayMock.Application
-            }
-        } catch [IO.IOException] { $threw = $true }
-        Assert-True $threw 'output collision reported'
+        $warn = $null
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Root 'samples\sample_tracelist_tab.txt') -OutputPath $out -ExcelFactory {
+            [IO.File]::WriteAllText($out, 'first-writer')
+            New-Object XRayMock.Application
+        } -WarningVariable warn -WarningAction SilentlyContinue | Out-Null
         Assert-Equal 'first-writer' ([IO.File]::ReadAllText($out))
-        Assert-Equal 0 @(Get-ChildItem $outDir -Filter '.xray-*.xlsx').Count
+        $alt = @(Get-ChildItem $outDir -Filter 'competing_*.xlsx')
+        Assert-Equal 1 $alt.Count 'alternate output'
+        Assert-True ([IO.File]::ReadAllText($alt[0].FullName).Contains('"sheets"')) 'alternate holds the report'
+        Assert-True (@($warn | Where-Object { "$_" -like '*別名で保存*' }).Count -eq 1) 'warned about alternate name'
+        Assert-Equal 0 @(Get-ChildItem $outDir -Force -Filter '.xray-*.xlsx').Count
     }
     It '省略 ID の照合には Raw data が表す ID を使い、ファイル名とメタデータ中の別 ID を混ぜない' {
         $tool = Join-Path $outDir 'id-search'
@@ -841,6 +867,67 @@ try {
         $calls = [XRayMock.Application]::CallCount
         Write-Host ("         COM 呼び出し {0} 回 / {1:0.0} 秒 (2,001 ノード)" -f $calls, $sw.Elapsed.TotalSeconds)
         Assert-True ($calls -lt 1500) "COM calls ($calls)"
+    }
+    It 'クリップボード自動取り込み: Raw data と一覧を判定して保存し、同じ内容は二重に保存しない' {
+        $stash = Join-Path $outDir 'watch-json'
+        $listDir = Join-Path $outDir 'watch-list'
+        $raw = [IO.File]::ReadAllText((Join-Root 'samples\sample_trace_fault.json'))
+        $list = [IO.File]::ReadAllText((Join-Root 'samples\sample_tracelist_tab.txt'))
+        # 呼び出し先のスクリプトから動的スコープで見える参照型に、コピー内容の並びと読み出し位置を持たせる
+        $clip = @{ Seq = @('unrelated text', $raw, $raw, $list, ("  $raw`r`n"), $list, ''); Pos = 0 }
+        $log = & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -OutputDir $stash -TraceListDir $listDir -PollMs 100 -MaxPolls 7 -ClipboardProvider {
+            $v = $clip.Seq[[math]::Min($clip.Pos, $clip.Seq.Count - 1)]; $clip.Pos++; $v
+        } 6>&1 | ForEach-Object { "$_" }
+        Assert-Equal 0 $LASTEXITCODE
+        Assert-Equal 1 @(Get-ChildItem -LiteralPath $stash -Filter '*.json').Count 'one json despite repeated copies'
+        $saved = @(Get-ChildItem -LiteralPath $listDir -Filter 'tracelist_*.txt')
+        Assert-Equal 1 $saved.Count 'one trace list'
+        Assert-Equal 2 @($log | Where-Object { $_ -like '*保存済みです*' }).Count 'duplicates reported'
+        # 保存した一覧はそのまま 3_FormatTraceList で読める
+        $out = Join-Path $outDir 'watch-list.json'
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $listDir -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } | Out-Null
+        Assert-Equal 0 $LASTEXITCODE
+        $orig = Join-Path $outDir 'watch-orig.json'
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Root 'samples\sample_tracelist_tab.txt') -OutputPath $orig -ExcelFactory { New-Object XRayMock.Application } | Out-Null
+        $a = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0].cells | Where-Object { $_.c -ne 13 } | ForEach-Object { '{0},{1}={2}' -f $_.r, $_.c, $_.v }
+        $b = ([IO.File]::ReadAllText($orig) | ConvertFrom-Json).sheets[0].cells | Where-Object { $_.c -ne 13 } | ForEach-Object { '{0},{1}={2}' -f $_.r, $_.c, $_.v }
+        Assert-Equal ($b -join ';') ($a -join ';') 'same rows as the original text (except source column)'
+    }
+    It 'ドラッグ＆ドロップ: 位置引数のファイル・フォルダを変換し、.txt の Raw data も読み、同じ内容は 1 回だけ変換する' {
+        $dd = (New-Item -ItemType Directory -Path (Join-Path $outDir 'drop dir 日本語') -Force).FullName
+        Copy-Item -LiteralPath (Join-Root 'samples\sample_trace_fault.json') -Destination (Join-Path $dd 'a.json')
+        Copy-Item -LiteralPath (Join-Root 'samples\sample_trace_fault.json') -Destination (Join-Path $dd 'copy of a.json')
+        Copy-Item -LiteralPath (Join-Root 'samples\sample_trace_ok_object_doc.json') -Destination (Join-Path $dd 'notepad.txt')
+        $single = Join-Path $outDir 'single.json'
+        Copy-Item -LiteralPath (Join-Root 'samples\sample_trace_java_db_synthetic.json') -Destination $single
+        $out = Join-Path $outDir 'dropped.json'
+        $log = & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') $dd $single -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } 6>&1 | ForEach-Object { "$_" }
+        Assert-Equal 0 $LASTEXITCODE
+        $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
+        Assert-Equal 4 $j.sheets.Count 'index + a + notepad + single'
+        Assert-True (@($log | Where-Object { $_ -like '*スキップ*copy of a.json*' }).Count -eq 1) 'identical file skipped'
+    }
+    It 'ドラッグ＆ドロップ: 一覧の複数ファイルを位置引数で受け取る / Raw data を一覧として渡すと案内する' {
+        $out = Join-Path $outDir 'list-dd.json'
+        & (Join-Root 'scripts\Format-TraceList.ps1') (Join-Root 'samples\sample_tracelist_tab.txt') (Join-Root 'samples\sample_tracelist_multiline.txt') -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } | Out-Null
+        $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
+        $sources = @($j.sheets[0].cells | Where-Object { $_.r -gt 1 -and $_.c -eq 13 } | ForEach-Object { $_.v } | Select-Object -Unique)
+        Assert-Equal 2 $sources.Count 'rows from both files'
+        $rawList = Join-Path $outDir 'raw-as-list.txt'
+        Copy-Item -LiteralPath (Join-Root 'samples\sample_trace_ok_object_doc.json') -Destination $rawList
+        $log = & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $rawList -OutputPath (Join-Path $outDir 'raw-as-list.json') -ExcelFactory { New-Object XRayMock.Application } -WarningAction SilentlyContinue 6>&1 | ForEach-Object { "$_" }
+        Assert-Equal 2 $LASTEXITCODE
+        Assert-True (@($log | Where-Object { $_ -like '*2_ConvertJsonToExcel.bat*' }).Count -ge 1) 'guidance for Raw data'
+    }
+    It 'Excel が保存できない長さの出力パスは Excel を起動する前に分かりやすく拒否する' {
+        $long = Join-Path $outDir (('d' * 120) + '\' + ('e' * 100) + '.xlsx')
+        $state = @{ Started = $false }
+        $threw = $null
+        try {
+            Write-XRayReportFile -OutputPath $long -ExcelFactory { $state.Started = $true; New-Object XRayMock.Application } -WriteWorkbook { param($xl, $savePath) }
+        } catch { $threw = $_.Exception.Message }
+        Assert-True ($threw -like '*パスが長すぎます*218*') ("message: $threw")
+        Assert-True (-not $state.Started) 'Excel not started'
     }
 } finally {
     Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue

@@ -23,11 +23,11 @@ AWSXray_Script_Tool/
 ├── README.md                          # この説明書
 ├── XRay_Guide.xlsx                    # 使い方・フィルタ式・調査観点をまとめたガイドExcel
 ├── XRay_Guide.xlsx.base64.txt         # 上記ガイドExcelのBase64テキスト版（持ち込み・配布用）
-├── config.psd1                        # 設定ファイル（既定リージョン・タイムライン列数・遅い借り受けのしきい値）
+├── config.psd1                        # 設定ファイル（既定リージョン・タイムライン列数・一覧の並び順・遅い借り受けのしきい値・自動で開くか）
 │
-├── 1_SaveRawJsonFromClipboard.bat     # [起動用] クリップボードの Raw data JSON を保存
-├── 2_ConvertJsonToExcel.bat           # [起動用] input\json\*.json を Excel に変換（1トレース=1シート）
-├── 3_FormatTraceList.bat              # [起動用] input\tracelist\ のトレース一覧テキストを Excel 化
+├── 1_SaveRawJsonFromClipboard.bat     # [起動用] コピーするだけで Raw data JSON / トレース一覧を自動保存（起動したままにする）
+├── 2_ConvertJsonToExcel.bat           # [起動用] input\json\*.json を Excel に変換（1トレース=1シート）。ファイルのドロップも可
+├── 3_FormatTraceList.bat              # [起動用] input\tracelist\ のトレース一覧テキストを Excel 化。ファイルのドロップも可
 ├── 3_FormatTraceList_Clipboard.bat    # [起動用] クリップボードのトレース一覧を直接 Excel 化
 ├── 4_RestoreExcelFromBase64.bat       # [起動用] Base64テキストから XRay_Guide.xlsx を復元
 │
@@ -61,20 +61,31 @@ tests/                                 # 自動テスト（Excel 不要。模擬
 
 トレース ID が既に分かっている場合は、コンソールの「トレース」の検索欄に ID を入力して詳細を開き、手順 3 から始められます。1 件だけ調べるときは一覧用 Excel を作る手間が省けます。[AWS 公式のトレース表示手順](https://docs.aws.amazon.com/xray/latest/devguide/xray-console-traces.html)
 
+**最初に `1_SaveRawJsonFromClipboard.bat` を起動して、ウィンドウを開いたままにしておきます。** 以降はブラウザでコピー（`Ctrl+C`）するだけで、内容を判定して保存します（この画面に戻って Enter を押す必要はありません）。
+
+| コピーした内容 | 保存先 |
+|---|---|
+| トレース詳細の **Raw data（未加工データ）** の JSON | `input\json\<トレースID>.json` |
+| トレース一覧の表（行を選択してコピー） | `input\tracelist\tracelist_<日時>.txt` |
+| それ以外（URL や文章など） | 保存しない（無視） |
+
+同じ内容をもう一度コピーしても二重には保存しません。`Enter` で今のクリップボードを取り込み直し、`q` で終了します。
+
 1. **X-Ray コンソールで絞り込む**  
    CloudWatch コンソール ＞「X-Ray トレース」＞「トレース」を開き、期間と **フィルタ式**（例: `http.method = "POST" AND fault`）を指定して検索します。  
    ※ フィルタ式の書き方は [docs/XRay_Filter_Expressions.md](docs/XRay_Filter_Expressions.md) または [XRay_Guide.xlsx](XRay_Guide.xlsx) を参照してください。
 2. **トレース一覧を整形する（任意・件数が多いとき）**  
-   検索結果のトレース一覧表を範囲選択してコピー（`Ctrl+C`）し、`3_FormatTraceList_Clipboard.bat`（または `input\tracelist\` に `.txt` 保存して `3_FormatTraceList.bat`）を実行します。  
-   `output\XRay_TraceList_YYYYMMDD_HHMMSS_mmm.xlsx` が出力され、Excel上でフィルタ・ソート・URL別の応答時間集計（平均 / P95 / 最大）が確認できます。
-3. **詳細を見たいトレースの「Raw data」を取得する**  
-   コンソール（または整形したExcelのトレースIDリンク）からトレース詳細画面を開き、**「Raw data（未加工データ）」** タブ/セクションを表示して JSON 全体をコピー（`Ctrl+C`）します。
-4. **JSON を保存する**  
-   - **簡単な方法**: `1_SaveRawJsonFromClipboard.bat` を起動し、コピーした状態で `Enter` を押すと `input\json\<トレースID>.json` として保存されます（同名があれば別名で保存）（複数のトレースを連続でコピー→Enter で保存可能。`q` + `Enter` で終了）。
-   - **手動配置**: メモ帳やエディタに貼り付けて `input\json\任意の名前.json`（UTF-8）として保存しても構いません。
-5. **Excel に変換する（1 トレース = 1 シート）**
-   `2_ConvertJsonToExcel.bat` をダブルクリックします。  
-   `input\json\` 内の全 `.json` ファイルが読み込まれ、`output\XRay_Trace_YYYYMMDD_HHMMSS_mmm.xlsx` に出力されます。
+   検索結果のトレース一覧表を範囲選択してコピー（`Ctrl+C`）します（1_ が起動していれば `input\tracelist\` に保存されます。複数ページは各ページをコピーするだけです）。`3_FormatTraceList.bat` を実行すると、`input\tracelist\` の一覧をまとめて整形します。1_ を使わない場合は、コピーした状態で `3_FormatTraceList_Clipboard.bat` を実行します。  
+   `output\XRay_TraceList_YYYYMMDD_HHMMSS_mmm.xlsx` が作成されて Excel で開き、フィルタ・ソート・URL別の応答時間集計（平均 / P95 / 最大）が確認できます。
+3. **詳細を見たいトレースの「Raw data」をコピーする**  
+   コンソール（または整形したExcelのトレースIDリンク）からトレース詳細画面を開き、**「Raw data（未加工データ）」** タブ/セクションを表示して JSON 全体をコピー（表示欄で `Ctrl+A` → `Ctrl+C`）します。1_ が起動していれば `input\json\<トレースID>.json` に保存されます。続けて別のトレースを開いてコピーするだけで連続保存できます。
+   - **手動配置**: メモ帳やエディタに貼り付けて `input\json\` に保存しても構いません（UTF-8 推奨。メモ帳の既定の `.txt` のままでも読み込みます）。
+4. **Excel に変換する（1 トレース = 1 シート）**  
+   `2_ConvertJsonToExcel.bat` をダブルクリックします。`input\json\` 内の `.json` / `.txt` が読み込まれ、`output\XRay_Trace_YYYYMMDD_HHMMSS_mmm.xlsx` が作成されて Excel で開きます。同じ内容のファイルは 1 回だけ変換します。  
+   特定のファイルだけを変換したいときは、JSON ファイル（またはフォルダ）を `2_ConvertJsonToExcel.bat` のアイコンに**ドラッグ＆ドロップ**します（一覧も同様に `3_FormatTraceList.bat` へドロップできます）。
+
+> `input\json\` と `input\tracelist\` のファイルは実行のたびにすべて読み込まれます。調査対象が変わったら、古いファイルを別のフォルダへ移すか削除してください。  
+> 作成したブックを自動で開かないようにするには、`config.psd1` の `OpenOutput` を `$false` にします。
 
 ---
 
@@ -156,7 +167,9 @@ X-Ray コンソールのトレース一覧画面を表ごとコピーしたテ�
   `メソッド + URL（クエリ文字列除く）` ごとに、件数 / Fault数 / Error数 / Throttle数 / 平均応答[ms] / 最小[ms] / P95[ms] / 最大[ms] を自動集計します。
 
 #### 使い方
-- コンソールの一覧表を範囲選択して `Ctrl+C` し、`3_FormatTraceList_Clipboard.bat` を実行します。複数ページは同じ列順のまま `input\tracelist\*.txt` に追記して、`3_FormatTraceList.bat` でまとめて処理できます。
+- `1_SaveRawJsonFromClipboard.bat` を起動した状態で、コンソールの一覧表を範囲選択して `Ctrl+C` します（ページごとに `input\tracelist\tracelist_<日時>.txt` に保存）。`3_FormatTraceList.bat` でまとめて処理します。
+- 1_ を使わない場合は、コピーした状態で `3_FormatTraceList_Clipboard.bat` を実行するか、`input\tracelist\*.txt` に貼り付けて `3_FormatTraceList.bat` を実行します。`.txt` / `.tsv` / `.csv` を `3_FormatTraceList.bat` にドラッグ＆ドロップすると、そのファイルだけを処理します。
+- 一覧のつもりで Raw data（JSON）を渡した場合は、1_ / 2_ を使うよう案内して終了します。
 - 同じ完全なトレース ID は最初の 1 行を採用します。省略表記は同じ表示でも別リクエストの可能性があるので、各行を集計します。重なるページを何度もコピーすると、省略表記の分だけ件数が増える場合があります。見出し付き TSV / CSV ではページごとに繰り返された同じ見出しを読み飛ばします。
 - タブ区切り・複数スペース区切り・1セル1行形式のいずれでも、値の内容から自動判別して整形します（コンソール表示言語が英語でも日本語でも動作します）。
 
@@ -164,7 +177,7 @@ X-Ray コンソールのトレース一覧画面を表ごとコピーしたテ�
 
 ### 3. 設定ファイル（`config.psd1`）
 
-設定できる項目は次の 3 つです（実際のファイルのコメントは、BOM なしでも Windows PowerShell 5.1 で文字化けせずに読めるよう英語で書いています。日本語のコメントを書き足す場合は UTF-8 (BOM 付き) で保存してください）。
+設定できる項目は次のとおりです（実際のファイルのコメントは、BOM なしでも Windows PowerShell 5.1 で文字化けせずに読めるよう英語で書いています。日本語のコメントを書き足す場合は UTF-8 (BOM 付き) で保存してください）。
 
 ```powershell
 @{
@@ -174,8 +187,14 @@ X-Ray コンソールのトレース一覧画面を表ごとコピーしたテ�
     # タイムラインのガントバーの分割列数 (10～200)
     TimelineBuckets = 40
 
+    # 一覧の並び順: InputOrder (入力順) / ResponseTime / Duration (遅い順)
+    TraceListSortBy = 'InputOrder'
+
     # DB プール借り受けがこのミリ秒以上なら「遅い借り受け (推定)」と注記する
     SlowBorrowMs = 50
+
+    # 作成したブックを Excel で自動的に開く ($true / $false)
+    OpenOutput = $true
 }
 ```
 
@@ -221,6 +240,14 @@ powershell -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
 - **「Excelを起動できませんでした」と表示される**  
   本ツールは Excel の COM オートメーション（`Excel.Application`）を使用します。Windows 版のデスクトップ Microsoft Excel がインストールされている必要があります（Web 版 Excel のみの環境では動作しません）。
   Excel を手動で開けて、PowerShell 7 が既に利用できる PC では、ツールのフォルダで `pwsh -NoProfile -File .\scripts\ConvertTo-XRayExcel.ps1` を実行できます。一覧は `pwsh -NoProfile -File .\scripts\Format-TraceList.ps1 -Clipboard` で開いているコンソールからのコピーを取り込みます。
+- **ドラッグ＆ドロップしたファイルが見つからないと表示される**  
+  フォルダ名やファイル名に `&` `^` `%` などの記号が入っていると、Windows のコマンドプロンプトが引数を正しく渡せない場合があります。名前を変えるか、`input\json\` / `input\tracelist\` に置いてダブルクリックで実行してください。
+- **1_SaveRawJsonFromClipboard.bat がコピーを取り込まない**  
+  ウィンドウを閉じていないか確認してください。X-Ray の Raw data・トレース一覧以外のコピーは無視します。Raw data が途中で切れていると「JSONとして解釈できません」と表示されます（表示欄で `Ctrl+A` してからコピーしてください）。PowerShell ISE などキー入力を監視できない環境では、従来どおり Enter を押したときに取り込みます（`-Manual` で常にこの方式）。
+- **「出力先のパスが長すぎます」と表示される**  
+  Excel は 218 文字を超えるパスに保存できません。ツールのフォルダを `C:\XRayTool` など短い場所に移してください。
+- **前回の出力を Excel で開いたまま上書き（`-Force`）した**  
+  置き換えられない場合は、作成した結果を `元の名前_時刻.xlsx` の別名で保存し、警告を表示します。
 - **JSON 解析エラーになる**  
   Raw data の先頭 `{` から末尾 `}` までが途中で切れていないか確認してください。`1_SaveRawJsonFromClipboard.bat` を使うと前後の余分な文字を除去し、JSON 形式を検証してから保存できます。
 - **トレース一覧のリンクを開くと違うリージョンが開く**  

@@ -15,21 +15,21 @@ $OutputPath = Resolve-ToolPath $OutputPath
 $outDir = Split-Path -Parent $OutputPath
 if ($outDir -and -not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
 
-function New-Rows { return , (New-Object System.Collections.Generic.List[object]) }
+function New-Rows { return , ([System.Collections.Generic.List[object]]::new()) }
 
 # ------------------------------------------------------------ 使い方
 $usage = New-Rows
 $usage.Add(@('手順', '操作', '詳細'))
 $usage.Add(@('0', '前提', 'AWS CLI/SDK は使わない。マネジメントコンソールの閲覧のみ。AWS側の設定変更なし。Windows11 + Excel + PowerShell 5.1。'))
-$usage.Add(@('1', 'トレースを検索', 'CloudWatch コンソール > X-Ray トレース > トレースで期間とフィルタ式を指定。完全なトレース ID が分かっていれば検索欄に入力し、該当する詳細を開いて手順 5 へ。'))
-$usage.Add(@('2', 'トレース一覧をコピー', '検索結果の一覧表をマウスで範囲選択して Ctrl+C。input\tracelist\ にメモ帳で貼り付けて .txt 保存(または保存せずクリップボードのまま)。'))
-$usage.Add(@('3', '一覧を整形', '3_FormatTraceList.bat (ファイル) / 3_FormatTraceList_Clipboard.bat (クリップボード) をダブルクリック。output\XRay_TraceList_*.xlsx が作られる。'))
-$usage.Add(@('4', '詳細を見たいトレースを開く', '整形したExcelのトレースIDリンクからトレース詳細画面を開く(リージョンは config.psd1)。'))
-$usage.Add(@('5', 'Raw data をコピー', 'トレース詳細の「Raw data」(未加工データ)を全選択してコピー。'))
-$usage.Add(@('6', 'JSON保存', '1_SaveRawJsonFromClipboard.bat を起動し、コピー後に Enter。input\json\<トレースID>.json に保存される。複数トレースは 5→Enter を繰り返す。q で終了。'))
-$usage.Add(@('7', 'Excel化', '2_ConvertJsonToExcel.bat をダブルクリック。input\json の JSON を読み、トレースごとに 1 シートを output\XRay_Trace_*.xlsx に出力する。'))
-$usage.Add(@('8', '分析', 'Index シートで一覧 → 各シートでタイムライン(ガント)・エラー・詳細属性を確認。'))
+$usage.Add(@('準備', '自動取り込みを起動', '1_SaveRawJsonFromClipboard.bat を起動し、ウィンドウを開いたままにする。以降はブラウザで Ctrl+C するだけで、Raw data は input\json、トレース一覧は input\tracelist に保存される (同じ内容は二重に保存しない。q で終了)。'))
+$usage.Add(@('1', 'トレースを検索', 'CloudWatch コンソール > X-Ray トレース > トレースで期間とフィルタ式を指定。完全なトレース ID が分かっていれば検索欄に入力し、該当する詳細を開いて手順 4 へ。'))
+$usage.Add(@('2', 'トレース一覧をコピー', '検索結果の一覧表をマウスで範囲選択して Ctrl+C (ページごとに保存される)。1_ を使わない場合はメモ帳で input\tracelist\ に .txt 保存するか、クリップボードのまま 3_FormatTraceList_Clipboard.bat。'))
+$usage.Add(@('3', '一覧を整形', '3_FormatTraceList.bat をダブルクリック (ファイルのドラッグ＆ドロップも可)。output\XRay_TraceList_*.xlsx が作られて Excel で開く。'))
+$usage.Add(@('4', 'Raw data をコピー', '整形したExcelのトレースIDリンクからトレース詳細画面を開き (リージョンは config.psd1)、「Raw data」(未加工データ) の表示欄で Ctrl+A → Ctrl+C。続けて別のトレースを開いてコピーするだけで連続保存できる。'))
+$usage.Add(@('5', 'Excel化', '2_ConvertJsonToExcel.bat をダブルクリック (JSON ファイルのドラッグ＆ドロップも可)。input\json の JSON を読み、トレースごとに 1 シートを output\XRay_Trace_*.xlsx に出力して Excel で開く。'))
+$usage.Add(@('6', '分析', 'Index シートで一覧 → 各シートでタイムライン(ガント)・エラー・詳細属性を確認。'))
 $usage.Add(@('', '', ''))
+$usage.Add(@('補足', '古い入力', 'input\json と input\tracelist のファイルは毎回すべて読み込まれる。調査対象が変わったら古いファイルを移すか削除する。'))
 $usage.Add(@('補足', '実行ポリシー', 'bat が -ExecutionPolicy Bypass を付けて起動する (そのプロセスのみ)。ps1 を直接実行する必要はない。'))
 $usage.Add(@('補足', 'このExcelの復元', 'XRay_Guide.xlsx.base64.txt と scripts\Restore-XlsxFromBase64.ps1 があれば 4_RestoreExcelFromBase64.bat で復元できる。'))
 

@@ -36,21 +36,25 @@ $script:XRayManagedOriginRegex = '^AWS::(?:ApiGateway|CloudFront|Lambda$|Elastic
 function Get-XRayAttributeIndex {
     # annotations / metadata の キー→値 を 1 段の索引にする。
     # X-Ray の annotation キーはドットを使えない (OpenTelemetry の "db.system" は "db_system" になる) ため '_' を '.' に揃える。
+    # 性能: キーごとにスクリプトブロックを呼ばない (属性の多いノードが数千あると数秒かかっていた)。
     param($Doc)
     $idx = @{}
-    $add = {
-        param($k, $v)
-        if ($null -eq $v -or $v -is [System.Collections.IDictionary]) { return }
-        $nk = ([string]$k).ToLowerInvariant().Replace('_', '.')
-        if (-not $idx.ContainsKey($nk)) { $idx[$nk] = $v }
-    }
-    $ann = Get-Val $Doc 'annotations'
-    if ($ann -is [System.Collections.IDictionary]) { foreach ($k in @($ann.Keys)) { & $add $k $ann[$k] } }
-    $meta = Get-Val $Doc 'metadata'
+    $sources = [System.Collections.Generic.List[object]]::new()
+    $ann = $Doc['annotations']
+    if ($ann -is [System.Collections.IDictionary]) { $sources.Add($ann) }
+    $meta = $Doc['metadata']
     if ($meta -is [System.Collections.IDictionary]) {
         foreach ($ns in @($meta.Keys)) {
             $m = $meta[$ns]
-            if ($m -is [System.Collections.IDictionary]) { foreach ($k in @($m.Keys)) { & $add $k $m[$k] } }
+            if ($m -is [System.Collections.IDictionary]) { $sources.Add($m) }
+        }
+    }
+    foreach ($src in $sources) {
+        foreach ($k in @($src.Keys)) {
+            $v = $src[$k]
+            if ($null -eq $v -or $v -is [System.Collections.IDictionary]) { continue }
+            $nk = ([string]$k).ToLowerInvariant().Replace('_', '.')
+            if (-not $idx.ContainsKey($nk)) { $idx[$nk] = $v }
         }
     }
     return $idx
@@ -58,7 +62,7 @@ function Get-XRayAttributeIndex {
 
 function Get-XRayNameCandidates {
     param($Node, $Attr)
-    $list = New-Object System.Collections.Generic.List[string]
+    $list = [System.Collections.Generic.List[string]]::new()
     if ($Node.Name) { $list.Add($Node.Name.Trim()) }
     $fn = [string]$Attr['code.function']
     if ($fn) {
@@ -78,19 +82,29 @@ function Test-XRayAnyMatch {
 function Get-XRayNodeCategory {
     # 戻り値: 分類キー (App / DbQuery / DbBorrow / DbConnect / Remote / Init)
     # トレースに書かれている事実 (サブセグメント名・sql 属性・db.* 属性・namespace) だけで判定し、推測で DB 処理を作り出さない。
-    param($Node)
+    param($Node, $Attr)
     $doc = $Node.Doc
-    $attr = Get-XRayAttributeIndex $doc
+    $attr = $Attr
+    if ($null -eq $attr) { $attr = Get-XRayAttributeIndex $doc }
     $cands = Get-XRayNameCandidates $Node $attr
-    $sql = Get-Val $doc 'sql'
+    # 性能: Get-Val (関数呼び出し) ではなく辞書を直接引く (存在しないキーは $null)
+    $sql = $doc['sql']
     $hasSql = ($sql -is [System.Collections.IDictionary]) -and $sql.Count -gt 0
-    $hasStatement = ($hasSql -and ((Get-Val $sql 'sanitized_query') -or (Get-Val $sql 'preparation'))) -or $attr.ContainsKey('db.statement') -or $attr.ContainsKey('db.operation') -or $attr.ContainsKey('db.query.text')
+    $hasStatement = ($hasSql -and ($sql['sanitized_query'] -or $sql['preparation'])) -or $attr.ContainsKey('db.statement') -or $attr.ContainsKey('db.operation') -or $attr.ContainsKey('db.query.text')
     $hasDbAttr = $hasStatement -or $hasSql -or $attr.ContainsKey('db.system') -or $attr.ContainsKey('db.system.name')
-    $ns = [string](Get-Val $doc 'namespace')
-    $aws = Get-Val $doc 'aws'
+    $ns = [string]$doc['namespace']
+    $aws = $doc['aws']; if ($aws -isnot [System.Collections.IDictionary]) { $aws = $null }
+    $httpRequest = $doc['http']
+    if ($httpRequest -is [System.Collections.IDictionary]) { $httpRequest = $httpRequest['request'] } else { $httpRequest = $null }
+    if ($httpRequest -isnot [System.Collections.IDictionary]) { $httpRequest = $null }
+    $httpUrl = $null; $httpMethod = $null
+    if ($null -ne $httpRequest) { $httpUrl = $httpRequest['url']; $httpMethod = $httpRequest['method'] }
+    $awsOperation = $null; $awsTable = $null
+    if ($null -ne $aws) { $awsOperation = $aws['operation']; $awsTable = $aws['table_name'] }
+    $inferred = $doc['inferred'] -is [bool] -and $doc['inferred']
 
     if ($Node.Kind -eq 'Segment') {
-        if (Test-Truthy (Get-Val $doc 'inferred')) {
+        if ($inferred) {
             if ($hasDbAttr -or $Node.Origin -like 'AWS::DynamoDB*' -or $Node.Parent.Category -eq 'DbQuery') { return 'DbQuery' }
             return 'Remote'
         }
@@ -100,10 +114,9 @@ function Get-XRayNodeCategory {
     }
 
     # 明示的な HTTP/AWS 呼び出しは、親が DB でも DB 接続と誤認しない。
-    $httpRequest = Get-Val (Get-Val $doc 'http') 'request'
-    if (-not $hasDbAttr -and ((Get-Val $httpRequest 'url') -or (Get-Val $httpRequest 'method'))) { return 'Remote' }
+    if (-not $hasDbAttr -and ($httpUrl -or $httpMethod)) { return 'Remote' }
     if ($ns -eq 'aws') {
-        if ($Node.Name -eq 'DynamoDB' -or (Get-Val $aws 'table_name')) { return 'DbQuery' }
+        if ($Node.Name -eq 'DynamoDB' -or $awsTable) { return 'DbQuery' }
         return 'Remote'
     }
     $parentCat = $null
@@ -129,7 +142,7 @@ function Get-XRayNodeCategory {
         [regex]::IsMatch([string]$Node.Name, $script:XRayInitRegex, 'IgnoreCase')) { return 'Init' }
     # 外部呼び出し / DB クエリの内側にある名前だけのサブセグメントは親の分類を引き継ぐ。
     if ($inherit) { return $parentCat }
-    if ($ns -eq 'remote' -or $ns -eq 'aws' -or (Get-Val (Get-Val (Get-Val $doc 'http') 'request') 'url') -or (Get-Val $aws 'operation')) { return 'Remote' }
+    if ($ns -eq 'remote' -or $ns -eq 'aws' -or $httpUrl -or $awsOperation) { return 'Remote' }
     return 'App'
 }
 
@@ -139,7 +152,7 @@ function Get-XRayIntervalUnion {
     # 注意: @(List[object]) は要素が配列のとき失敗するため ToArray() を使う
     if ($Intervals -is [System.Collections.Generic.List[object]]) { $sorted = $Intervals.ToArray() } else { $sorted = @($Intervals) }
     if ($sorted.Count -gt 1) { $sorted = @($sorted | Sort-Object { $_[0] }) }
-    $out = New-Object System.Collections.Generic.List[object]
+    $out = [System.Collections.Generic.List[object]]::new()
     foreach ($iv in $sorted) {
         if ($out.Count -gt 0 -and $iv[0] -le $out[$out.Count - 1][1]) {
             if ($iv[1] -gt $out[$out.Count - 1][1]) { $out[$out.Count - 1][1] = $iv[1] }
@@ -166,10 +179,11 @@ function Get-XRayBucketRange {
 
 function Get-XRayQuerySignature {
     # 明示的に別の SQL / DynamoDB 操作が記録されている場合だけ、同じ分類でも別操作として扱う。
-    param($Doc)
+    param($Doc, $Attr)
     $sql = [string](Get-Val (Get-Val $Doc 'sql') 'sanitized_query')
     if (-not $sql) {
-        $attr = Get-XRayAttributeIndex $Doc
+        $attr = $Attr
+        if ($null -eq $attr) { $attr = Get-XRayAttributeIndex $Doc }
         $sql = [string]$attr['db.query.text']
         if (-not $sql) { $sql = [string]$attr['db.statement'] }
     }
@@ -187,9 +201,12 @@ function Invoke-XRayTraceAnalysis {
     $nodes = $Model.Nodes
 
     $no = 1
+    # 属性の索引は分類と SQL の照合で使うため 1 ノード 1 回だけ作る
+    $attrOf = @{}
     foreach ($n in $nodes) {
         $n.Row = $no; $no++
-        $n.Category = Get-XRayNodeCategory $n
+        $attrOf[$n] = Get-XRayAttributeIndex $n.Doc
+        $n.Category = Get-XRayNodeCategory $n $attrOf[$n]
         $n.CategoryCode = (Get-XRayCategoryDef $n.Category).Code
         $n.DurationMs = $null
         $n.SelfMs = $null
@@ -240,7 +257,7 @@ function Invoke-XRayTraceAnalysis {
     $outerOf = @{}
     $querySignatures = @{}
     foreach ($n in $nodes) {
-        if ($n.Category -eq 'DbQuery') { $querySignatures[$n] = Get-XRayQuerySignature $n.Doc }
+        if ($n.Category -eq 'DbQuery') { $querySignatures[$n] = Get-XRayQuerySignature $n.Doc $attrOf[$n] }
         if ($n.Kind -eq 'Segment') {
             # X-Ray が下流に補った推論セグメントは呼び出し元と同じ操作を表す。
             if ((Test-Truthy (Get-Val $n.Doc 'inferred')) -and $n.Parent -and $n.Parent.Category -eq $n.Category) {
@@ -274,7 +291,7 @@ function Invoke-XRayTraceAnalysis {
     }
 
     # 注記 (事実ベース / 推定は「推定」と明記)
-    $events = New-Object System.Collections.Generic.List[object]
+    $events = [System.Collections.Generic.List[object]]::new()
     foreach ($n in $nodes) {
         $notes = [System.Collections.Generic.List[string]]::new()
         if ($n.HierarchyNote) { $notes.Add($n.HierarchyNote) }
@@ -340,10 +357,10 @@ function Invoke-XRayTraceAnalysis {
 function Get-XRayCompositeCodes {
     # タイムライン各列で「最も長く自己時間を占めた分類」のコードを返す (0 = 何も記録されていない)
     param($Model, [int]$Buckets)
-    $codes = New-Object 'int[]' $Buckets
+    $codes = [int[]]::new($Buckets)
     $total = [double]$Model.TotalMs
     if ($total -le 0 -or $null -eq $Model.TraceStart) { return , $codes }
-    $cov = New-Object 'double[,]' $Buckets, 10
+    $cov = [double[,]]::new($Buckets, 10)
     $t0 = [double]$Model.TraceStart
     foreach ($n in $Model.Nodes) {
         if ($null -eq $n.SelfIntervals) { continue }

@@ -11,22 +11,23 @@
   出力: 「トレース一覧」シート(フィルタ付きテーブル、トレース詳細画面へのリンク付き)と、
         「集計」シート(メソッド+URLパス別の件数・エラー数・応答時間)。
 #>
-[CmdletBinding()]
+# 位置指定の引数はすべて -InputPath (ドラッグ＆ドロップしたファイル・フォルダ) として受け取る
+[CmdletBinding(PositionalBinding = $false)]
 param(
-    [string]$InputPath,
+    [Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$InputPath,
     [string]$OutputPath,
     [string]$Region,
     [switch]$Clipboard,
     # テスト用: Excel.Application の代わりに使うオブジェクトを返すスクリプトブロック (通常は指定しない)
     [scriptblock]$ExcelFactory,
     [switch]$Force,
-    [ValidateSet('InputOrder', 'ResponseTime', 'Duration')][string]$SortBy
+    [ValidateSet('InputOrder', 'ResponseTime', 'Duration')][string]$SortBy,
+    [switch]$NoOpen
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'XRayCommon.ps1')
 
-$inputWasExplicit = $PSBoundParameters.ContainsKey('InputPath')
 $root = Get-ToolRoot
 $cfg = Get-ToolConfig
 if (-not $PSBoundParameters.ContainsKey('SortBy')) { $SortBy = [string]$cfg.TraceListSortBy }
@@ -34,37 +35,20 @@ if ($SortBy -notin @('InputOrder', 'ResponseTime', 'Duration')) { throw 'TraceLi
 if (-not $Region) { $Region = [string]$cfg.Region }
 $Region = $Region.Trim()
 if ($Region -notmatch '^[a-z]{2}(?:-[a-z]+)+-\d+$') { throw "AWS リージョン名が不正です: $Region" }
-if (-not $InputPath) { $InputPath = Join-Path (Join-Path $root 'input') 'tracelist' }
+$InputPath = @($InputPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim().Trim('"') })
+$inputWasExplicit = $InputPath.Count -gt 0
+if (-not $inputWasExplicit) { $InputPath = @(Join-Path (Join-Path $root 'input') 'tracelist') }
 if (-not $OutputPath) { $OutputPath = Join-Path (Join-Path $root 'output') ('XRay_TraceList_{0:yyyyMMdd_HHmmss_fff}.xlsx' -f (Get-Date)) }
 $OutputPath = Resolve-ToolPath $OutputPath
 if (-not $ExcelFactory -and [IO.Path]::GetExtension($OutputPath) -ne '.xlsx') { throw '出力には .xlsx ファイルを指定してください。' }
 if (-not $Force -and (Test-Path -LiteralPath $OutputPath)) { throw "既存の出力を上書きしません。別名を指定するか -Force を使ってください: $OutputPath" }
 
-$IdRegex = '1-[0-9a-fA-F]{8}-[0-9a-fA-F]{24}'
-# コンソールの一覧で列幅が狭いと、トレース ID の先頭が「...」(または '…') で省略されて表示される (例: ...cfifcaa6065bc2f6c06c6684)。
-# コピーしたテキストにも省略記号がそのまま入るため、省略表記もトレース ID として受け付ける。
-# 省略記号の位置は先頭・末尾・途中のいずれも許す。表示されている部分は 16 進数とは限らない (コンソールの描画・書体による) ので
-# 英数字とハイフンを許し、省略記号を除いた長さが 8 文字以上のものだけを対象にする。
-$EllipsisChars = '(?:\.{3}|' + [string][char]0x2026 + '|' + [string][char]0x22EF + ')'
-$AbbrevIdRegex = '^(?:(?:' + $EllipsisChars + ')[0-9A-Za-z\-]+|[0-9A-Za-z\-]+(?:' + $EllipsisChars + ')|[0-9A-Za-z\-]+(?:' + $EllipsisChars + ')[0-9A-Za-z\-]+)$'
+# トレース ID の判定 ($IdRegex / $EllipsisChars / Get-TraceIdKind) と Split-LineCells は XRayCommon.ps1 にある (クリップボード取り込みと共用)
 $StatusRegex = '^(OK|Error|Fault|Throttle|Throttled|Pending|Partial|正常|エラー|障害|エラー率|スロットル)$'
 $TimestampRegex = '\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}(:\d{2})?(\.\d+)?'
 $AgeRegex = '^\d+(\.\d+)?\s*(sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days|秒|分|時間|日)(\s*ago|前)?$'
 $TimeRegex = '^(?:<\s*)?(\d{1,3}(?:,\d{3})*|\d+)(\.\d+)?\s*(ms|µs|μs|us|s|sec|secs|min|mins)$'
 $MethodRegex = '^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|TRACE|CONNECT)$'
-
-function Get-TraceIdKind {
-    # 戻り値: 'full' (完全な ID) / 'abbreviated' (コンソールで省略表示された ID) / $null (トレース ID ではない)
-    param([string]$Text)
-    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
-    $t = $Text.Trim()
-    if ($t -match ('^' + $IdRegex + '$')) { return 'full' }
-    if ($t -match $AbbrevIdRegex) {
-        $body = [regex]::Replace($t, $EllipsisChars, '')
-        if ($body.Length -ge 8 -and $body.Length -lt 35 -and ($body -match '\d' -or $body -match '^[a-f-]+$')) { return 'abbreviated' }
-    }
-    return $null
-}
 
 function Test-IpAddress {
     # IPv4 / IPv6 を厳密に判定する。時刻表記 (20:50:35) や単一整数を IP と誤認しないようにする。
@@ -80,13 +64,6 @@ function Test-IpAddress {
     }
     $ip = $null
     return [System.Net.IPAddress]::TryParse($t, [ref]$ip)
-}
-
-function Split-LineCells {
-    param([string]$Line)
-    $cells = $Line -split "`t"
-    if ($cells.Count -eq 1 -and $Line -match '\S\s{2,}\S') { $cells = $Line -split '\s{2,}' }
-    return $cells
 }
 
 function ConvertTo-Ms {
@@ -109,13 +86,16 @@ function ConvertTo-Ms {
 
 function Read-TraceListRecords {
     param([string[]]$Lines, [string]$Source)
-    $records = New-Object System.Collections.Generic.List[object]
+    $records = [System.Collections.Generic.List[object]]::new()
     $cur = $null
     foreach ($line in $Lines) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
         $cells = @(Split-LineCells $line)
-        if (@($cells | Where-Object { $null -ne (Get-TraceIdKind $_.Trim()) }).Count -gt 0) {
-            $cur = [pscustomobject]@{ Cells = (New-Object System.Collections.Generic.List[string]); Source = $Source }
+        # 性能: 行ごとのパイプライン (Where-Object) は起動コストが大きいため foreach で最初の一致だけを探す
+        $hasId = $false
+        foreach ($cellText in $cells) { if ($null -ne (Get-TraceIdKind $cellText)) { $hasId = $true; break } }
+        if ($hasId) {
+            $cur = [pscustomobject]@{ Cells = ([System.Collections.Generic.List[string]]::new()); Source = $Source }
             $records.Add($cur)
         }
         if ($null -eq $cur) { continue }   # ヘッダ行などID出現前は読み飛ばす
@@ -134,10 +114,11 @@ function ConvertTo-TraceEntry {
         ResponseMs = $null; DurationMs = $null; ClientIp = ''; Other = ''; Source = $Record.Source
         IdAbbreviated = $false; IdNote = ''; ResolvedId = ''
     }
-    $others = New-Object System.Collections.Generic.List[string]
-    $times = New-Object System.Collections.Generic.List[double]
+    $others = [System.Collections.Generic.List[string]]::new()
+    $times = [System.Collections.Generic.List[double]]::new()
     # 単位が Age と時間の両方に該当する値は、コードより前にあり後続の時間値が2個以上ある場合だけ Age と推定する。
-    $remainingTimes = @($Record.Cells | Where-Object { $null -ne (ConvertTo-Ms $_) }).Count
+    $remainingTimes = 0
+    foreach ($cellText in $Record.Cells) { if ($null -ne (ConvertTo-Ms $cellText)) { $remainingTimes++ } }
     foreach ($cell in $Record.Cells) {
         $c = $cell
         if (-not $e.TraceId) {
@@ -242,12 +223,15 @@ function Read-TabularTraceEntries {
         while (-not $parser.EndOfData) {
             try { $values = $parser.ReadFields() }
             catch [Microsoft.VisualBasic.FileIO.MalformedLineException] { $invalid++; continue }
-            if ($null -eq $values -or @($values | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count -eq 0) { continue }
+            if ($null -eq $values) { continue }
+            $blank = $true
+            foreach ($v in $values) { if (-not [string]::IsNullOrWhiteSpace($v)) { $blank = $false; break } }
+            if ($blank) { continue }
             if ($values.Count -ne $header.Count) { $invalid++; continue }
             # 複数ページを追記したファイルには途中にも同じ見出しが入る。
             if ($values[$idColumn] -eq $header[$idColumn] -and [Collections.StructuralComparisons]::StructuralEqualityComparer.Equals($values, $header)) { continue }
             $e = ConvertTo-TraceEntry ([pscustomobject]@{ Source = $Source; Cells = @() })
-            $other = New-Object 'System.Collections.Generic.List[string]'
+            $other = [System.Collections.Generic.List[string]]::new()
             for ($i = 0; $i -lt $values.Count; $i++) {
                 $v = $values[$i].Trim()
                 if (-not $v) { continue }
@@ -325,20 +309,24 @@ function Get-UrlKey {
 $useClipboard = [bool]$Clipboard
 $fileList = @()
 if (-not $useClipboard) {
-    if (Test-Path -LiteralPath $InputPath -PathType Container) {
-        $fileList = @(Get-ChildItem -LiteralPath $InputPath -File | Where-Object { $_.Extension -in '.txt', '.tsv', '.csv' } | Sort-Object Name)
-    } elseif (Test-Path -LiteralPath $InputPath -PathType Leaf) {
-        $fileList = @(Get-Item -LiteralPath $InputPath)
-    }
+    # 複数のファイル・フォルダを受け付ける (bat へのドラッグ＆ドロップ)。フォルダは直下の *.txt / *.tsv / *.csv
+    $fileList = @(foreach ($ip in $InputPath) {
+            if (Test-Path -LiteralPath $ip -PathType Container) {
+                Get-ChildItem -LiteralPath $ip -File | Where-Object { $_.Extension -in '.txt', '.tsv', '.csv' } | Sort-Object Name
+            } elseif (Test-Path -LiteralPath $ip -PathType Leaf) {
+                Get-Item -LiteralPath $ip
+            } elseif ($inputWasExplicit) { Write-Warning "見つかりません: $ip" }
+        })
     if ($fileList.Count -eq 0) {
-        if ($inputWasExplicit) { throw "指定した入力に対象ファイルがありません: $InputPath" }
+        if ($inputWasExplicit) { throw ("指定した入力に対象ファイルがありません: {0}" -f ($InputPath -join ', ')) }
         # input\ は Git の管理対象外のため、取得直後は既定の input\tracelist が無い。次回から .txt を置けるよう作っておく。
-        if (-not (Test-Path -LiteralPath $InputPath)) { New-Item -ItemType Directory -Path $InputPath -Force | Out-Null }
+        if (-not (Test-Path -LiteralPath $InputPath[0])) { New-Item -ItemType Directory -Path $InputPath[0] -Force | Out-Null }
         $useClipboard = $true
     }
 }
 
 $failedFiles = 0
+$rawJsonInputs = 0
 $parsedEntries = if ($useClipboard) {
     $text = Get-Clipboard -Raw
     if ([string]::IsNullOrWhiteSpace($text)) {
@@ -346,12 +334,14 @@ $parsedEntries = if ($useClipboard) {
         exit 1
     }
     Write-Host '入力: クリップボード'
+    if ((Get-ClipboardContentKind $text) -eq 'json') { $rawJsonInputs++ }
     Read-TraceListEntries -Text $text -Source '(clipboard)'
 } else {
     foreach ($f in $fileList) {
         Write-Host ("入力: {0}" -f $f.FullName)
         try {
             $t = Read-ToolTextFile -Path $f.FullName
+            if ((Get-ClipboardContentKind $t) -eq 'json') { $rawJsonInputs++; Write-Warning ('{0} は Raw data (JSON) のようです。input\json に置いて 2_ConvertJsonToExcel.bat で変換してください。' -f $f.Name) }
             Read-TraceListEntries -Text $t -Source $f.Name -Csv:($f.Extension -eq '.csv')
         } catch {
             $failedFiles++
@@ -360,7 +350,7 @@ $parsedEntries = if ($useClipboard) {
     }
 }
 
-$entries = New-Object System.Collections.Generic.List[object]
+$entries = [System.Collections.Generic.List[object]]::new()
 $seen = @{}
 $dups = 0
 foreach ($e in $parsedEntries) {
@@ -373,6 +363,12 @@ foreach ($e in $parsedEntries) {
 }
 if ($entries.Count -eq 0) {
     Write-Host '有効なトレース ID を持つ行が見つかりませんでした。' -ForegroundColor Red
+    if ($rawJsonInputs -gt 0) {
+        # よくある取り違え: トレース詳細の Raw data (JSON) を一覧として渡した
+        Write-Host '入力はトレース詳細の Raw data (JSON) のようです。1_SaveRawJsonFromClipboard.bat で保存し、2_ConvertJsonToExcel.bat で Excel にしてください。' -ForegroundColor Yellow
+    } else {
+        Write-Host 'X-Ray コンソールの「トレース」一覧で、トレース ID の列を含めて表の行を選択してコピーしてください。' -ForegroundColor Yellow
+    }
     exit 2
 }
 Write-Host ("トレース: {0} 件 (完全な ID の重複除外 {1} 件)" -f $entries.Count, $dups)
@@ -484,7 +480,7 @@ if ($SortBy -ne 'InputOrder') {
 $outDir = Split-Path -Parent $OutputPath
 if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
 
-Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -ExcelFactory $ExcelFactory -WriteWorkbook {
+$OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -ExcelFactory $ExcelFactory -WriteWorkbook {
     param($xl, $savePath)
     $T = Get-XRayTheme
     $wb = New-XRayWorkbook $xl 2
@@ -492,7 +488,7 @@ Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -ExcelFactory $ExcelF
     $ws = $wb.Worksheets.Item(1)
     $ws.Name = 'トレース一覧'
 
-    $rows = New-Object System.Collections.Generic.List[object]
+    $rows = [System.Collections.Generic.List[object]]::new()
     $headerRow = @('No', 'トレースID', 'ステータス', 'タイムスタンプ', '経過(Age)', 'メソッド', 'URL', 'レスポンスコード', 'レスポンスタイム[ms]', 'Duration[ms]', 'クライアントIP', 'その他', 'ソース')
     # 省略表記の ID があるときだけ「ID表記」列を末尾に付ける (通常の出力の列構成は変えない)
     $withIdNote = $abbrevCount -gt 0
@@ -589,6 +585,7 @@ Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -ExcelFactory $ExcelF
     return , $wb
 }
 Write-Host ("完了: {0}" -f $OutputPath) -ForegroundColor Green
+if (-not $NoOpen -and -not $ExcelFactory -and [bool]$cfg.OpenOutput) { Open-XRayOutput $OutputPath }
 Write-Host '次の手順: 気になるトレースIDのリンクを開き、Raw data をコピー → 1_SaveRawJsonFromClipboard.bat → 2_ConvertJsonToExcel.bat'
 if ($script:TraceListInvalidRows -gt 0) {
     Write-Warning ('入力に不正な行または項目が {0} 件ありました。集計は有効なデータのみです。' -f $script:TraceListInvalidRows)

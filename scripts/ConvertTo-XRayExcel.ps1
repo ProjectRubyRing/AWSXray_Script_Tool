@@ -2,15 +2,20 @@
 .SYNOPSIS
   X-Ray コンソールの「Raw data」JSON を Excel に変換する (1 トレース = 1 シート)。
 .DESCRIPTION
-  input\json フォルダ内の *.json を読み込み、トレースごとに 1 シートを出力する。
+  input\json フォルダ内の *.json (メモ帳で保存した *.txt も可) を読み込み、トレースごとに 1 シートを出力する。
+  ファイルやフォルダを 2_ConvertJsonToExcel.bat にドラッグ＆ドロップすると、それだけを変換する (-Path)。
+  同じ内容のファイルは 1 回だけ変換する。作成したブックは既定で Excel で開く (config.psd1 の OpenOutput / -NoOpen)。
   シート構成: サマリ / 処理時間の内訳 (自己時間) / DB 接続イベント / セグメント タイムライン / エラー・例外 / 詳細属性
   タイムラインは処理の分類 (Java処理 / DBクエリ / DB借り受け / DB初期接続 / 外部・AWS / 初期化) で色分けする。
   先頭に一覧用 Index シートを付ける (-NoIndex で省略可)。
   AWS への接続は一切行わない。ローカルの JSON と Excel(COM) のみ使用。
 #>
-[CmdletBinding()]
+# 位置指定の引数はすべて -Path (ドラッグ＆ドロップしたファイル) として受け取る
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$InputDir,
+    # 変換するファイルまたはフォルダ (ドラッグ＆ドロップ用。指定すると InputDir の代わりに使う)
+    [Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$Path,
     [string]$OutputPath,
     [int]$Buckets = 0,
     [double]$SlowBorrowMs = -1,
@@ -19,7 +24,8 @@ param(
     # テスト用: Excel.Application の代わりに使うオブジェクトを返すスクリプトブロック (通常は指定しない)
     [scriptblock]$ExcelFactory,
     [switch]$Force,
-    [switch]$NoDetails
+    [switch]$NoDetails,
+    [switch]$NoOpen
 )
 
 $ErrorActionPreference = 'Stop'
@@ -41,29 +47,61 @@ if ($SlowBorrowMs -lt 0) { $SlowBorrowMs = [double]$cfg.SlowBorrowMs }
 if ($SlowBorrowMs -lt 0) { $SlowBorrowMs = 0 }
 
 # ================================================================ main
-if (-not (Test-Path -LiteralPath $InputDir)) {
-    # input\ は Git の管理対象外 (.gitignore) のため、取得直後は既定の input\json が存在しない。既定のときは作って案内する。
-    if ($inputWasExplicit) { throw "入力フォルダがありません: $InputDir" }
-    New-Item -ItemType Directory -Path $InputDir -Force | Out-Null
-    Write-Host ("入力フォルダを作成しました: {0}" -f $InputDir)
-}
-$files = @(Get-ChildItem -LiteralPath $InputDir -Filter '*.json' -File | Sort-Object Name)
-if ($files.Count -eq 0) {
-    Write-Host "JSONファイルが見つかりません: $InputDir" -ForegroundColor Yellow
-    Write-Host 'X-Rayトレース詳細の「Raw data」をコピーし、1_SaveRawJsonFromClipboard.bat で保存するか、手動で *.json として配置してください。'
-    exit 1
+$files = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
+$inputLabel = $InputDir
+$isJsonLike = { param($f) $f.Extension -in @('.json', '.txt') }
+if ($Path) {
+    # ドラッグ＆ドロップ / 明示指定: ファイルはそのまま、フォルダは直下の *.json / *.txt
+    $inputLabel = ($Path -join ', ')
+    foreach ($p in $Path) {
+        if ([string]::IsNullOrWhiteSpace($p)) { continue }
+        $full = Resolve-ToolPath $p.Trim().Trim('"')
+        if (Test-Path -LiteralPath $full -PathType Container) {
+            foreach ($f in @(Get-ChildItem -LiteralPath $full -File | Where-Object { & $isJsonLike $_ } | Sort-Object Name)) { $files.Add($f) }
+        } elseif (Test-Path -LiteralPath $full -PathType Leaf) {
+            $files.Add((Get-Item -LiteralPath $full))
+        } else {
+            Write-Warning "見つかりません: $full"
+        }
+    }
+    if ($files.Count -eq 0) { Write-Host '変換できるファイル (*.json / *.txt) がありません。' -ForegroundColor Yellow; exit 1 }
+} else {
+    if (-not (Test-Path -LiteralPath $InputDir)) {
+        # input\ は Git の管理対象外 (.gitignore) のため、取得直後は既定の input\json が存在しない。既定のときは作って案内する。
+        if ($inputWasExplicit) { throw "入力フォルダがありません: $InputDir" }
+        New-Item -ItemType Directory -Path $InputDir -Force | Out-Null
+        Write-Host ("入力フォルダを作成しました: {0}" -f $InputDir)
+    }
+    # メモ帳で「名前を付けて保存」すると既定で .txt になるため、*.txt も Raw data として読む
+    foreach ($f in @(Get-ChildItem -LiteralPath $InputDir -File | Where-Object { & $isJsonLike $_ } | Sort-Object Name)) { $files.Add($f) }
+    if ($files.Count -eq 0) {
+        Write-Host "JSONファイルが見つかりません: $InputDir" -ForegroundColor Yellow
+        Write-Host 'X-Rayトレース詳細の「Raw data」をコピーし、1_SaveRawJsonFromClipboard.bat で保存するか、手動で *.json として配置してください。'
+        Write-Host '(ファイルやフォルダを 2_ConvertJsonToExcel.bat にドラッグ＆ドロップしても変換できます)'
+        exit 1
+    }
 }
 
 $outDir = Split-Path -Parent $OutputPath
 if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
 
-Write-Host ("対象JSON: {0} 件  (入力: {1})" -f $files.Count, $InputDir)
+Write-Host ("対象JSON: {0} 件  (入力: {1})" -f $files.Count, $inputLabel)
 
 # 先にJSONを解析 (Excelは解析成功分があるときだけ起動)
-$models = New-Object System.Collections.Generic.List[object]
-$failed = New-Object System.Collections.Generic.List[string]
+$models = [System.Collections.Generic.List[object]]::new()
+$failed = [System.Collections.Generic.List[string]]::new()
+$seenHashes = @{}
+$seenTraceIds = @{}
+$sha = [System.Security.Cryptography.SHA256]::Create()
 foreach ($f in $files) {
     try {
+        # 同じ内容のファイル (同じ Raw data を二重に保存・コピーしたもの) は 1 回だけ変換する
+        $hash = [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($f.FullName)))
+        if ($seenHashes.ContainsKey($hash)) {
+            Write-Host ("  [スキップ] {0} : {1} と同じ内容" -f $f.Name, $seenHashes[$hash]) -ForegroundColor DarkGray
+            continue
+        }
+        $seenHashes[$hash] = $f.Name
         $text = Read-ToolTextFile -Path $f.FullName
         $parsed = ConvertFrom-JsonText $text
         $traces = Get-TraceObjects $parsed
@@ -78,6 +116,10 @@ foreach ($f in $files) {
                 $m = New-XRayTraceModel -TraceInfo $t -SourceName $f.Name
                 if ($m.Nodes.Count -eq 0) { throw 'セグメントが含まれていません。' }
                 [void](Invoke-XRayTraceAnalysis -Model $m -SlowBorrowMs $SlowBorrowMs)
+                if ($m.TraceId -and $seenTraceIds.ContainsKey($m.TraceId)) {
+                    # 内容が異なる同一トレース (処理中に取得した版と完了後の版など)。どちらも出力し、取り違えないよう知らせる
+                    Write-Warning ('{0} : トレース {1} は {2} にもあります (内容が異なるため両方出力します)。' -f $f.Name, $m.TraceId, $seenTraceIds[$m.TraceId])
+                } elseif ($m.TraceId) { $seenTraceIds[$m.TraceId] = $f.Name }
                 $models.Add([pscustomobject]@{ SheetBase = $name; Model = $m })
                 $okCount++
             } catch {
@@ -93,12 +135,14 @@ foreach ($f in $files) {
 }
 if ($models.Count -eq 0) { Write-Host '出力可能なトレースがありません。' -ForegroundColor Red; exit 2 }
 
-Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -ExcelFactory $ExcelFactory -WriteWorkbook {
+$sha.Dispose()
+$OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -ExcelFactory $ExcelFactory -WriteWorkbook {
     param($xl, $savePath)
     Export-XRayTraceWorkbook -Excel $xl -Models $models -OutputPath $savePath -Buckets $Buckets -NoIndex:$NoIndex -NoDetails:$NoDetails
 }
 Write-Host ("完了: {0}" -f $OutputPath) -ForegroundColor Green
 if ($failed.Count -gt 0) { Write-Host ("解析できなかったファイル: {0}" -f ($failed -join ', ')) -ForegroundColor Yellow }
-if ($Visible) { Start-Process -FilePath $OutputPath }
+# -Visible は従来の引数 (常に開く)。テスト (ExcelFactory 指定) では開かない
+if ($Visible -or (-not $NoOpen -and -not $ExcelFactory -and [bool]$cfg.OpenOutput)) { Open-XRayOutput $OutputPath }
 if ($failed.Count -gt 0) { exit 3 }
 exit 0

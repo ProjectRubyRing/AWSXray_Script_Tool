@@ -12,4 +12,7 @@
     # "slow borrow (estimated: new physical connection or waiting for a free connection)".
     # A recorded connect/createConnection subsegment is always shown as an initial connection instead.
     SlowBorrowMs = 50
+
+    # Open the created workbook in Excel automatically ($true / $false)
+    OpenOutput = $true
 }

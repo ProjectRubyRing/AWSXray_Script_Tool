@@ -15,7 +15,7 @@ $OutputPath = Resolve-ToolPath $OutputPath
 $outDir = Split-Path -Parent $OutputPath
 if ($outDir -and -not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
 
-function New-Rows { return , (New-Object System.Collections.Generic.List[object]) }
+function New-Rows { return , ([System.Collections.Generic.List[object]]::new()) }
 
 # ------------------------------------------------------------ 使い方
 $usage = New-Rows

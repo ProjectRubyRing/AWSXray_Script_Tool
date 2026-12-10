@@ -60,8 +60,8 @@ if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path 
 Write-Host ("対象JSON: {0} 件  (入力: {1})" -f $files.Count, $InputDir)
 
 # 先にJSONを解析 (Excelは解析成功分があるときだけ起動)
-$models = New-Object System.Collections.Generic.List[object]
-$failed = New-Object System.Collections.Generic.List[string]
+$models = [System.Collections.Generic.List[object]]::new()
+$failed = [System.Collections.Generic.List[string]]::new()
 foreach ($f in $files) {
     try {
         $text = Read-ToolTextFile -Path $f.FullName

@@ -109,13 +109,16 @@ function ConvertTo-Ms {
 
 function Read-TraceListRecords {
     param([string[]]$Lines, [string]$Source)
-    $records = New-Object System.Collections.Generic.List[object]
+    $records = [System.Collections.Generic.List[object]]::new()
     $cur = $null
     foreach ($line in $Lines) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
         $cells = @(Split-LineCells $line)
-        if (@($cells | Where-Object { $null -ne (Get-TraceIdKind $_.Trim()) }).Count -gt 0) {
-            $cur = [pscustomobject]@{ Cells = (New-Object System.Collections.Generic.List[string]); Source = $Source }
+        # 性能: 行ごとのパイプライン (Where-Object) は起動コストが大きいため foreach で最初の一致だけを探す
+        $hasId = $false
+        foreach ($cellText in $cells) { if ($null -ne (Get-TraceIdKind $cellText)) { $hasId = $true; break } }
+        if ($hasId) {
+            $cur = [pscustomobject]@{ Cells = ([System.Collections.Generic.List[string]]::new()); Source = $Source }
             $records.Add($cur)
         }
         if ($null -eq $cur) { continue }   # ヘッダ行などID出現前は読み飛ばす
@@ -134,10 +137,11 @@ function ConvertTo-TraceEntry {
         ResponseMs = $null; DurationMs = $null; ClientIp = ''; Other = ''; Source = $Record.Source
         IdAbbreviated = $false; IdNote = ''; ResolvedId = ''
     }
-    $others = New-Object System.Collections.Generic.List[string]
-    $times = New-Object System.Collections.Generic.List[double]
+    $others = [System.Collections.Generic.List[string]]::new()
+    $times = [System.Collections.Generic.List[double]]::new()
     # 単位が Age と時間の両方に該当する値は、コードより前にあり後続の時間値が2個以上ある場合だけ Age と推定する。
-    $remainingTimes = @($Record.Cells | Where-Object { $null -ne (ConvertTo-Ms $_) }).Count
+    $remainingTimes = 0
+    foreach ($cellText in $Record.Cells) { if ($null -ne (ConvertTo-Ms $cellText)) { $remainingTimes++ } }
     foreach ($cell in $Record.Cells) {
         $c = $cell
         if (-not $e.TraceId) {
@@ -242,12 +246,15 @@ function Read-TabularTraceEntries {
         while (-not $parser.EndOfData) {
             try { $values = $parser.ReadFields() }
             catch [Microsoft.VisualBasic.FileIO.MalformedLineException] { $invalid++; continue }
-            if ($null -eq $values -or @($values | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count -eq 0) { continue }
+            if ($null -eq $values) { continue }
+            $blank = $true
+            foreach ($v in $values) { if (-not [string]::IsNullOrWhiteSpace($v)) { $blank = $false; break } }
+            if ($blank) { continue }
             if ($values.Count -ne $header.Count) { $invalid++; continue }
             # 複数ページを追記したファイルには途中にも同じ見出しが入る。
             if ($values[$idColumn] -eq $header[$idColumn] -and [Collections.StructuralComparisons]::StructuralEqualityComparer.Equals($values, $header)) { continue }
             $e = ConvertTo-TraceEntry ([pscustomobject]@{ Source = $Source; Cells = @() })
-            $other = New-Object 'System.Collections.Generic.List[string]'
+            $other = [System.Collections.Generic.List[string]]::new()
             for ($i = 0; $i -lt $values.Count; $i++) {
                 $v = $values[$i].Trim()
                 if (-not $v) { continue }
@@ -360,7 +367,7 @@ $parsedEntries = if ($useClipboard) {
     }
 }
 
-$entries = New-Object System.Collections.Generic.List[object]
+$entries = [System.Collections.Generic.List[object]]::new()
 $seen = @{}
 $dups = 0
 foreach ($e in $parsedEntries) {
@@ -492,7 +499,7 @@ Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -ExcelFactory $ExcelF
     $ws = $wb.Worksheets.Item(1)
     $ws.Name = 'トレース一覧'
 
-    $rows = New-Object System.Collections.Generic.List[object]
+    $rows = [System.Collections.Generic.List[object]]::new()
     $headerRow = @('No', 'トレースID', 'ステータス', 'タイムスタンプ', '経過(Age)', 'メソッド', 'URL', 'レスポンスコード', 'レスポンスタイム[ms]', 'Duration[ms]', 'クライアントIP', 'その他', 'ソース')
     # 省略表記の ID があるときだけ「ID表記」列を末尾に付ける (通常の出力の列構成は変えない)
     $withIdNote = $abbrevCount -gt 0

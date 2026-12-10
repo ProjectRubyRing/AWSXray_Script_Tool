@@ -5,6 +5,9 @@
     # Number of columns in the Gantt-style timeline bar (10-200)
     TimelineBuckets = 40
 
+    # InputOrder / ResponseTime / Duration (ResponseTime and Duration sort slowest first).
+    TraceListSortBy = 'InputOrder'
+
     # A DB pool borrow (getConnection etc.) taking at least this many ms gets the note
     # "slow borrow (estimated: new physical connection or waiting for a free connection)".
     # A recorded connect/createConnection subsegment is always shown as an initial connection instead.

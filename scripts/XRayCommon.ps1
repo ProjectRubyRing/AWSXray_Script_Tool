@@ -6,7 +6,7 @@ function Get-ToolRoot {
 }
 
 function Get-ToolConfig {
-    $cfg = @{ Region = 'ap-northeast-1'; TimelineBuckets = 40; SlowBorrowMs = 50 }
+    $cfg = @{ Region = 'ap-northeast-1'; TimelineBuckets = 40; SlowBorrowMs = 50; TraceListSortBy = 'InputOrder' }
     $path = Join-Path (Get-ToolRoot) 'config.psd1'
     if (Test-Path -LiteralPath $path) {
         $user = Import-PowerShellDataFile -LiteralPath $path
@@ -292,7 +292,13 @@ function New-XRayNode {
 
     $parentId = [string](Get-Val $Doc 'parent_id')
     # 埋め込みサブセグメントは parent_id を持たないので、親ノードの ID を表示用に補う
-    if (-not $parentId -and $null -ne $Parent) { $parentId = $Parent.Id }
+    $hierarchyNote = ''
+    if ($null -ne $Parent) {
+        if ($parentId -and $parentId -ne $Parent.Id) {
+            $hierarchyNote = "埋め込み先と parent_id が不一致 (入力値: $parentId)。埋め込み先を親として表示"
+        }
+        $parentId = $Parent.Id
+    }
 
     $node = [pscustomobject]@{
         Id            = [string](Get-Val $Doc 'id')
@@ -320,6 +326,8 @@ function New-XRayNode {
         SelfIntervals = $null
         Note          = ''
         SlowBorrow    = $false
+        SelfIncomplete = $false
+        HierarchyNote = $hierarchyNote
     }
     $Nodes.Add($node)
     foreach ($sub in @(Get-Val $Doc 'subsegments')) {
@@ -388,6 +396,9 @@ function New-XRayTraceModel {
                 $p.Children.Add($t)
                 continue
             }
+            $t.HierarchyNote = '循環を回避するため parent_id とのリンクを切断'
+        } elseif ($t.ParentId) {
+            $t.HierarchyNote = '親セグメントが入力に存在しないためルートとして表示'
         }
         $roots.Add($t)
     }
@@ -398,12 +409,14 @@ function New-XRayTraceModel {
     foreach ($r in @($roots | Sort-Object @{ Expression = { $null -eq $_.Start } }, Start, Order)) { Add-FlatNode -Node $r -Depth 0 -Out $flat -Visited $visited }
     foreach ($n in $nodes) { if (-not $visited.Contains($n)) { Add-FlatNode -Node $n -Depth 0 -Out $flat -Visited $visited } }
 
-    $timed = @($flat | Where-Object { $null -ne $_.Start -and ($null -eq $_.End -or $_.End -ge $_.Start) })
-    $starts = @($timed | ForEach-Object { $_.Start })
-    $ends = @($timed | ForEach-Object { if ($null -ne $_.End) { $_.End } else { $_.Start } })
     $traceStart = $null; $traceEnd = $null
-    if ($starts.Count -gt 0) { $traceStart = ($starts | Measure-Object -Minimum).Minimum }
-    if ($ends.Count -gt 0) { $traceEnd = ($ends | Measure-Object -Maximum).Maximum }
+    foreach ($n in $flat) {
+        if ($null -eq $n.Start -or ($null -ne $n.End -and $n.End -lt $n.Start)) { continue }
+        $end = $n.End
+        if ($null -eq $end) { $end = $n.Start }
+        if ($null -eq $traceStart -or $n.Start -lt $traceStart) { $traceStart = $n.Start }
+        if ($null -eq $traceEnd -or $end -gt $traceEnd) { $traceEnd = $end }
+    }
     $totalMs = 0.0
     if ($null -ne $traceStart -and $null -ne $traceEnd) { $totalMs = ($traceEnd - $traceStart) * 1000.0 }
 
@@ -541,21 +554,19 @@ function New-XRayWorkbook {
 
 function Write-XRayReportFile {
     param([string]$OutputPath, [switch]$Force, [scriptblock]$ExcelFactory, [scriptblock]$WriteWorkbook)
-    # Excel は DisplayAlerts=false で既存ファイルを上書きする。もう一方の処理が先に完成しても
-    # 上書きしないよう、ブックを閉じた後、同じフォルダ内で上書き不可の Move により公開する。
-    $savePath = $OutputPath
-    if (-not $Force) {
-        $savePath = Join-Path (Split-Path -Parent $OutputPath) ('.xray-' + [guid]::NewGuid().ToString('N') + '.xlsx')
-    }
+    # SaveAs が失敗しても既存レポートを残す。ブックを閉じてから同一フォルダ内で公開する。
+    $savePath = Join-Path (Split-Path -Parent $OutputPath) ('.xray-' + [guid]::NewGuid().ToString('N') + '.xlsx')
     try {
         $xl = $null; $wb = $null
         try {
             if ($ExcelFactory) { $xl = & $ExcelFactory } else { $xl = New-ExcelApplication }
             $wb = & $WriteWorkbook $xl $savePath
         } finally { Close-ExcelApplication -Excel $xl -Workbook $wb }
-        if (-not $Force) { [IO.File]::Move($savePath, $OutputPath) }
+        if ($Force -and [IO.File]::Exists($OutputPath)) {
+            [IO.File]::Replace($savePath, $OutputPath, [System.Management.Automation.Language.NullString]::Value)
+        } else { [IO.File]::Move($savePath, $OutputPath) }
     } finally {
-        if (-not $Force -and [IO.File]::Exists($savePath)) { [IO.File]::Delete($savePath) }
+        if ([IO.File]::Exists($savePath)) { [IO.File]::Delete($savePath) }
     }
 }
 

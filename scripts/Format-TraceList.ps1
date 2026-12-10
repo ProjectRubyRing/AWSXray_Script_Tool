@@ -37,11 +37,30 @@ $OutputPath = Resolve-ToolPath $OutputPath
 if (-not $Force -and (Test-Path -LiteralPath $OutputPath)) { throw "既存の出力を上書きしません。別名を指定するか -Force を使ってください: $OutputPath" }
 
 $IdRegex = '1-[0-9a-fA-F]{8}-[0-9a-fA-F]{24}'
+# コンソールの一覧で列幅が狭いと、トレース ID の先頭が「...」(または '…') で省略されて表示される (例: ...cfifcaa6065bc2f6c06c6684)。
+# コピーしたテキストにも省略記号がそのまま入るため、省略表記もトレース ID として受け付ける。
+# 省略記号の位置は先頭・末尾・途中のいずれも許す。表示されている部分は 16 進数とは限らない (コンソールの描画・書体による) ので
+# 英数字とハイフンを許し、省略記号を除いた長さが 8 文字以上のものだけを対象にする。
+$EllipsisChars = '(?:\.{3}|' + [string][char]0x2026 + '|' + [string][char]0x22EF + ')'
+$AbbrevIdRegex = '^(?:(?:' + $EllipsisChars + ')[0-9A-Za-z\-]+|[0-9A-Za-z\-]+(?:' + $EllipsisChars + ')|[0-9A-Za-z\-]+(?:' + $EllipsisChars + ')[0-9A-Za-z\-]+)$'
 $StatusRegex = '^(OK|Error|Fault|Throttle|Throttled|Pending|Partial|正常|エラー|障害|エラー率|スロットル)$'
 $TimestampRegex = '\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}(:\d{2})?(\.\d+)?'
 $AgeRegex = '^\d+(\.\d+)?\s*(sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days|秒|分|時間|日)(\s*ago|前)?$'
 $TimeRegex = '^(?:<\s*)?(\d{1,3}(?:,\d{3})*|\d+)(\.\d+)?\s*(ms|µs|μs|us|s|sec|secs|min|mins)$'
 $MethodRegex = '^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|TRACE|CONNECT)$'
+
+function Get-TraceIdKind {
+    # 戻り値: 'full' (完全な ID) / 'abbreviated' (コンソールで省略表示された ID) / $null (トレース ID ではない)
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $t = $Text.Trim()
+    if ($t -match ('^' + $IdRegex + '$')) { return 'full' }
+    if ($t -match $AbbrevIdRegex) {
+        $body = [regex]::Replace($t, $EllipsisChars, '')
+        if ($body.Length -ge 8 -and $body -match '\d') { return 'abbreviated' }
+    }
+    return $null
+}
 
 function Test-IpAddress {
     # IPv4 / IPv6 を厳密に判定する。時刻表記 (20:50:35) や単一整数を IP と誤認しないようにする。
@@ -91,7 +110,7 @@ function Read-TraceListRecords {
     foreach ($line in $Lines) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
         $cells = @(Split-LineCells $line)
-        if (@($cells | Where-Object { $_.Trim() -match ('^' + $IdRegex + '$') }).Count -gt 0) {
+        if (@($cells | Where-Object { $null -ne (Get-TraceIdKind $_.Trim()) }).Count -gt 0) {
             $cur = [pscustomobject]@{ Cells = (New-Object System.Collections.Generic.List[string]); Source = $Source }
             $records.Add($cur)
         }
@@ -109,6 +128,7 @@ function ConvertTo-TraceEntry {
     $e = [ordered]@{
         TraceId = ''; Status = ''; Timestamp = ''; Age = ''; Method = ''; Url = ''; Code = $null
         ResponseMs = $null; DurationMs = $null; ClientIp = ''; Other = ''; Source = $Record.Source
+        IdAbbreviated = $false; IdNote = ''; ResolvedId = ''
     }
     $others = New-Object System.Collections.Generic.List[string]
     $times = New-Object System.Collections.Generic.List[double]
@@ -117,9 +137,15 @@ function ConvertTo-TraceEntry {
     foreach ($cell in $Record.Cells) {
         $c = $cell
         if (-not $e.TraceId) {
-            $m = [regex]::Match($c, ('^' + $IdRegex + '$'))
-            if ($m.Success) {
-                $e.TraceId = $m.Value.ToLowerInvariant()
+            $kind = Get-TraceIdKind $c
+            if ($kind -eq 'full') {
+                $e.TraceId = $c.Trim().ToLowerInvariant()
+                continue
+            }
+            if ($kind -eq 'abbreviated') {
+                # 表示された省略表記をそのまま残す (完全な ID は分からないので作り出さない)
+                $e.TraceId = $c.Trim()
+                $e.IdAbbreviated = $true
                 continue
             }
         }
@@ -153,7 +179,7 @@ function ConvertTo-TraceEntry {
 
 # CSV / 見出し付き TSV は列名でマッピングする。位置や値の見た目では推測しない。
 $TraceListHeaders = @{
-    'Trace ID' = 'TraceId'; 'トレース ID' = 'TraceId'; 'トレースID' = 'TraceId'
+    'Trace ID' = 'TraceId'; 'トレース ID' = 'TraceId'; 'トレースID' = 'TraceId'; 'ID' = 'TraceId'
     'Trace status' = 'Status'; 'Status' = 'Status'; 'ステータス' = 'Status'; 'トレースステータス' = 'Status'
     'Timestamp (Age)' = 'Timestamp'; 'Timestamp' = 'Timestamp'; 'タイムスタンプ' = 'Timestamp'; 'タイムスタンプ (経過時間)' = 'Timestamp'
     'Age' = 'Age'; '経過時間' = 'Age'
@@ -218,7 +244,11 @@ function Read-TabularTraceEntries {
                 $v = $values[$i].Trim()
                 if (-not $v) { continue }
                 switch ($fields[$i]) {
-                    'TraceId' { if ($v -match ('^' + $IdRegex + '$')) { $e.TraceId = $v.ToLowerInvariant() } }
+                    'TraceId' {
+                        $kind = Get-TraceIdKind $v
+                        if ($kind -eq 'full') { $e.TraceId = $v.Trim().ToLowerInvariant() }
+                        elseif ($kind -eq 'abbreviated') { $e.TraceId = $v.Trim(); $e.IdAbbreviated = $true }
+                    }
                     'Code' { if ($v -match '^[1-5]\d{2}$') { $e.Code = [int]$v } }
                     'Method' { $e.Method = $v.ToUpperInvariant() }
                     'ResponseMs' { $e.ResponseMs = ConvertTo-Ms $v }
@@ -331,6 +361,60 @@ foreach ($e in $parsedEntries) {
 }
 Write-Host ("トレース: {0} 件 (重複除外 {1} 件)" -f $entries.Count, $dups)
 
+# ================================================================ 省略表記のトレース ID
+# 表示された省略表記はそのまま残し、「ID表記」列に省略であることと、一意に対応する完全な ID が見つかったかを書く。
+# 完全な ID の候補: 同じ一覧の完全な ID、input\json に保存済みの Raw data (ファイル名と内容の trace_id)。
+$abbrevCount = @($entries | Where-Object { $_.IdAbbreviated }).Count
+if ($abbrevCount -gt 0) {
+    $known = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($e in $entries) {
+        if (-not $e.IdAbbreviated -and $e.TraceId -match ('^' + $IdRegex + '$')) { $known[$e.TraceId.ToLowerInvariant()] = '同じ一覧' }
+    }
+    $jsonDir = Join-Path (Join-Path $root 'input') 'json'
+    if (Test-Path -LiteralPath $jsonDir -PathType Container) {
+        foreach ($jf in @(Get-ChildItem -LiteralPath $jsonDir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+            $found = New-Object System.Collections.Generic.List[string]
+            foreach ($m in [regex]::Matches($jf.Name, $IdRegex)) { $found.Add($m.Value) }
+            try {
+                if ($jf.Length -le 50MB) {
+                    # Raw data では Document が文字列のことがあり、trace_id は \"trace_id\" のようにエスケープされている
+                    foreach ($m in [regex]::Matches([IO.File]::ReadAllText($jf.FullName), 'trace_id\\?"\s*:\s*\\?"(' + $IdRegex + ')')) { $found.Add($m.Groups[1].Value) }
+                }
+            } catch { Write-Verbose $_.Exception.Message }
+            foreach ($id in $found) {
+                $k = $id.ToLowerInvariant()
+                if (-not $known.ContainsKey($k)) { $known[$k] = 'input\json' }
+            }
+        }
+    }
+    foreach ($e in $entries) {
+        if (-not $e.IdAbbreviated) { continue }
+        $parts = @([regex]::Split($e.TraceId, $EllipsisChars))
+        $prefix = ''; $suffix = ''
+        if ($parts.Count -ge 2) {
+            if ($parts[0]) { $prefix = $parts[0] }
+            if ($parts[$parts.Count - 1]) { $suffix = $parts[$parts.Count - 1] }
+        }
+        $cands = @()
+        # 表示されている部分が短すぎると偶然一致しやすいので、8 文字以上のときだけ照合する
+        if (($prefix.Length + $suffix.Length) -ge 8) {
+            $cands = @($known.Keys | Where-Object {
+                    (-not $prefix -or $_.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) -and
+                    (-not $suffix -or $_.EndsWith($suffix, [StringComparison]::OrdinalIgnoreCase))
+                })
+        }
+        if ($cands.Count -eq 1) {
+            $e.ResolvedId = $cands[0]
+            $e.IdNote = ('省略表記 (完全な ID: {0} — {1} の ID と一意に一致。リンクはこの ID で作成)' -f $cands[0], $known[$cands[0]])
+        } elseif ($cands.Count -gt 1) {
+            $e.IdNote = ('省略表記 (完全な ID は不明: 一致する候補が {0} 件。リンクなし)' -f $cands.Count)
+        } else {
+            $e.IdNote = '省略表記 (完全な ID は不明。リンクなし)'
+        }
+    }
+    Write-Host ("省略表記のトレース ID: {0} 件 (表示のまま出力します。リンクは、完全な ID と一意に一致した場合だけ付けます)" -f $abbrevCount) -ForegroundColor Yellow
+}
+
 # ================================================================ 集計
 $groups = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
 foreach ($e in $entries) {
@@ -371,11 +455,17 @@ try {
     $ws.Name = 'トレース一覧'
 
     $rows = New-Object System.Collections.Generic.List[object]
-    $rows.Add(@('No', 'トレースID', 'ステータス', 'タイムスタンプ', '経過(Age)', 'メソッド', 'URL', 'レスポンスコード', 'レスポンスタイム[ms]', 'Duration[ms]', 'クライアントIP', 'その他', 'ソース'))
+    $headerRow = @('No', 'トレースID', 'ステータス', 'タイムスタンプ', '経過(Age)', 'メソッド', 'URL', 'レスポンスコード', 'レスポンスタイム[ms]', 'Duration[ms]', 'クライアントIP', 'その他', 'ソース')
+    # 省略表記の ID があるときだけ「ID表記」列を末尾に付ける (通常の出力の列構成は変えない)
+    $withIdNote = $abbrevCount -gt 0
+    if ($withIdNote) { $headerRow += 'ID表記' }
+    $rows.Add($headerRow)
     $no = 1
     foreach ($e in $entries) {
-        $rows.Add(@($no, $e.TraceId, $e.Status, (ConvertTo-CellText $e.Timestamp -SingleLine), (ConvertTo-CellText $e.Age -SingleLine), $e.Method, (ConvertTo-CellText $e.Url -SingleLine),
-                $e.Code, $e.ResponseMs, $e.DurationMs, $e.ClientIp, (ConvertTo-CellText $e.Other -SingleLine), (ConvertTo-CellText $e.Source -SingleLine)))
+        $line = @($no, $e.TraceId, $e.Status, (ConvertTo-CellText $e.Timestamp -SingleLine), (ConvertTo-CellText $e.Age -SingleLine), $e.Method, (ConvertTo-CellText $e.Url -SingleLine),
+                $e.Code, $e.ResponseMs, $e.DurationMs, $e.ClientIp, (ConvertTo-CellText $e.Other -SingleLine), (ConvertTo-CellText $e.Source -SingleLine))
+        if ($withIdNote) { $line += (ConvertTo-CellText $e.IdNote -SingleLine) }
+        $rows.Add($line)
         $no++
     }
     # 見出し行を除いて列の種類を判定する (数値列は数値のまま書き込み、並べ替え・集計できるようにする)
@@ -392,8 +482,14 @@ try {
     # コンソールのトレース詳細へのリンク
     $base = 'https://{0}.console.aws.amazon.com/cloudwatch/home?region={0}#xray:traces/' -f $Region
     for ($i = 0; $i -lt $entries.Count; $i++) {
+        # 省略表記の ID では正しい詳細画面を開けない。完全な ID と一意に一致した場合だけ、その ID でリンクを付ける
+        $linkId = $entries[$i].TraceId
+        if ($entries[$i].IdAbbreviated) {
+            if (-not $entries[$i].ResolvedId) { continue }
+            $linkId = $entries[$i].ResolvedId
+        }
         $cell = $ws.Cells.Item($i + 2, 2)
-        [void]$ws.Hyperlinks.Add($cell, ($base + $entries[$i].TraceId), '', 'X-Rayトレース詳細を開く', [string]$entries[$i].TraceId)
+        [void]$ws.Hyperlinks.Add($cell, ($base + $linkId), '', 'X-Rayトレース詳細を開く', [string]$entries[$i].TraceId)
     }
 
     # 条件付き書式 (ステータス / レスポンスコード)。英語・日本語どちらの表記でも色を付ける
@@ -420,6 +516,7 @@ try {
     $otherW = Get-XRayFitWidth (@('その他') + @($entries | ForEach-Object { $_.Other })) 14 60 3
     $srcW = Get-XRayFitWidth (@('ソース') + @($entries | ForEach-Object { $_.Source })) 18 48 3
     $w = @(6, 38, 12, 22, 12, 10, $urlW, 18, 22, 15, $ipW, $otherW, $srcW)
+    if ($withIdNote) { $w += (Get-XRayFitWidth (@('ID表記') + @($entries | ForEach-Object { $_.IdNote })) 20 80 3) }
     # 見出しはテーブルのフィルタ ボタン・右寄せの字下げ・太字の分まで収める
     for ($c = 0; $c -lt $w.Count; $c++) { $w[$c] = [math]::Max([double]$w[$c], (Get-XRayHeaderWidth ([string]$rows[0][$c]))) }
     for ($c = 0; $c -lt $w.Count; $c++) { $ws.Columns.Item($c + 1).ColumnWidth = [double]$w[$c] }

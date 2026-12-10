@@ -421,6 +421,56 @@ try {
         Assert-True (Test-Path -LiteralPath (Join-Path (Join-Path $tool 'input') 'json') -PathType Container) 'input\json created'
         Assert-True ($log.Contains('JSONファイルが見つかりません')) 'guidance shown'
     }
+    It 'トレース ID が省略表記 (...cfifcaa6065bc2f6c06c6684) でもトレース一覧を整形できる (見出しあり/なし・日本語見出し)' {
+        $ell = [string][char]0x2026
+        $cases = @(
+            @{ Name = 'abbr_header_en.txt'; Text = "Trace ID`tTrace status`tTimestamp (Age)`tResponse code`tResponse time`tDuration`tHTTP method`tURL address`tClient IP`r`n...cfifcaa6065bc2f6c06c6684`tOK`t1.5 min (2025-12-09 20:50:35)`t200`t912 ms`t912 ms`tPOST`thttps://example.com/a`t203.0.113.10`r`n" },
+            @{ Name = 'abbr_noheader.txt'; Text = "...cfifcaa6065bc2f6c06c6684`tOK`t1.5 min (2025-12-09 20:50:35)`t200`t912 ms`t912 ms`tPOST`thttps://example.com/a`t203.0.113.10`r`n" },
+            @{ Name = 'abbr_header_ja.txt'; Text = "トレース ID`tステータス`tタイムスタンプ (経過時間)`tレスポンスコード`tレスポンスタイム`t所要時間`tHTTP メソッド`tURL`tクライアント IP`r`n${ell}cfifcaa6065bc2f6c06c6684`t正常`t1.5 min (2025-12-09 20:50:35)`t200`t912 ms`t912 ms`tPOST`thttps://example.com/a`t203.0.113.10`r`n" },
+            @{ Name = 'abbr_id.csv'; Text = "ID,Status,Response time`r`n...cfifcaa6065bc2f6c06c6684,OK,912 ms`r`n" }
+        )
+        foreach ($cs in $cases) {
+            $in = Join-Path $outDir $cs.Name
+            $out = Join-Path $outDir ($cs.Name + '.json')
+            [IO.File]::WriteAllText($in, $cs.Text, (New-Object Text.UTF8Encoding($false)))
+            & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $in -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } *>&1 | Out-Null
+            Assert-True (Test-Path -LiteralPath $out) ($cs.Name + ' output created')
+            $sh = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0]
+            $id = @($sh.cells | Where-Object { $_.r -eq 2 -and $_.c -eq 2 })[0].v
+            Assert-True ($id -like '*cfifcaa6065bc2f6c06c6684') ($cs.Name + ' displayed id kept: ' + $id)
+            Assert-True ($id.StartsWith('...') -or $id.StartsWith($ell)) ($cs.Name + ' ellipsis kept')
+            Assert-Equal 'OK' (@($sh.cells | Where-Object { $_.r -eq 2 -and $_.c -eq 3 })[0].v -replace '正常', 'OK') ($cs.Name + ' status')
+            Assert-Equal 'ID表記' (@($sh.cells | Where-Object { $_.r -eq 1 -and $_.c -eq 14 })[0].v) ($cs.Name + ' note column')
+            Assert-True ((@($sh.cells | Where-Object { $_.r -eq 2 -and $_.c -eq 14 })[0].v) -like '省略表記 (完全な ID は不明*') ($cs.Name + ' note')
+            Assert-Equal 0 @($sh.links).Count ($cs.Name + ' no console link for abbreviated id')
+        }
+    }
+    It '省略表記と完全な ID が混在しても両方出力し、リンクは完全な ID と一意に一致した省略表記にだけ付ける' {
+        $in = Join-Path $outDir 'abbr_mixed.txt'
+        $out = Join-Path $outDir 'abbr_mixed.json'
+        [IO.File]::WriteAllText($in, (@(
+            "Trace ID`tTrace status`tResponse time`tHTTP method`tURL address",
+            "1-675714fb-3a1b2c3d4e5f60718293a4b5`tFault`t912 ms`tPOST`thttps://example.com/a",
+            "...4e5f60718293a4b5`tFault`t912 ms`tPOST`thttps://example.com/a",
+            "...cfifcaa6065bc2f6c06c6684`tOK`t356 ms`tGET`thttps://example.com/b",
+            "1-675714ff-aabbcc...`tError`t12 ms`tGET`thttps://example.com/c"
+        ) -join "`r`n"))
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $in -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } *>&1 | Out-Null
+        $sh = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0]
+        $ids = @($sh.cells | Where-Object { $_.r -gt 1 -and $_.c -eq 2 } | Sort-Object r | ForEach-Object { $_.v })
+        Assert-Equal 4 $ids.Count 'rows'
+        Assert-Equal '...4e5f60718293a4b5' $ids[1] 'abbreviated kept'
+        Assert-Equal '1-675714ff-aabbcc...' $ids[3] 'trailing ellipsis kept'
+        $notes = @($sh.cells | Where-Object { $_.r -gt 1 -and $_.c -eq 14 } | Sort-Object r | ForEach-Object { [string]$_.v })
+        Assert-Equal '' $notes[0] 'full id: no note'
+        Assert-True ($notes[1] -like '*完全な ID: 1-675714fb-3a1b2c3d4e5f60718293a4b5*同じ一覧*') ('resolved from list: ' + $notes[1])
+        Assert-True ($notes[2] -like '省略表記 (完全な ID は不明*') ('unknown: ' + $notes[2])
+        $links = @($sh.links | Sort-Object r)
+        Assert-Equal 2 $links.Count 'links: full + uniquely resolved'
+        Assert-Equal 2 $links[0].r 'link row full'
+        Assert-Equal 3 $links[1].r 'link row resolved abbreviated'
+        Assert-True ($links[1].address.EndsWith('/1-675714fb-3a1b2c3d4e5f60718293a4b5')) ('resolved link: ' + $links[1].address)
+    }
     It 'Format-TraceList.ps1 をサンプルで最後まで実行できる' {
         $out = Join-Path $outDir 'list.json'
         & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Root 'samples') -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } | Out-Null

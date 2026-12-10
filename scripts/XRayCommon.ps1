@@ -6,7 +6,7 @@ function Get-ToolRoot {
 }
 
 function Get-ToolConfig {
-    $cfg = @{ Region = 'ap-northeast-1'; TimelineBuckets = 40; SlowBorrowMs = 50; TraceListSortBy = 'InputOrder' }
+    $cfg = @{ Region = 'ap-northeast-1'; TimelineBuckets = 40; SlowBorrowMs = 50; TraceListSortBy = 'InputOrder'; OpenOutput = $true }
     $path = Join-Path (Get-ToolRoot) 'config.psd1'
     if (Test-Path -LiteralPath $path) {
         $user = Import-PowerShellDataFile -LiteralPath $path
@@ -164,6 +164,58 @@ function ConvertTo-ScalarText {
     if ($Value -is [bool]) { if ($Value) { return 'true' } else { return 'false' } }
     if ($Value -is [System.IFormattable]) { return $Value.ToString($null, [System.Globalization.CultureInfo]::InvariantCulture) }
     return [string]$Value
+}
+
+# ---------------------------------------------------------------- トレース ID・トレース一覧テキスト
+$script:IdRegex = '1-[0-9a-fA-F]{8}-[0-9a-fA-F]{24}'
+# コンソールの一覧で列幅が狭いと、トレース ID の先頭が「...」(または '…') で省略されて表示される (例: ...cfifcaa6065bc2f6c06c6684)。
+# コピーしたテキストにも省略記号がそのまま入るため、省略表記もトレース ID として受け付ける。
+# 省略記号の位置は先頭・末尾・途中のいずれも許す。表示されている部分は 16 進数とは限らない (コンソールの描画・書体による) ので
+# 英数字とハイフンを許し、省略記号を除いた長さが 8 文字以上のものだけを対象にする。
+$script:EllipsisChars = '(?:\.{3}|' + [string][char]0x2026 + '|' + [string][char]0x22EF + ')'
+$script:AbbrevIdRegex = '^(?:(?:' + $EllipsisChars + ')[0-9A-Za-z\-]+|[0-9A-Za-z\-]+(?:' + $EllipsisChars + ')|[0-9A-Za-z\-]+(?:' + $EllipsisChars + ')[0-9A-Za-z\-]+)$'
+function Get-TraceIdKind {
+    # 戻り値: 'full' (完全な ID) / 'abbreviated' (コンソールで省略表示された ID) / $null (トレース ID ではない)
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $t = $Text.Trim()
+    if ($t -match ('^' + $IdRegex + '$')) { return 'full' }
+    if ($t -match $AbbrevIdRegex) {
+        $body = [regex]::Replace($t, $EllipsisChars, '')
+        if ($body.Length -ge 8 -and $body.Length -lt 35 -and ($body -match '\d' -or $body -match '^[a-f-]+$')) { return 'abbreviated' }
+    }
+    return $null
+}
+
+function Split-LineCells {
+    param([string]$Line)
+    $cells = $Line -split "`t"
+    if ($cells.Count -eq 1 -and $Line -match '\S\s{2,}\S') { $cells = $Line -split '\s{2,}' }
+    return $cells
+}
+
+function Get-ClipboardContentKind {
+    # クリップボードの内容を判定する。戻り値: 'json' (X-Ray Raw data らしい JSON) / 'tracelist' (トレース一覧の表) / $null (どちらでもない)
+    # 判定だけを行い、JSON の妥当性の検査は保存処理で行う。
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $t = $Text.Trim() -replace '^[^\[\]{}]*\[JSON\]\s*', ''
+    if ($t.StartsWith('{') -or $t.StartsWith('[')) { return 'json' }
+    # 一覧: いずれかの行のセルがトレース ID (完全 / 省略表記) そのもの。URL や本文中の ID だけでは一覧とみなさない
+    $n = 0
+    foreach ($line in ($t -split "\r?\n")) {
+        if ($n -ge 2000) { break }
+        $n++
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $cells = @(Split-LineCells $line)
+        if ($cells.Count -eq 1 -and $line.Contains(',')) { $cells = $line -split ',' }   # CSV
+        foreach ($cell in $cells) {
+            $kind = Get-TraceIdKind ($cell.Trim().Trim('"'))
+            if ($null -ne $kind) { return 'tracelist' }
+        }
+    }
+    if ($t.Contains('{') -and $t.Contains('"')) { return 'json' }
+    return $null
 }
 
 # ---------------------------------------------------------------- X-Ray モデル
@@ -584,21 +636,58 @@ function New-XRayWorkbook {
     } finally { $Excel.SheetsInNewWorkbook = $original }
 }
 
+$script:ExcelMaxPathLength = 218   # Excel がブックを保存・開けるパスの最大長 (フォルダ + ファイル名)
+
+function Get-AlternateOutputPath {
+    # 出力先が使えない (Excel で開いている等) ときの代わりのファイル名: <名前>_<時刻>.xlsx
+    param([string]$Path)
+    $dir = Split-Path -Parent $Path
+    $stem = [IO.Path]::GetFileNameWithoutExtension($Path)
+    $ext = [IO.Path]::GetExtension($Path)
+    return (Join-Path $dir ('{0}_{1:HHmmss_fff}{2}' -f $stem, (Get-Date), $ext))
+}
+
 function Write-XRayReportFile {
+    # 戻り値: 実際に書き出したパス (通常は OutputPath。置換できなかったときは別名)
     param([string]$OutputPath, [switch]$Force, [scriptblock]$ExcelFactory, [scriptblock]$WriteWorkbook)
     # SaveAs が失敗しても既存レポートを残す。ブックを閉じてから同一フォルダ内で公開する。
-    $savePath = Join-Path (Split-Path -Parent $OutputPath) ('.xray-' + [guid]::NewGuid().ToString('N') + '.xlsx')
+    # 作業ファイル名は短くする (Excel はフォルダを含めて 218 文字を超えるパスに保存できない)。
+    $savePath = Join-Path (Split-Path -Parent $OutputPath) ('.xray-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.xlsx')
+    $longest = [math]::Max($savePath.Length, $OutputPath.Length)
+    if ($longest -gt $script:ExcelMaxPathLength) {
+        throw ('出力先のパスが長すぎます ({0} 文字。Excel の上限は {1} 文字)。ツールのフォルダを C:\XRayTool など短い場所へ移すか、-OutputPath で短いパスを指定してください: {2}' -f $longest, $script:ExcelMaxPathLength, $OutputPath)
+    }
+    $final = $OutputPath
     try {
         $xl = $null; $wb = $null
         try {
             if ($ExcelFactory) { $xl = & $ExcelFactory } else { $xl = New-ExcelApplication }
             $wb = & $WriteWorkbook $xl $savePath
         } finally { Close-ExcelApplication -Excel $xl -Workbook $wb }
-        if ($Force -and [IO.File]::Exists($OutputPath)) {
-            [IO.File]::Replace($savePath, $OutputPath, [System.Management.Automation.Language.NullString]::Value)
-        } else { [IO.File]::Move($savePath, $OutputPath) }
+        try {
+            if ($Force -and [IO.File]::Exists($OutputPath)) {
+                [IO.File]::Replace($savePath, $OutputPath, [System.Management.Automation.Language.NullString]::Value)
+            } else { [IO.File]::Move($savePath, $OutputPath) }
+        } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+            # 既存の出力を Excel で開いたまま -Force で上書きしようとした場合など。作成済みの結果は捨てずに別名で残す。
+            $final = Get-AlternateOutputPath $OutputPath
+            [IO.File]::Move($savePath, $final)
+            Write-Warning ('{0} を置き換えられませんでした (Excel で開いている可能性があります)。別名で保存しました: {1}' -f $OutputPath, $final)
+        }
     } finally {
         if ([IO.File]::Exists($savePath)) { [IO.File]::Delete($savePath) }
+    }
+    return $final
+}
+
+function Open-XRayOutput {
+    # 出力したブックを既定のアプリ (Excel) で開く。開けなくても出力は成功しているので警告だけにする。
+    param([string]$Path)
+    try {
+        Invoke-Item -LiteralPath $Path
+        Write-Host '出力したブックを Excel で開きます。(自動で開かない設定: config.psd1 の OpenOutput = $false)' -ForegroundColor DarkGray
+    } catch {
+        Write-Warning ('出力したブックを開けませんでした ({0})。エクスプローラーで開いてください: {1}' -f $_.Exception.Message, $Path)
     }
 }
 

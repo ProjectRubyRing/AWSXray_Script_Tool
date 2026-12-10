@@ -20,62 +20,35 @@ if (-not $OutputDir) { $OutputDir = Join-Path (Join-Path $root 'input') 'json' }
 $OutputDir = Resolve-ToolPath $OutputDir
 if (-not (Test-Path -LiteralPath $OutputDir)) { New-Item -ItemType Directory -Path $OutputDir | Out-Null }
 
-function Get-JsonCandidates {
-    # クリップボード文字列から JSON 候補を取り出す。
-    # 先頭に "Raw data [JSON] { ... }" のような角括弧ラベルが混ざっていても { ... } を正しく抽出できるようにする。
-    param([string]$Trimmed)
-    $cands = New-Object System.Collections.Generic.List[string]
-    if ($Trimmed.StartsWith('{') -or $Trimmed.StartsWith('[')) { $cands.Add($Trimmed) }
-    foreach ($pair in @(@('{', '}'), @('[', ']'))) {
-        $open = $Trimmed.IndexOf([char]$pair[0])
-        $close = $Trimmed.LastIndexOf([char]$pair[1])
-        if ($open -ge 0 -and $close -gt $open) {
-            $sub = $Trimmed.Substring($open, $close - $open + 1)
-            if (-not $cands.Contains($sub)) { $cands.Add($sub) }
-        }
-    }
-    return , $cands
-}
-
 function Save-ClipboardJson {
     $text = Get-Clipboard -Raw
     if ([string]::IsNullOrWhiteSpace($text)) {
         Write-Host '  クリップボードが空です。X-Rayの Raw data をコピーしてください。' -ForegroundColor Yellow
         return $false
     }
-    $trim = $text.Trim()
-    $cands = Get-JsonCandidates $trim
-    if ($cands.Count -eq 0) {
+    # 外側の括弧を維持する。解析失敗後に内側の配列やオブジェクトを拾うと、欠損データを正常として保存してしまう。
+    $trim = $text.Trim() -replace '^[^\[\]{}]*\[JSON\]\s*', ''
+    $brackets = [char[]]'{}[]'
+    $start = $trim.IndexOfAny($brackets)
+    if ($start -lt 0) {
         Write-Host '  JSONが見つかりません({ ... } または [ ... ] が見つかりません)。Raw data 全体をコピーしてください。' -ForegroundColor Yellow
         return $false
     }
 
-    $json = $null
-    $traces = $null
-    $lastErr = $null
-    foreach ($cand in $cands) {
-        try {
-            $parsed = ConvertFrom-JsonText $cand
-            $t = Get-TraceObjects $parsed
-            foreach ($trace in $t) {
-                if ($trace.Error) { throw $trace.Error }
-                if ($trace.Docs.Count -eq 0) { throw 'セグメントが含まれていません。' }
-                [void](New-XRayTraceModel -TraceInfo $trace)
-            }
-            $json = $cand
-            $traces = $t
-            break
-        } catch {
-            $lastErr = $_.Exception.Message
+    $json = $trim.Substring($start, $trim.LastIndexOfAny($brackets) - $start + 1)
+    try {
+        $traces = Get-TraceObjects (ConvertFrom-JsonText $json)
+        foreach ($trace in $traces) {
+            if ($trace.Error) { throw $trace.Error }
+            if ($trace.Docs.Count -eq 0) { throw 'セグメントが含まれていません。' }
+            $model = New-XRayTraceModel -TraceInfo $trace
+            $traceId = $model.TraceId
         }
-    }
-    if ($null -eq $traces) {
-        Write-Host ("  X-RayのJSONとして解釈できません: {0}" -f $lastErr) -ForegroundColor Red
+    } catch {
+        Write-Host ("  X-RayのJSONとして解釈できません: {0}" -f $_.Exception.Message) -ForegroundColor Red
         return $false
     }
 
-    $traceId = [string]$traces[0].TraceId
-    if (-not $traceId -and $traces[0].Docs.Count -gt 0) { $traceId = [string](Get-Val $traces[0].Docs[0] 'trace_id') }
     if ($traces.Count -gt 1) { $traceId = 'traces_' + (Get-Date -Format 'yyyyMMdd_HHmmss') }
     if (-not $traceId) { $traceId = 'trace_' + (Get-Date -Format 'yyyyMMdd_HHmmss') }
     $safe = ($traceId -replace '[^0-9A-Za-z\-_]', '_')

@@ -34,6 +34,7 @@ if ($Region -notmatch '^[a-z]{2}(?:-[a-z]+)+-\d+$') { throw "AWS リージョン
 if (-not $InputPath) { $InputPath = Join-Path (Join-Path $root 'input') 'tracelist' }
 if (-not $OutputPath) { $OutputPath = Join-Path (Join-Path $root 'output') ('XRay_TraceList_{0:yyyyMMdd_HHmmss_fff}.xlsx' -f (Get-Date)) }
 $OutputPath = Resolve-ToolPath $OutputPath
+if (-not $ExcelFactory -and [IO.Path]::GetExtension($OutputPath) -ne '.xlsx') { throw '出力には .xlsx ファイルを指定してください。' }
 if (-not $Force -and (Test-Path -LiteralPath $OutputPath)) { throw "既存の出力を上書きしません。別名を指定するか -Force を使ってください: $OutputPath" }
 
 $IdRegex = '1-[0-9a-fA-F]{8}-[0-9a-fA-F]{24}'
@@ -57,7 +58,7 @@ function Get-TraceIdKind {
     if ($t -match ('^' + $IdRegex + '$')) { return 'full' }
     if ($t -match $AbbrevIdRegex) {
         $body = [regex]::Replace($t, $EllipsisChars, '')
-        if ($body.Length -ge 8 -and $body -match '\d') { return 'abbreviated' }
+        if ($body.Length -ge 8 -and $body.Length -lt 35 -and ($body -match '\d' -or $body -match '^[a-f-]+$')) { return 'abbreviated' }
     }
     return $null
 }
@@ -187,7 +188,7 @@ $TraceListHeaders = @{
     'Response time' = 'ResponseMs'; 'レスポンスタイム' = 'ResponseMs'; '応答時間' = 'ResponseMs'
     'Response time [ms]' = 'ResponseMsNumber'; 'レスポンスタイム[ms]' = 'ResponseMsNumber'
     'Duration' = 'DurationMs'; '所要時間' = 'DurationMs'; 'Duration [ms]' = 'DurationMsNumber'; 'Duration[ms]' = 'DurationMsNumber'
-    'HTTP method' = 'Method'; 'HTTPメソッド' = 'Method'; 'メソッド' = 'Method'
+    'HTTP method' = 'Method'; 'HTTPメソッド' = 'Method'; 'HTTP メソッド' = 'Method'; 'メソッド' = 'Method'
     'URL address' = 'Url'; 'URL' = 'Url'; 'URL アドレス' = 'Url'
     'Client IP' = 'ClientIp'; 'クライアント IP' = 'ClientIp'; 'クライアントIP' = 'ClientIp'
 }
@@ -234,10 +235,14 @@ function Read-TabularTraceEntries {
             $seenFields[$key] = $true
         }
         $invalid = 0
+        $idColumn = [array]::IndexOf($fields, 'TraceId')
         while (-not $parser.EndOfData) {
-            $values = $parser.ReadFields()
+            try { $values = $parser.ReadFields() }
+            catch [Microsoft.VisualBasic.FileIO.MalformedLineException] { $invalid++; continue }
             if ($null -eq $values -or @($values | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count -eq 0) { continue }
             if ($values.Count -ne $header.Count) { $invalid++; continue }
+            # 複数ページを追記したファイルには途中にも同じ見出しが入る。
+            if ($values[$idColumn] -eq $header[$idColumn] -and [Collections.StructuralComparisons]::StructuralEqualityComparer.Equals($values, $header)) { continue }
             $e = ConvertTo-TraceEntry ([pscustomobject]@{ Source = $Source; Cells = @() })
             $other = New-Object 'System.Collections.Generic.List[string]'
             for ($i = 0; $i -lt $values.Count; $i++) {
@@ -281,7 +286,7 @@ function Read-TabularTraceEntries {
             $e
         }
         $script:TraceListInvalidRows += $invalid
-        if ($invalid -gt 0) { Write-Warning "$Source : 列数または Trace ID が不正な $invalid 行を除外しました。" }
+        if ($invalid -gt 0) { Write-Warning "$Source : 引用符・列数・Trace ID のいずれかが不正な $invalid 行を除外しました。" }
     } finally {
         if ($null -ne $parser) { $parser.Dispose() }
         $reader.Dispose()
@@ -330,6 +335,7 @@ if (-not $useClipboard) {
     }
 }
 
+$failedFiles = 0
 $parsedEntries = if ($useClipboard) {
     $text = Get-Clipboard -Raw
     if ([string]::IsNullOrWhiteSpace($text)) {
@@ -341,13 +347,14 @@ $parsedEntries = if ($useClipboard) {
 } else {
     foreach ($f in $fileList) {
         Write-Host ("入力: {0}" -f $f.FullName)
-        $t = Read-ToolTextFile -Path $f.FullName
-        Read-TraceListEntries -Text $t -Source $f.Name -Csv:($f.Extension -eq '.csv')
+        try {
+            $t = Read-ToolTextFile -Path $f.FullName
+            Read-TraceListEntries -Text $t -Source $f.Name -Csv:($f.Extension -eq '.csv')
+        } catch {
+            $failedFiles++
+            Write-Warning ('{0} の読み込みを続行できません: {1}' -f $f.Name, $_.Exception.Message)
+        }
     }
-}
-if (@($parsedEntries).Count -eq 0) {
-    Write-Host 'トレースID (1-xxxxxxxx-xxxxxxxxxxxxxxxxxxxxxxxx) を持つ行が見つかりませんでした。' -ForegroundColor Red
-    exit 2
 }
 
 $entries = New-Object System.Collections.Generic.List[object]
@@ -355,15 +362,21 @@ $seen = @{}
 $dups = 0
 foreach ($e in $parsedEntries) {
     if (-not $e.TraceId) { continue }
-    if ($seen.ContainsKey($e.TraceId)) { $dups++; continue }
-    $seen[$e.TraceId] = $true
+    if (-not $e.IdAbbreviated) {
+        if ($seen.ContainsKey($e.TraceId)) { $dups++; continue }
+        $seen[$e.TraceId] = $true
+    }
     $entries.Add($e)
 }
-Write-Host ("トレース: {0} 件 (重複除外 {1} 件)" -f $entries.Count, $dups)
+if ($entries.Count -eq 0) {
+    Write-Host '有効なトレース ID を持つ行が見つかりませんでした。' -ForegroundColor Red
+    exit 2
+}
+Write-Host ("トレース: {0} 件 (完全な ID の重複除外 {1} 件)" -f $entries.Count, $dups)
 
 # ================================================================ 省略表記のトレース ID
 # 表示された省略表記はそのまま残し、「ID表記」列に省略であることと、一意に対応する完全な ID が見つかったかを書く。
-# 完全な ID の候補: 同じ一覧の完全な ID、input\json に保存済みの Raw data (ファイル名と内容の trace_id)。
+# 候補は同じ一覧と、保存済み Raw data が表すトレース。任意のファイル名や metadata の参照先 ID は根拠にならない。
 $abbrevCount = @($entries | Where-Object { $_.IdAbbreviated }).Count
 if ($abbrevCount -gt 0) {
     $known = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -372,18 +385,18 @@ if ($abbrevCount -gt 0) {
     }
     $jsonDir = Join-Path (Join-Path $root 'input') 'json'
     if (Test-Path -LiteralPath $jsonDir -PathType Container) {
-        foreach ($jf in @(Get-ChildItem -LiteralPath $jsonDir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
-            $found = New-Object System.Collections.Generic.List[string]
-            foreach ($m in [regex]::Matches($jf.Name, $IdRegex)) { $found.Add($m.Value) }
+        foreach ($jf in @(Get-ChildItem -LiteralPath $jsonDir -Filter '*.json' -File -ErrorAction Continue)) {
+            if ($jf.Length -gt 50MB) { Write-Warning ("ID 照合を省略しました (50 MB 超): {0}" -f $jf.Name); continue }
             try {
-                if ($jf.Length -le 50MB) {
-                    # Raw data では Document が文字列のことがあり、trace_id は \"trace_id\" のようにエスケープされている
-                    foreach ($m in [regex]::Matches([IO.File]::ReadAllText($jf.FullName), 'trace_id\\?"\s*:\s*\\?"(' + $IdRegex + ')')) { $found.Add($m.Groups[1].Value) }
+                $traces = Get-TraceObjects (ConvertFrom-JsonText (Read-ToolTextFile -Path $jf.FullName))
+            } catch { Write-Warning ("ID を読み取れません: {0}" -f $jf.Name); continue }
+            foreach ($trace in $traces) {
+                if ($trace.Error -or $trace.Docs.Count -eq 0) { continue }
+                try { $id = (New-XRayTraceModel -TraceInfo $trace).TraceId }
+                catch { Write-Warning ("ID の整合性を確認できません: {0}" -f $jf.Name); continue }
+                if ($id -match ('^' + $IdRegex + '$') -and -not $known.ContainsKey($id)) {
+                    $known[$id.ToLowerInvariant()] = 'input\json'
                 }
-            } catch { Write-Verbose $_.Exception.Message }
-            foreach ($id in $found) {
-                $k = $id.ToLowerInvariant()
-                if (-not $known.ContainsKey($k)) { $known[$k] = 'input\json' }
             }
         }
     }
@@ -398,10 +411,10 @@ if ($abbrevCount -gt 0) {
         $cands = @()
         # 表示されている部分が短すぎると偶然一致しやすいので、8 文字以上のときだけ照合する
         if (($prefix.Length + $suffix.Length) -ge 8) {
-            $cands = @($known.Keys | Where-Object {
-                    (-not $prefix -or $_.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) -and
-                    (-not $suffix -or $_.EndsWith($suffix, [StringComparison]::OrdinalIgnoreCase))
-                })
+            $cands = @(foreach ($candidate in $known.Keys) {
+                if ($candidate.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and
+                    $candidate.EndsWith($suffix, [StringComparison]::OrdinalIgnoreCase)) { $candidate }
+            })
         }
         if ($cands.Count -eq 1) {
             $e.ResolvedId = $cands[0]
@@ -444,12 +457,10 @@ foreach ($k in ($groups.Keys | Sort-Object { - $groups[$_].Count }, { $_ })) {
 $outDir = Split-Path -Parent $OutputPath
 if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
 
-$T = Get-XRayTheme
-$xl = $null; $wb = $null
-try {
-    if ($ExcelFactory) { $xl = & $ExcelFactory } else { $xl = New-ExcelApplication }
-    $xl.SheetsInNewWorkbook = 2
-    $wb = $xl.Workbooks.Add()
+Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -ExcelFactory $ExcelFactory -WriteWorkbook {
+    param($xl, $savePath)
+    $T = Get-XRayTheme
+    $wb = New-XRayWorkbook $xl 2
     Set-XRayWorkbookFont $wb $T
     $ws = $wb.Worksheets.Item(1)
     $ws.Name = 'トレース一覧'
@@ -547,14 +558,13 @@ try {
     Set-XRaySheetView -Workbook $wb -Ws $ws2 -SplitRow 1
 
     $ws.Activate()
-    $wb.SaveAs($OutputPath, 51)
-    Write-Host ''
-    Write-Host ("完了: {0}" -f $OutputPath) -ForegroundColor Green
-    Write-Host ('次の手順: 気になるトレースIDのリンクを開き、Raw data をコピー → 1_SaveRawJsonFromClipboard.bat → 2_ConvertJsonToExcel.bat')
-} finally {
-    Close-ExcelApplication -Excel $xl -Workbook $wb
+    $wb.SaveAs($savePath, 51)
+    return , $wb
 }
+Write-Host ("完了: {0}" -f $OutputPath) -ForegroundColor Green
+Write-Host '次の手順: 気になるトレースIDのリンクを開き、Raw data をコピー → 1_SaveRawJsonFromClipboard.bat → 2_ConvertJsonToExcel.bat'
 if ($script:TraceListInvalidRows -gt 0) {
     Write-Warning ('入力に不正な行または項目が {0} 件ありました。集計は有効なデータのみです。' -f $script:TraceListInvalidRows)
-    exit 3
 }
+if ($script:TraceListInvalidRows -gt 0 -or $failedFiles -gt 0) { exit 3 }
+exit 0

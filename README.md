@@ -57,6 +57,8 @@ tests/                                 # 自動テスト（Excel 不要。模擬
 
 ## 基本の調査フロー（全体像）
 
+トレース ID が既に分かっている場合は、コンソールの「トレース」の検索欄に ID を入力して詳細を開き、手順 3 から始められます。1 件だけ調べるときは一覧用 Excel を作る手間が省けます。[AWS 公式のトレース表示手順](https://docs.aws.amazon.com/xray/latest/devguide/xray-console-traces.html)
+
 1. **X-Ray コンソールで絞り込む**  
    CloudWatch コンソール ＞「X-Ray トレース」＞「トレース」を開き、期間と **フィルタ式**（例: `http.method = "POST" AND fault`）を指定して検索します。  
    ※ フィルタ式の書き方は [docs/XRay_Filter_Expressions.md](docs/XRay_Filter_Expressions.md) または [XRay_Guide.xlsx](XRay_Guide.xlsx) を参照してください。
@@ -81,7 +83,8 @@ tests/                                 # 自動テスト（Excel 不要。模擬
 - **省略表記のトレース ID**: コンソールの一覧で列幅が狭いと、トレース ID の先頭が `...`（または `…`）で省略されて表示されることがあります（例: `...cfifcaa6065bc2f6c06c6684`）。この表記もトレース ID として読み込み、表示された文字列をそのまま「トレースID」列に出力します。省略表記の ID がある場合だけ、末尾に「ID表記」列を追加します。この列には「省略表記 (完全な ID は不明。リンクなし)」と書くか、同じ一覧や `input\json` に保存済みの Raw data の中に一致する完全な ID が **1 件だけ** ある場合は、その ID を書きます。コンソールへのリンクは、完全な ID か、一意に一致した完全な ID がある場合にだけ付けます。省略された部分を推測して完全な ID を作り出すことはしません。見出しが `ID` だけの場合もトレース ID 列として扱います。
 - 見出しなしのコピー形式は従来の推測処理です。応答時間・所要時間の順序や欠落を厳密に区別したい場合は、見出し付きで入力してください。
 - Raw data の JSON に複数トレースがある場合、トレースごとに別シートにします。正常分だけの出力時は終了コード 3、出力できるトレースがない場合は 2 を返します。
-- 2・3 の PowerShell スクリプトで既存の出力に上書きする場合は `-Force` が必要です。既定の出力名の末尾 `mmm` はミリ秒です。
+- 一覧の途中に読み込めないファイルや不正な行がある場合は、警告を表示して正常分を出力します（終了コード 3）。有効な行が 0 件ならブックを作成せず終了コード 2 を返します。
+- 2・3 の PowerShell スクリプトで出力名を指定するときは拡張子を `.xlsx` にします。上書きには `-Force` が必要です。既定の出力名の末尾 `mmm` はミリ秒です。
 
 ## 各機能の詳細
 
@@ -120,9 +123,8 @@ tests/                                 # 自動テスト（Excel 不要。模擬
 
 - **トレースに書かれていることだけを表示し、推測で作り出しません。**
 - **X-Ray SDK for Java の SQL 計装（`TracingDataSource` / `TracingInterceptor`）はクエリしか記録しません。** プールからの借り受けや物理接続はサブセグメントにならないため、この場合は「DB 接続イベント: 検出なし」と表示されます。
-- 借り受け・初期接続を Excel で見えるようにするには、アプリ側で次のどちらかが必要です。
-  - OpenTelemetry Java エージェント（ADOT）で `otel.instrumentation.jdbc-datasource.enabled=true` を指定する（既定は無効）。`HikariDataSource.getConnection` / `WrapperDataSource.getConnection` などのスパンが記録され、「DB借り受け」として表示されます。
-  - 自前のサブセグメントを作る。借り受けと物理接続を分け、DB を示す属性やクラス名を付けます（例: `OrderDataSource.getConnection` の内側に `Driver.connect`）。
+- 閲覧できる Raw data に `HikariDataSource.getConnection` や `Driver.connect` などの記録があるとき、その時間を調べられます。「検出なし」の場合は、タイムラインの DB クエリと親処理の自己時間までを確認できます。手元のデータからプール待ち時間を個別に復元することはできません。
+- X-Ray が下流呼び出しから生成した推論セグメントもタイムラインに表示します。DynamoDB などの推論セグメントの自己時間は対応する分類に加え、同じ呼び出し元と重なる操作件数は 1 回と数えます。
 - 物理接続のスパンが無く、借り受けが `config.psd1` の `SlowBorrowMs`（既定 50ms）以上かかった場合は、注記に「借り受けが 50ms 以上（推定: 物理接続の新規作成 または プールの空き待ち）」と書きます。これは推定なので、初期接続の件数には数えません。なお `DB初期接続` 自体もスパン名・属性からの分類であり、接続成功や RDS Proxy から Aurora への物理接続確立を直接証明しません。長い借り受けには接続検証・認証・ネットワーク・スケジューリングなども含まれ得ます。
 
 #### 対応している JSON 形式
@@ -143,7 +145,8 @@ X-Ray コンソールのトレース一覧画面を表ごとコピーしたテ�
   `メソッド + URL（クエリ文字列除く）` ごとに、件数 / Fault数 / Error数 / Throttle数 / 平均応答[ms] / 最小[ms] / P95[ms] / 最大[ms] を自動集計します。
 
 #### 使い方
-- コンソールの一覧表をドラッグ選択して `Ctrl+C` し、`3_FormatTraceList_Clipboard.bat` を実行します（複数ページ分まとめたい場合は、ページごとにテキストファイルへ追記して `input\tracelist\*.txt` に保存し、`3_FormatTraceList.bat` を実行してください。重複トレースIDは自動除外されます）。
+- コンソールの一覧表を範囲選択して `Ctrl+C` し、`3_FormatTraceList_Clipboard.bat` を実行します。複数ページは同じ列順のまま `input\tracelist\*.txt` に追記して、`3_FormatTraceList.bat` でまとめて処理できます。
+- 同じ完全なトレース ID は最初の 1 行を採用します。省略表記は同じ表示でも別リクエストの可能性があるので、各行を集計します。重なるページを何度もコピーすると、省略表記の分だけ件数が増える場合があります。見出し付き TSV / CSV ではページごとに繰り返された同じ見出しを読み飛ばします。
 - タブ区切り・複数スペース区切り・1セル1行形式のいずれでも、値の内容から自動判別して整形します（コンソール表示言語が英語でも日本語でも動作します）。
 
 ---
@@ -172,7 +175,7 @@ X-Ray コンソールのトレース一覧画面を表ごとコピーしたテ�
 メールやチャット等で `.xlsx` ファイルの添付が制限される環境向けに、ガイドExcel（`XRay_Guide.xlsx`）を Base64 テキスト化した `XRay_Guide.xlsx.base64.txt` と復元スクリプトを用意しています。
 
 - **復元する**: `4_RestoreExcelFromBase64.bat` を実行（または `scripts\Restore-XlsxFromBase64.ps1` を実行）  
-  → `XRay_Guide.xlsx.base64.txt` から `XRay_Guide.xlsx` を復元し、SHA256 ハッシュを表示します（既存の `XRay_Guide.xlsx` がある場合は `.bak` に自動退避します）。
+  → `XRay_Guide.xlsx.base64.txt` から `XRay_Guide.xlsx` を復元し、SHA256 ハッシュを表示します。既存ファイルと内容が同じならそのまま終了し、異なる場合は既存ファイルを `.bak` に退避して置換します。置換がアクセス拒否になる環境では、`scripts\Restore-XlsxFromBase64.ps1 -OutputPath .\XRay_Guide_restored.xlsx` で新しい名前に復元できます。
 - **任意の `.xlsx` を Base64 化する**:  
   `powershell -ExecutionPolicy Bypass -File scripts\Encode-XlsxToBase64.ps1 -InputPath "対象の.xlsx"`
 
@@ -188,7 +191,7 @@ powershell -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
 
 `ConvertTo-XRayExcel.ps1` / `Format-TraceList.ps1` の `-ExcelFactory` はテスト用の引数です（通常は指定しません）。
 
-> `XRay_Guide.xlsx` と `XRay_Guide.xlsx.base64.txt` は Excel で生成するため、`scripts\Build-GuideWorkbook.ps1` の内容を変えたときは Windows 上で `Build-GuideWorkbook.ps1` → `Encode-XlsxToBase64.ps1` を実行して作り直してください。
+> ガイドの内容を変えたときは、Windows 上で `scripts\Build-GuideWorkbook.ps1` を実行し、続いて `scripts\Encode-XlsxToBase64.ps1 -Force` で配布用テキストを更新します。
 
 ---
 
@@ -206,6 +209,7 @@ powershell -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
 
 - **「Excelを起動できませんでした」と表示される**  
   本ツールは Excel の COM オートメーション（`Excel.Application`）を使用します。Windows 版のデスクトップ Microsoft Excel がインストールされている必要があります（Web 版 Excel のみの環境では動作しません）。
+  Excel を手動で開けて、PowerShell 7 が既に利用できる PC では、ツールのフォルダで `pwsh -NoProfile -File .\scripts\ConvertTo-XRayExcel.ps1` を実行できます。一覧は `pwsh -NoProfile -File .\scripts\Format-TraceList.ps1 -Clipboard` で開いているコンソールからのコピーを取り込みます。
 - **JSON 解析エラーになる**  
   Raw data の先頭 `{` から末尾 `}` までが途中で切れていないか確認してください。`1_SaveRawJsonFromClipboard.bat` を使うと前後の余分な文字を除去し、JSON 形式を検証してから保存できます。
 - **トレース一覧のリンクを開くと違うリージョンが開く**  

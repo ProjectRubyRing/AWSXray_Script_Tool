@@ -110,13 +110,17 @@ function ConvertFrom-JsonText {
         $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
         $ser.MaxJsonLength = [int]::MaxValue
         $ser.RecursionLimit = 1000
-        return , $ser.DeserializeObject($Text)
+        try { return , $ser.DeserializeObject($Text) }
+        catch {
+            # JavaScriptSerializer の例外には入力の全文が含まれることがある。
+            throw 'JSON を解析できません。括弧や引用符、コピーした範囲を確認してください。'
+        }
     }
     if ($script:JsonParserKind -eq 'SystemTextJson') { return , [XRayTool.JsonReader]::Parse($Text) }
     $p = @{ AsHashtable = $true; Depth = 1000 }
     # 日時らしい文字列を DateTime に変換させない (PowerShell 7.5 以降)
     if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $p['DateKind'] = 'String' }
-    return , ($Text | ConvertFrom-Json @p)
+    return , (ConvertFrom-Json -InputObject $Text -NoEnumerate @p)
 }
 
 function Get-Val {
@@ -357,15 +361,19 @@ function New-XRayTraceModel {
     $nodes = New-Object System.Collections.Generic.List[object]
     $tops = New-Object System.Collections.Generic.List[object]
     foreach ($doc in $TraceInfo.Docs) {
-        $docTraceId = [string](Get-Val $doc 'trace_id')
-        if ($TraceInfo.TraceId -and $docTraceId -and $docTraceId -ne $TraceInfo.TraceId) { throw 'トレース ID とセグメントの trace_id が一致しません。' }
         $kind = 'Segment'
         if ((Get-Val $doc 'type') -eq 'subsegment') { $kind = 'Subsegment' }
         $tops.Add((New-XRayNode -Doc $doc -Kind $kind -Parent $null -Nodes $nodes))
     }
 
     $idMap = @{}
+    $traceId = $TraceInfo.TraceId
     foreach ($n in $nodes) {
+        $docTraceId = [string](Get-Val $n.Doc 'trace_id')
+        if ($docTraceId) {
+            if ($traceId -and $traceId -ne $docTraceId) { throw 'トレース ID とセグメントの trace_id が一致しません。' }
+            $traceId = $docTraceId
+        }
         if ($idMap.ContainsKey($n.Id)) { throw ('セグメント ID が重複しています (二重集計防止): {0}' -f $n.Id) }
         $idMap[$n.Id] = $n
     }
@@ -398,9 +406,6 @@ function New-XRayTraceModel {
     if ($ends.Count -gt 0) { $traceEnd = ($ends | Measure-Object -Maximum).Maximum }
     $totalMs = 0.0
     if ($null -ne $traceStart -and $null -ne $traceEnd) { $totalMs = ($traceEnd - $traceStart) * 1000.0 }
-
-    $traceId = $TraceInfo.TraceId
-    if (-not $traceId -and $TraceInfo.Docs.Count -gt 0) { $traceId = [string](Get-Val $TraceInfo.Docs[0] 'trace_id') }
 
     return [pscustomobject]@{
         SourceName    = $SourceName
@@ -524,6 +529,36 @@ function Close-ExcelApplication {
     [GC]::WaitForPendingFinalizers()
 }
 
+function New-XRayWorkbook {
+    param($Excel, [int]$SheetCount)
+    # SheetsInNewWorkbook は Excel のユーザー設定。対象ブックを作った時点で元に戻す。
+    $original = $Excel.SheetsInNewWorkbook
+    try {
+        $Excel.SheetsInNewWorkbook = $SheetCount
+        return , $Excel.Workbooks.Add()
+    } finally { $Excel.SheetsInNewWorkbook = $original }
+}
+
+function Write-XRayReportFile {
+    param([string]$OutputPath, [switch]$Force, [scriptblock]$ExcelFactory, [scriptblock]$WriteWorkbook)
+    # Excel は DisplayAlerts=false で既存ファイルを上書きする。もう一方の処理が先に完成しても
+    # 上書きしないよう、ブックを閉じた後、同じフォルダ内で上書き不可の Move により公開する。
+    $savePath = $OutputPath
+    if (-not $Force) {
+        $savePath = Join-Path (Split-Path -Parent $OutputPath) ('.xray-' + [guid]::NewGuid().ToString('N') + '.xlsx')
+    }
+    try {
+        $xl = $null; $wb = $null
+        try {
+            if ($ExcelFactory) { $xl = & $ExcelFactory } else { $xl = New-ExcelApplication }
+            $wb = & $WriteWorkbook $xl $savePath
+        } finally { Close-ExcelApplication -Excel $xl -Workbook $wb }
+        if (-not $Force) { [IO.File]::Move($savePath, $OutputPath) }
+    } finally {
+        if (-not $Force -and [IO.File]::Exists($savePath)) { [IO.File]::Delete($savePath) }
+    }
+}
+
 function ConvertTo-CellText {
     # 長すぎないよう / 制御文字を除去してセル用文字列にする (数式化は Write-Rows -AsText で防止)
     # -SingleLine: 改行やタブを単一スペースに置換し、1行表示のセルで2行目以降が隠れるのを防ぐ
@@ -540,8 +575,8 @@ function Get-XRayTextWidth {
     # 表示幅の目安 (Excel の列幅の単位 = 半角 1 文字)。全角・日本語は 2、太字は少し広めに見積もる
     param([string]$Text, [switch]$Bold)
     if (-not $Text) { return 0.0 }
-    $w = 0.0
-    foreach ($ch in $Text.ToCharArray()) { if ([int]$ch -gt 0x7F) { $w += 2.0 } else { $w += 1.0 } }
+    $asciiLength = [regex]::Replace($Text, '[^\x00-\x7F]+', '').Length
+    $w = 2.0 * $Text.Length - $asciiLength
     if ($Bold) { $w *= 1.08 }
     return $w
 }
@@ -556,7 +591,11 @@ function Get-XRayFitWidth {
     # 値の一覧から、切れずに読める列幅を決める (最小・最大でクランプ)
     param($Texts, [double]$Min, [double]$Max, [double]$Pad = 2.5, [switch]$Bold)
     $m = 0.0
-    foreach ($t in $Texts) { $w = Get-XRayTextWidth ([string]$t) -Bold:$Bold; if ($w -gt $m) { $m = $w } }
+    foreach ($t in $Texts) {
+        $w = Get-XRayTextWidth ([string]$t) -Bold:$Bold
+        if ($w + $Pad -ge $Max) { return $Max }
+        if ($w -gt $m) { $m = $w }
+    }
     $w = [math]::Ceiling($m + $Pad)
     if ($w -lt $Min) { $w = $Min }
     if ($w -gt $Max) { $w = $Max }
@@ -597,6 +636,7 @@ function Write-Rows {
         $r = $list[$i]
         for ($j = 0; $j -lt $r.Count; $j++) {
             $v = $r[$j]
+            if ($null -eq $v) { continue }
             if ($v -is [System.Management.Automation.PSObject]) { $v = $v.PSObject.BaseObject }
             if (($v -is [double]) -or ($v -is [int]) -or ($v -is [long]) -or ($v -is [decimal]) -or ($v -is [single])) { $v = [double]$v }
             if ($v -is [string]) { $v = ConvertTo-CellText $v }

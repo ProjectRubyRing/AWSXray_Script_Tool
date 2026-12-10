@@ -68,6 +68,9 @@ def main():
             v = cell.get("v")
             if v is not None:
                 x.value = v
+                if isinstance(v, str):
+                    # Match Write-Rows: trace content, including leading "=", is literal text.
+                    x.data_type = "s"
             nf = cell.get("nf")
             if nf and nf != "General":
                 x.number_format = nf

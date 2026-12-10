@@ -60,7 +60,12 @@ if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $di
 $tmp = Join-Path $dir ('.xray-' + [guid]::NewGuid().ToString('N') + '.tmp')
 try {
     [IO.File]::WriteAllBytes($tmp, $bytes)
+    $hash = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash
     if ([IO.File]::Exists($OutputPath)) {
+        if ((Get-FileHash -LiteralPath $OutputPath -Algorithm SHA256 -ErrorAction Stop).Hash -eq $hash) {
+            Write-Host ("復元済み: {0} (SHA256: {1})" -f $OutputPath, $hash)
+            exit 0
+        }
         if ($Force) {
             # .NET Framework でも利用できる Move の上書き代替。PowerShell の $null は string 引数に空文字として渡ることがある。
             [IO.File]::Replace($tmp, $OutputPath, [System.Management.Automation.Language.NullString]::Value)
@@ -72,6 +77,8 @@ try {
     } else {
         [IO.File]::Move($tmp, $OutputPath)
     }
+} catch [UnauthorizedAccessException] {
+    throw ("{0} に復元できません。Excel で開いている場合は閉じてください。既存ファイルの置換が制限されている場合は -OutputPath で新しいファイル名を指定してください。" -f $OutputPath)
 } finally {
     if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
 }
@@ -79,3 +86,4 @@ try {
 $hash = (Get-FileHash -LiteralPath $OutputPath -Algorithm SHA256).Hash
 Write-Host ("復元しました: {0} ({1:N0} bytes)" -f $OutputPath, $bytes.Length) -ForegroundColor Green
 Write-Host ("SHA256: {0}" -f $hash)
+exit 0

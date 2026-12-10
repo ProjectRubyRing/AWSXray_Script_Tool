@@ -291,13 +291,14 @@ function Write-TraceSheet {
         param($s)
         # 件数・合計は同じ分類の入れ子を除いた回数 (例: ラッパーの getConnection の内側の getConnection は 1 回と数える)
         if ($s.Events -eq 0) { return '検出なし' }
-        $mx = 0.0; if ($null -ne $s.MaxMs) { $mx = $s.MaxMs }
-        return ('{0} 件   合計 {1:#,##0.0} ms   最大 {2:#,##0.0} ms' -f $s.Events, $s.DurationMs, $mx)
+        if ($s.TimedEvents -eq 0) { return ('{0} 件   所要時間の記録なし' -f $s.Events) }
+        $text = '{0} 件   合計 {1:#,##0.0} ms   最大 {2:#,##0.0} ms' -f $s.Events, $s.DurationMs, $s.MaxMs
+        if ($s.TimedEvents -lt $s.Events) { $text += ('   (時間を集計できたのは {0} 件)' -f $s.TimedEvents) }
+        return $text
     }
     $borrowText = & $fmtStat $st['DbBorrow']
     if ($an.SlowBorrows -gt 0) { $borrowText += ('   (うち {0}ms 以上: {1} 件)' -f $an.SlowBorrowMs, $an.SlowBorrows) }
-    $connectText = '検出なし'
-    if ($st['DbConnect'].Events -gt 0) { $connectText = ('{0} 件 発生   合計 {1:#,##0.0} ms' -f $st['DbConnect'].Events, $st['DbConnect'].DurationMs) }
+    $connectText = & $fmtStat $st['DbConnect']
     $summary = New-Object System.Collections.Generic.List[object]
     $summary.Add(@($null, 'ソースファイル', (ConvertTo-CellText $Model.SourceName -SingleLine)))
     $summary.Add(@($null, '開始時刻 (ローカル)', (ConvertTo-LocalTimeText $Model.TraceStart)))
@@ -591,8 +592,7 @@ function Export-XRayTraceWorkbook {
     # Models: @{ SheetBase; Model } の一覧。Excel: Excel.Application (COM) またはテスト用の模擬。
     param($Excel, $Models, [string]$OutputPath, [int]$Buckets, [switch]$NoIndex)
     $T = Get-XRayTheme
-    $Excel.SheetsInNewWorkbook = 1
-    $wb = $Excel.Workbooks.Add()
+    $wb = New-XRayWorkbook $Excel 1
     Set-XRayWorkbookFont $wb $T
     $used = New-Object 'System.Collections.Generic.HashSet[string]'
     $indexRows = New-Object System.Collections.Generic.List[object]

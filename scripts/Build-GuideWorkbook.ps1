@@ -21,13 +21,13 @@ function New-Rows { return , (New-Object System.Collections.Generic.List[object]
 $usage = New-Rows
 $usage.Add(@('手順', '操作', '詳細'))
 $usage.Add(@('0', '前提', 'AWS CLI/SDK は使わない。マネジメントコンソールの閲覧のみ。AWS側の設定変更なし。Windows11 + Excel + PowerShell 5.1。'))
-$usage.Add(@('1', 'フィルタ式で絞り込む', 'CloudWatch コンソール > X-Ray トレース > トレース で期間とフィルタ式(例: http.method = "POST" AND fault)を指定して検索。式は「フィルタ式」シート参照。'))
+$usage.Add(@('1', 'トレースを検索', 'CloudWatch コンソール > X-Ray トレース > トレースで期間とフィルタ式を指定。完全なトレース ID が分かっていれば検索欄に入力し、該当する詳細を開いて手順 5 へ。'))
 $usage.Add(@('2', 'トレース一覧をコピー', '検索結果の一覧表をマウスで範囲選択して Ctrl+C。input\tracelist\ にメモ帳で貼り付けて .txt 保存(または保存せずクリップボードのまま)。'))
 $usage.Add(@('3', '一覧を整形', '3_FormatTraceList.bat (ファイル) / 3_FormatTraceList_Clipboard.bat (クリップボード) をダブルクリック。output\XRay_TraceList_*.xlsx が作られる。'))
 $usage.Add(@('4', '詳細を見たいトレースを開く', '整形したExcelのトレースIDリンクからトレース詳細画面を開く(リージョンは config.psd1)。'))
 $usage.Add(@('5', 'Raw data をコピー', 'トレース詳細の「Raw data」(未加工データ)を全選択してコピー。'))
 $usage.Add(@('6', 'JSON保存', '1_SaveRawJsonFromClipboard.bat を起動し、コピー後に Enter。input\json\<トレースID>.json に保存される。複数トレースは 5→Enter を繰り返す。q で終了。'))
-$usage.Add(@('7', 'Excel化', '2_ConvertJsonToExcel.bat をダブルクリック。input\json の全JSONが 1ファイル=1シートで output\XRay_Trace_*.xlsx に出力される。'))
+$usage.Add(@('7', 'Excel化', '2_ConvertJsonToExcel.bat をダブルクリック。input\json の JSON を読み、トレースごとに 1 シートを output\XRay_Trace_*.xlsx に出力する。'))
 $usage.Add(@('8', '分析', 'Index シートで一覧 → 各シートでタイムライン(ガント)・エラー・詳細属性を確認。'))
 $usage.Add(@('', '', ''))
 $usage.Add(@('補足', '実行ポリシー', 'bat が -ExecutionPolicy Bypass を付けて起動する (そのプロセスのみ)。ps1 を直接実行する必要はない。'))
@@ -49,11 +49,11 @@ $f.Add(@('文字列キーワード', 'http.url', 'リクエスト URL', 'http.ur
 $f.Add(@('文字列キーワード', 'http.useragent', 'User-Agent', 'http.useragent CONTAINS "curl"', ''))
 $f.Add(@('文字列キーワード', 'http.clientip', 'クライアント IP', 'http.clientip = "203.0.113.10"', ''))
 $f.Add(@('文字列キーワード', 'user', 'セグメントの user フィールド', 'user = "alice"', ''))
-$f.Add(@('注釈', 'annotation.<キー>', 'アプリが付与した annotations で検索 (文字列/数値/真偽)', 'annotation.tenant = "acme"', 'annotations はインデックス化され検索可能。metadata は検索不可'))
+$f.Add(@('注釈', 'annotation[キー]', 'アプリが付与した annotations で検索 (文字列/数値/真偽)', 'annotation[tenant] = "acme"', 'annotations はインデックス化され検索可能。metadata は検索不可'))
 $f.Add(@('サービス', 'service("名前")', '指定サービスを通ったトレース', 'service("orders-fn")', ''))
 $f.Add(@('サービス', 'service("名前") { 条件 }', '指定サービスの中で条件を満たすもの', 'service("orders-fn") { fault }', '波括弧内の書き方は画面のヘルプで要確認'))
 $f.Add(@('エッジ', 'edge("送信元","送信先")', '2サービス間の呼び出しに限定', 'edge("orders-api/prod","orders-fn")', '同上'))
-$f.Add(@('根本原因', 'rootcause.fault.service など', 'Fault/Error の根本原因サービスで絞り込み', 'rootcause.fault.service = "payment-api"', '指定可能な項目は画面のヘルプで要確認'))
+$f.Add(@('根本原因', 'rootcause.fault.service { 条件 }', '障害の根本原因として記録されたサービスで絞り込み', 'rootcause.fault.service { name = "payment-api" }', ''))
 $f.Add(@('演算子', '= != < <= > >=', '数値・文字列の比較', 'responsetime >= 3', ''))
 $f.Add(@('演算子', 'BEGINSWITH / ENDSWITH / CONTAINS', '文字列の前方一致 / 後方一致 / 部分一致', 'http.url BEGINSWITH "https://api."', ''))
 $f.Add(@('演算子', 'AND / OR / ( )', '条件の結合とグルーピング', '(error OR fault) AND http.method = "POST"', ''))
@@ -63,14 +63,14 @@ $f.Add(@('組合せ例', 'POSTで遅い', 'POSTで処理が3秒超', 'http.metho
 $f.Add(@('組合せ例', '特定URLのPOST', 'URLに /orders を含むPOST', 'http.method = "POST" AND http.url CONTAINS "/orders"', ''))
 $f.Add(@('組合せ例', 'GET以外', 'GET以外のメソッド', 'http.method != "GET"', ''))
 $f.Add(@('組合せ例', '4xxまたは5xx', 'クライアント/サーバーエラー全て', 'error OR fault', ''))
-$f.Add(@('組合せ例', '特定テナントの障害', 'annotation と fault の組合せ', 'annotation.tenant = "acme" AND fault', ''))
+$f.Add(@('組合せ例', '特定テナントの障害', 'annotation と fault の組合せ', 'annotation[tenant] = "acme" AND fault', ''))
 $f.Add(@('組合せ例', '特定サービス経由の障害', 'サービス指定 + fault', 'service("orders-fn") AND fault', ''))
 
 # ------------------------------------------------------------ 調査の観点
 $v = New-Rows
 $v.Add(@('観点', '見る場所', '判断のしかた'))
 $v.Add(@('どこが遅いか', '処理時間の内訳 / タイムライン 自己[ms]', 'まず内訳で Java と DB のどちらが長いかを見る。次に自己[ms]の大きい行を探す。開始[ms]の空き=未計装区間。'))
-$v.Add(@('DB 接続が遅いか', 'DB 接続イベント / サマリ DB 初期接続', '初期接続が出ていればプールの最小数・アイドルタイムアウト・検証設定を確認。借り受けだけが遅い場合はプール枯渇(最大数・リーク)を疑う。'))
+$v.Add(@('DB 接続が遅いか', 'DB 接続イベント / タイムライン', '借り受けの所要時間と、内側の初期接続の記録を確認する。借り受けに時間がかかった原因やプールの状態は、この時間だけでは特定できない。'))
 $v.Add(@('どこで失敗したか', 'ステータス列 (Fault/Error/Throttle) と エラー/例外セクション', '最も深い(インデントの深い)異常行が根本原因の候補。例外タイプ・メッセージを確認。'))
 $v.Add(@('リトライ・多重呼び出し', '同名サブセグメントの繰り返し', 'annotations.retry など。呼び出し間隔(開始[ms])も見る。'))
 $v.Add(@('下流サービスの影響', 'namespace=remote/aws の行', 'HTTP/URL/操作 列で呼び先を特定。Fault 率が高い呼び先は一覧の集計シートで再確認。'))
@@ -104,8 +104,7 @@ $T = Get-XRayTheme
 $xl = $null; $wb = $null
 try {
     $xl = New-ExcelApplication
-    $xl.SheetsInNewWorkbook = 4
-    $wb = $xl.Workbooks.Add()
+    $wb = New-XRayWorkbook $xl 4
     Set-XRayWorkbookFont $wb $T
     $defs = @(
         @{ Name = '使い方'; Rows = $usage; Widths = @(8, 28, 130) },

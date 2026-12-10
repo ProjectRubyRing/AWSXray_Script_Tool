@@ -31,6 +31,7 @@ $cfg = Get-ToolConfig
 if (-not $InputDir) { $InputDir = Join-Path (Join-Path $root 'input') 'json' }
 if (-not $OutputPath) { $OutputPath = Join-Path (Join-Path $root 'output') ('XRay_Trace_{0:yyyyMMdd_HHmmss_fff}.xlsx' -f (Get-Date)) }
 $OutputPath = Resolve-ToolPath $OutputPath
+if (-not $ExcelFactory -and [IO.Path]::GetExtension($OutputPath) -ne '.xlsx') { throw '出力には .xlsx ファイルを指定してください。' }
 if (-not $Force -and (Test-Path -LiteralPath $OutputPath)) { throw "既存の出力を上書きしません。別名を指定するか -Force を使ってください: $OutputPath" }
 if ($Buckets -le 0) { $Buckets = [int]$cfg.TimelineBuckets }
 if ($Buckets -lt 10) { $Buckets = 10 }
@@ -91,15 +92,12 @@ foreach ($f in $files) {
 }
 if ($models.Count -eq 0) { Write-Host '出力可能なトレースがありません。' -ForegroundColor Red; exit 2 }
 
-$xl = $null; $wb = $null
-try {
-    if ($ExcelFactory) { $xl = & $ExcelFactory } else { $xl = New-ExcelApplication }
-    $wb = Export-XRayTraceWorkbook -Excel $xl -Models $models -OutputPath $OutputPath -Buckets $Buckets -NoIndex:$NoIndex
-    Write-Host ''
-    Write-Host ("完了: {0}" -f $OutputPath) -ForegroundColor Green
-    if ($failed.Count -gt 0) { Write-Host ("解析できなかったファイル: {0}" -f ($failed -join ', ')) -ForegroundColor Yellow }
-} finally {
-    Close-ExcelApplication -Excel $xl -Workbook $wb
+Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -ExcelFactory $ExcelFactory -WriteWorkbook {
+    param($xl, $savePath)
+    Export-XRayTraceWorkbook -Excel $xl -Models $models -OutputPath $savePath -Buckets $Buckets -NoIndex:$NoIndex
 }
+Write-Host ("完了: {0}" -f $OutputPath) -ForegroundColor Green
+if ($failed.Count -gt 0) { Write-Host ("解析できなかったファイル: {0}" -f ($failed -join ', ')) -ForegroundColor Yellow }
 if ($Visible) { Start-Process -FilePath $OutputPath }
 if ($failed.Count -gt 0) { exit 3 }
+exit 0

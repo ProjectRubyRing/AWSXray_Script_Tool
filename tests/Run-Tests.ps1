@@ -123,6 +123,8 @@ It 'parent_id が循環参照していてもクラッシュせず全ノードを
 It '重複 ID と異なる trace_id を含むトレースを拒否する' {
     foreach ($json in @(
         '{"Segments":[{"Document":{"id":"a","start_time":1,"end_time":2}},{"Document":{"id":"a","start_time":1,"end_time":2}}]}',
+        '{"Segments":[{"Document":{"id":"a","trace_id":"first"}},{"Document":{"id":"b","trace_id":"second"}}]}',
+        '{"Id":"outer","Segments":[{"Document":{"id":"a","subsegments":[{"id":"b","trace_id":"other"}]}}]}',
         '{"Id":"trace-a","Segments":[{"Document":{"id":"a","trace_id":"trace-b","start_time":1,"end_time":2}}]}'
     )) {
         $threw = $false
@@ -139,11 +141,29 @@ It 'DB の子でも明示的 HTTP 呼び出しは Remote として扱う' {
     $m = Get-Model (New-Doc @(@{ id = 'db'; name = 'query'; sql = @{ sanitized_query = 'SELECT 1' }; start_time = 1000.1; end_time = 1000.3; subsegments = @(@{ id = 'http'; name = 'connect'; start_time = 1000.1; end_time = 1000.2; http = @{ request = @{ method = 'GET'; url = 'https://example.com' } } }) }))
     Assert-Equal 'Remote' (Get-Node $m 'http').Category
 }
+It '推論された DynamoDB セグメントを Java 時間や追加のクエリとして数えない' {
+    $m = Get-Model '{"Segments":[{"Document":{"id":"app","start_time":0,"end_time":1,"subsegments":[{"id":"call","name":"DynamoDB","namespace":"aws","start_time":0.1,"end_time":0.9}]}},{"Document":{"id":"inferred","parent_id":"call","inferred":true,"origin":"AWS::DynamoDB::Table","start_time":0.1,"end_time":0.9,"trace_id":"tx"}}]}'
+    Assert-Equal 'tx' $m.TraceId
+    Assert-Equal 'DbQuery' (Get-Node $m 'inferred').Category
+    Assert-Equal 1 $m.Analysis.Stats.DbQuery.Events
+    Assert-Equal 800.0 $m.Analysis.Stats.DbQuery.SelfMs
+    Assert-Equal 200.0 $m.Analysis.Stats.App.SelfMs
+}
+It 'Apache Commons DBCP の借り受けと Lambda サービスの初期化を識別する' {
+    $m = Get-Model '{"id":"s","origin":"AWS::Lambda","start_time":1,"subsegments":[{"id":"init","name":"Initialization"},{"id":"pool","name":"org.apache.commons.dbcp2.BasicDataSource.getConnection"}]}'
+    Assert-Equal 'Init' (Get-Node $m 'init').Category
+    Assert-Equal 'DbBorrow' (Get-Node $m 'pool').Category
+}
 It '同一モデルを再解析した際に SlowBorrow が残らない' {
     $m = Get-Model (New-Doc @(@{ id = 'borrow'; name = 'HikariDataSource.getConnection'; start_time = 1000.1; end_time = 1000.2 }))
     Assert-True (Get-Node $m 'borrow').SlowBorrow 'initial slow'
     [void](Invoke-XRayTraceAnalysis -Model $m -SlowBorrowMs 1000)
     Assert-Equal 0 $m.Analysis.SlowBorrows
+}
+It '別サービスで観測された初期接続を呼び出し元の借り受け理由にしない' {
+    $m = Get-Model '{"Segments":[{"Document":{"id":"a","subsegments":[{"id":"pool","name":"DataSource.getConnection","start_time":1,"end_time":2}]}},{"Document":{"id":"b","parent_id":"pool","subsegments":[{"id":"c","name":"Driver.connect","start_time":1.2,"end_time":1.5}]}}]}'
+    Assert-True (Get-Node $m 'pool').SlowBorrow 'upstream borrow cause unknown'
+    Assert-Equal 1 $m.Analysis.Stats.DbConnect.Events
 }
 
 Write-Host '分類 (Java / DB クエリ / DB 借り受け / DB 初期接続)'
@@ -358,6 +378,13 @@ It '相対パスを絶対パスにする (Excel の SaveAs 用)' {
 }
 
 Write-Host 'Excel 出力 (模擬 Excel)'
+It 'ブックの作成後に Excel の既定のシート数を戻す' {
+    $xl = New-Object XRayMock.Application
+    $xl.SheetsInNewWorkbook = 3
+    $wb = New-XRayWorkbook $xl 2
+    Assert-Equal 2 $wb.Worksheets.Count
+    Assert-Equal 3 $xl.SheetsInNewWorkbook
+}
 It 'Write-Rows: 数値だけの列は数値のまま、混在列は文字列にする' {
     $xl = New-Object XRayMock.Application; $wb = $xl.Workbooks.Add(); $ws = $wb.Worksheets.Item(1)
     $rows = New-Object System.Collections.Generic.List[object]
@@ -389,6 +416,20 @@ try {
         $wb = Export-XRayTraceWorkbook -Excel $xl -Models $models -OutputPath (Join-Path $outDir 'longkey.json') -Buckets 40 *>&1 | Where-Object { $_ -is [XRayMock.Workbook] } | Select-Object -First 1
         $ws = $wb.Worksheets.Item('longkey')
         Assert-True ($ws.ColWidths[8] -le 18.0) ("H col width {0} > 18" -f $ws.ColWidths[8])
+    }
+    It '未完了の DB 接続の時間をゼロと表示せず、完了分の合計・最大を示す' {
+        $m = Get-Model (New-Doc @(
+            @{ id = 'p'; name = 'Driver.connect'; start_time = 1000.1; in_progress = $true },
+            @{ id = 'b'; name = 'DataSource.getConnection'; start_time = 1000.4; in_progress = $true },
+            @{ id = 'c'; name = 'Driver.connect'; start_time = 1000.2; end_time = 1000.3 }
+        ))
+        $xl = New-Object XRayMock.Application
+        $wb = $xl.Workbooks.Add()
+        $ws = $wb.Worksheets.Item(1)
+        [void](Write-TraceSheet $wb $ws $m 10 (Get-XRayTheme))
+        $values = @($ws.Data.Values | ForEach-Object { $_.Value })
+        Assert-True ($values -contains '1 件   所要時間の記録なし') 'missing borrow duration'
+        Assert-True ($values -contains '2 件   合計 100.0 ms   最大 100.0 ms   (時間を集計できたのは 1 件)') 'partial connection durations'
     }
     It 'ConvertTo-XRayExcel.ps1 をサンプルで最後まで実行できる' {
         $inDir = Join-Root 'samples'
@@ -570,6 +611,36 @@ try {
         Assert-True $threw 'existing path rejected'
         Assert-Equal 'keep' ([IO.File]::ReadAllText($out))
     }
+    It '解析開始後に同名レポートができても保存時に上書きしない' {
+        $out = Join-Path $outDir 'competing.xlsx'
+        $threw = $false
+        try {
+            & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Root 'samples\sample_tracelist_tab.txt') -OutputPath $out -ExcelFactory {
+                [IO.File]::WriteAllText($out, 'first-writer')
+                New-Object XRayMock.Application
+            }
+        } catch [IO.IOException] { $threw = $true }
+        Assert-True $threw 'output collision reported'
+        Assert-Equal 'first-writer' ([IO.File]::ReadAllText($out))
+        Assert-Equal 0 @(Get-ChildItem $outDir -Filter '.xray-*.xlsx').Count
+    }
+    It '省略 ID の照合には Raw data が表す ID を使い、ファイル名とメタデータ中の別 ID を混ぜない' {
+        $tool = Join-Path $outDir 'id-search'
+        $raw = (New-Item -ItemType Directory -Path (Join-Path $tool 'input\json') -Force).FullName
+        Copy-Item -LiteralPath (Join-Root 'scripts') -Destination $tool -Recurse
+        $id = '1-00000000-1111111111111111abcdefab'
+        $otherId = '1-00000000-2222222222222222abcdefab'
+        $doc = @{ id = 's'; metadata = @{ default = @{ trace_id = $otherId } } }
+        $json = @{ Id = $id; Segments = @(@{ Document = ($doc | ConvertTo-Json -Depth 8) }) } | ConvertTo-Json -Depth 8
+        [IO.File]::WriteAllText((Join-Path $raw "$otherId.json"), $json)
+        $csv = Join-Path $tool 'list.csv'
+        [IO.File]::WriteAllLines($csv, @('Trace ID,Status','...abcdefab,OK'))
+        $out = Join-Path $tool 'report.json'
+        & (Join-Path $tool 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $out -ExcelFactory { New-Object XRayMock.Application }
+        $sh = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0]
+        Assert-Equal 1 $sh.links.Count
+        Assert-True ($sh.links[0].address.EndsWith($id)) 'validated trace envelope'
+    }
     It 'クリップボードから同じトレースを再保存しても前回の JSON を残し、先頭の角括弧ラベルも除去できる' {
         $stash = Join-Path $outDir 'clipboard'
         [void][IO.Directory]::CreateDirectory($stash)
@@ -582,9 +653,40 @@ try {
         Assert-Equal 'original' ([IO.File]::ReadAllText($dest))
         Assert-Equal 2 @(Get-ChildItem -LiteralPath $stash -Filter '*.json').Count
     }
-    It '正常なガイドを復元でき、破損 Base64 では既存ファイルを保持し、相対パスでも動作する' {
+    It '壊れた配列を部分保存せず、画面ラベル付き配列は全体を保存する' {
+        $stash = Join-Path $outDir 'clip-array'
+        $segment = '{"trace_id":"t","id":"a","start_time":1}'
+        function Get-Clipboard { param([switch]$Raw) $clip }
+        foreach ($clip in @("[$segment,42]", "[$segment", ('{"Traces":[{"Segments":[' + $segment + ']}]'))) {
+            & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -Once -OutputDir $stash
+            Assert-Equal 1 $LASTEXITCODE 'invalid clipboard rejected'
+        }
+        Assert-Equal 0 @(Get-ChildItem $stash -File).Count
+        $clip = "Raw data [JSON] [$segment] Copied!"
+        & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -Once -OutputDir $stash
+        Assert-Equal 0 $LASTEXITCODE
+        Assert-Equal "[$segment]" ([IO.File]::ReadAllText((Join-Path $stash 't.json')))
+    }
+    It '同じ省略 ID の別リクエストと日本語の HTTP 列を保持し、壊れた CSV が混在しても正常分を出力する' {
+        $dir = (New-Item -ItemType Directory -Path (Join-Path $outDir 'pages')).FullName
+        [IO.File]::WriteAllText((Join-Path $dir 'a.csv'), "bad,header`r`n1,2")
+        $header = "トレース ID`tHTTP メソッド`tURL アドレス`t応答時間"
+        $lines = @($header, "...abcdefab`tGET`t/items`t2 ms", $header, "...abcdefab`tGET`t/items`t4 ms")
+        [IO.File]::WriteAllLines((Join-Path $dir 'b.tsv'), $lines)
+        $out = Join-Path $outDir 'pages.json'
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $dir -OutputPath $out -ExcelFactory { New-Object XRayMock.Application }
+        Assert-Equal 3 $LASTEXITCODE
+        $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
+        $cells = $j.sheets[1].cells | Where-Object r -eq 2
+        Assert-Equal 'GET /items' ($cells | Where-Object c -eq 1).v
+        Assert-Equal 2 ($cells | Where-Object c -eq 2).v
+        Assert-Equal 3 ($cells | Where-Object c -eq 6).v
+        $out = Join-Path $outDir 'pages-valid.json'
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Path $dir 'b.tsv') -OutputPath $out -ExcelFactory { New-Object XRayMock.Application }
+        Assert-Equal 0 $LASTEXITCODE 'repeated page header is valid'
+    }
+    It '異なる内容の既存ファイルはバックアップしてから復元する' {
         $restore = Join-Root 'scripts\Restore-XlsxFromBase64.ps1'
-        $encode = Join-Root 'scripts\Encode-XlsxToBase64.ps1'
         $orig = Join-Root 'XRay_Guide.xlsx'
         $out = Join-Path $outDir 'restored.xlsx'
         $base64 = Join-Root 'XRay_Guide.xlsx.base64.txt'
@@ -595,6 +697,20 @@ try {
         $bak = @(Get-ChildItem -LiteralPath $outDir -Filter 'restored.xlsx.*.bak')
         Assert-Equal 1 $bak.Count
         Assert-Equal 'backup content' ([IO.File]::ReadAllText($bak[0].FullName))
+    }
+    It '新規復元・同一内容の再実行・破損データ拒否・相対パスでの往復を検証する' {
+        $restore = Join-Root 'scripts\Restore-XlsxFromBase64.ps1'
+        $encode = Join-Root 'scripts\Encode-XlsxToBase64.ps1'
+        $base64 = Join-Root 'XRay_Guide.xlsx.base64.txt'
+        $out = Join-Path $outDir 'new-guide.xlsx'
+        $hash = (Get-FileHash -LiteralPath (Join-Root 'XRay_Guide.xlsx')).Hash
+        & $restore -InputPath $base64 -OutputPath $out
+        Assert-Equal $hash (Get-FileHash -LiteralPath $out).Hash
+        $mtime = [IO.File]::GetLastWriteTimeUtc($out)
+        & $restore -InputPath $base64 -OutputPath $out
+        Assert-Equal 0 $LASTEXITCODE
+        Assert-Equal $mtime ([IO.File]::GetLastWriteTimeUtc($out))
+        Assert-Equal 0 @(Get-ChildItem -LiteralPath $outDir -Filter 'new-guide.xlsx.*.bak').Count
         $bad = Join-Path $outDir 'broken.base64.txt'
         [IO.File]::WriteAllText($bad, 'UEsAAA==')
         & $restore -InputPath $bad -OutputPath $out -Force
@@ -602,7 +718,7 @@ try {
         Assert-Equal $hash (Get-FileHash -LiteralPath $out).Hash
         Push-Location $outDir
         try {
-            & $encode -InputPath 'restored.xlsx' -OutputPath 'sub\reencoded.b64.txt' | Out-Null
+            & $encode -InputPath 'new-guide.xlsx' -OutputPath 'sub\reencoded.b64.txt' | Out-Null
             & $restore -InputPath 'sub\reencoded.b64.txt' -OutputPath 'sub\restored2.xlsx' -Force | Out-Null
             Assert-Equal $hash (Get-FileHash -LiteralPath (Join-Path $outDir 'sub\restored2.xlsx')).Hash 'relative encode/restore'
         } finally { Pop-Location }

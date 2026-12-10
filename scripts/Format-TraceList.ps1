@@ -19,7 +19,8 @@ param(
     [switch]$Clipboard,
     # テスト用: Excel.Application の代わりに使うオブジェクトを返すスクリプトブロック (通常は指定しない)
     [scriptblock]$ExcelFactory,
-    [switch]$Force
+    [switch]$Force,
+    [ValidateSet('InputOrder', 'ResponseTime', 'Duration')][string]$SortBy
 )
 
 $ErrorActionPreference = 'Stop'
@@ -28,6 +29,8 @@ $ErrorActionPreference = 'Stop'
 $inputWasExplicit = $PSBoundParameters.ContainsKey('InputPath')
 $root = Get-ToolRoot
 $cfg = Get-ToolConfig
+if (-not $PSBoundParameters.ContainsKey('SortBy')) { $SortBy = [string]$cfg.TraceListSortBy }
+if ($SortBy -notin @('InputOrder', 'ResponseTime', 'Duration')) { throw 'TraceListSortBy は InputOrder、ResponseTime、Duration のいずれかを指定してください。' }
 if (-not $Region) { $Region = [string]$cfg.Region }
 $Region = $Region.Trim()
 if ($Region -notmatch '^[a-z]{2}(?:-[a-z]+)+-\d+$') { throw "AWS リージョン名が不正です: $Region" }
@@ -432,25 +435,49 @@ if ($abbrevCount -gt 0) {
 $groups = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
 foreach ($e in $entries) {
     $key = ('{0} {1}' -f $e.Method, (Get-UrlKey $e.Url)).Trim()
-    if (-not $groups.ContainsKey($key)) { $groups[$key] = New-Object System.Collections.Generic.List[object] }
-    $groups[$key].Add($e)
+    if (-not $groups.ContainsKey($key)) {
+        $groups[$key] = [pscustomobject]@{
+            Count = 0; Fault = 0; Error = 0; Throttle = 0
+            Times = [System.Collections.Generic.List[double]]::new()
+            Average = 0.0
+        }
+    }
+    $g = $groups[$key]
+    $g.Count++
+    switch -Regex ($e.Status) {
+        '^(Fault|障害)$' { $g.Fault++ }
+        '^(Error|エラー)$' { $g.Error++ }
+        '^(Throttle|Throttled|スロットル)$' { $g.Throttle++ }
+    }
+    if ($null -ne $e.ResponseMs) {
+        $g.Times.Add($e.ResponseMs)
+        # ストリーミング平均: 大きな値でも、単純な総和のオーバーフローを避ける。
+        $g.Average += ($e.ResponseMs - $g.Average) / $g.Times.Count
+    }
 }
-$summaryRows = New-Object System.Collections.Generic.List[object]
+$summaryRows = [System.Collections.Generic.List[object]]::new()
 $summaryRows.Add(@('メソッド + URL(クエリ除く)', '件数', 'Fault', 'Error', 'Throttle', '平均応答[ms]', '最小[ms]', 'P95[ms]', '最大[ms]', '応答時間有効件数'))
 foreach ($k in ($groups.Keys | Sort-Object { - $groups[$_].Count }, { $_ })) {
-    $g = $groups[$k].ToArray()
-    $rt = @($g | Where-Object { $null -ne $_.ResponseMs } | ForEach-Object { [double]$_.ResponseMs } | Sort-Object)
+    $g = $groups[$k]
+    $rt = $g.Times
     $avg = $null; $min = $null; $max = $null; $p95 = $null
     if ($rt.Count -gt 0) {
-        $avg = [math]::Round((($rt | Measure-Object -Average).Average), 1)
+        $rt.Sort()
+        $avg = [math]::Round($g.Average, 1)
         $min = $rt[0]; $max = $rt[$rt.Count - 1]
-        $p95 = $rt[[math]::Min($rt.Count - 1, [int][math]::Ceiling(0.95 * $rt.Count) - 1)]
+        $p95 = $rt[[int][math]::Ceiling(0.95 * $rt.Count) - 1]
     }
-    $summaryRows.Add(@($k, $g.Count,
-            @($g | Where-Object { $_.Status -match '^(Fault|障害)$' }).Count,
-            @($g | Where-Object { $_.Status -match '^(Error|エラー)$' }).Count,
-            @($g | Where-Object { $_.Status -match '^(Throttle|Throttled|スロットル)$' }).Count,
-            $avg, $min, $p95, $max, $rt.Count))
+    $summaryRows.Add(@($k, $g.Count, $g.Fault, $g.Error, $g.Throttle, $avg, $min, $p95, $max, $rt.Count))
+}
+
+if ($SortBy -ne 'InputOrder') {
+    $timeProperty = if ($SortBy -eq 'ResponseTime') { 'ResponseMs' } else { 'DurationMs' }
+    # Sort-Object -Stable は Windows PowerShell 5.1 に無いため、入力位置を第 3 キーにする。
+    $ranked = for ($i = 0; $i -lt $entries.Count; $i++) {
+        $entry = $entries[$i]
+        [pscustomobject]@{ Missing = $null -eq $entry.$timeProperty; Time = $entry.$timeProperty; Order = $i; Entry = $entry }
+    }
+    $entries = @($ranked | Sort-Object Missing, @{ Expression = 'Time'; Descending = $true }, Order | ForEach-Object { $_.Entry })
 }
 
 # ================================================================ Excel 出力

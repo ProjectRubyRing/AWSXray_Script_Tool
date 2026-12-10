@@ -103,7 +103,8 @@ function Get-XRayTimelineRow {
     $total = [double]$Model.TotalMs
     $def = Get-XRayCategoryDef $Node.Category
     $startMs = $null
-    if ($null -ne $Model.TraceStart -and $null -ne $Node.Start) { $startMs = [math]::Round(($Node.Start - $Model.TraceStart) * 1000.0, 3) }
+    # バーの位置は表示用の丸め前の区間で決める。
+    if ($null -ne $Model.TraceStart -and $null -ne $Node.Start) { $startMs = ($Node.Start - $Model.TraceStart) * 1000.0 }
     $durMs = $null; if ($null -ne $Node.DurationMs) { $durMs = [math]::Round($Node.DurationMs, 3) }
     $selfMs = $null; if ($null -ne $Node.SelfMs) { $selfMs = [math]::Round($Node.SelfMs, 3) }
     $prefix = ''
@@ -115,13 +116,14 @@ function Get-XRayTimelineRow {
     $vals.Add($def.Label)
     $vals.Add($Node.Status)
     $vals.Add($http)
-    $vals.Add($startMs); $vals.Add($durMs); $vals.Add($selfMs)
+    if ($null -eq $startMs) { $vals.Add($null) } else { $vals.Add([math]::Round($startMs, 3)) }
+    $vals.Add($durMs); $vals.Add($selfMs)
 
     $bars = New-Object 'object[]' $Buckets
     if ($null -ne $startMs -and ($null -eq $Node.End -or $null -ne $Node.DurationMs)) {
         if ($total -gt 0) {
             if ($null -ne $durMs) {
-                $r = Get-XRayBucketRange $startMs ($startMs + $durMs) $total $Buckets
+                $r = Get-XRayBucketRange $startMs (($Node.End - $Model.TraceStart) * 1000.0) $total $Buckets
                 for ($b = $r[0]; $b -le $r[1]; $b++) { $bars[$b] = $def.Code }
             } else {
                 # 処理中 (end_time なし): 開始列は分類色、以降トレース終端まで薄色
@@ -210,7 +212,7 @@ function Write-XRayTimelineTable {
 }
 
 function Write-TraceSheet {
-    param($Wb, $Ws, $Model, [int]$BucketCount, $Theme)
+    param($Wb, $Ws, $Model, [int]$BucketCount, $Theme, [switch]$NoDetails)
     $T = $Theme
     $NB = $BucketCount
     $nodes = $Model.Nodes.ToArray()
@@ -249,10 +251,12 @@ function Write-TraceSheet {
     # 詳細属性の展開は重い (属性ごとに並べ替え) ため 1 回だけ行い、列幅の計算と「詳細属性」セクションで使い回す
     $detailByNode = New-Object System.Collections.Generic.List[object]
     $keyMax = 0.0
-    foreach ($n in $nodes) {
-        $kvs = @(Get-NodeDetailRows $n)
-        $detailByNode.Add($kvs)
-        foreach ($kv in $kvs) { $w = Get-XRayTextWidth ([string]$kv[0]); if ($w -gt $keyMax) { $keyMax = $w } }
+    if (-not $NoDetails) {
+        foreach ($n in $nodes) {
+            $kvs = @(Get-NodeDetailRows $n)
+            $detailByNode.Add($kvs)
+            foreach ($kv in $kvs) { $w = Get-XRayTextWidth ([string]$kv[0]); if ($w -gt $keyMax) { $keyMax = $w } }
+        }
     }
     $hW = 11.0
     $spanBase = 9 + 7 + 11 + 11   # D〜G
@@ -307,6 +311,7 @@ function Write-TraceSheet {
     $summary.Add(@($null, '所要時間 (JSON の Duration)', $jsonDur))
     $statusRowOffset = $summary.Count
     $summary.Add(@($null, 'ステータス', $overall))
+    if ($an.SelfMissing -gt 0) { $summary.Add(@($null, '自己時間の集計範囲', ('時間範囲が不明な {0} ノードを除外' -f $an.SelfMissing))) }
     $summary.Add(@($null, 'セグメント / サブセグメント', "$segCount / $subCount"))
     $summary.Add(@($null, 'Fault / Error / Throttle (ノード数)', "$faults / $errors / $throttles"))
     if ($null -ne $rootNode) {
@@ -462,46 +467,50 @@ function Write-TraceSheet {
     $row += $errRows.Count + 1
 
     # ---- 詳細属性
-    Write-XRaySectionTitle -Ws $Ws -Row $row -Text '詳細属性' -Note 'http / aws / sql / annotations / metadata など全属性を キー.パス 形式で展開。No はタイムラインの No。' -LastCol $lastCol -Theme $T
-    $row++
-    $dh = New-Object System.Collections.Generic.List[object]
-    $dhl = New-Object System.Collections.Generic.List[object]
-    foreach ($x in @('No', '名前', '分類', 'キー', $null, $null, $null, $null, '値')) { $dhl.Add($x) }
-    $dh.Add($dhl.ToArray())
-    [void](Write-Rows -Ws $Ws -Row $row -Col 1 -Rows $dh -AsText -HeaderRows 1)
-    Set-XRayHeaderRow (Get-XRayRange $Ws $row 1 $row $lastCol) $T
-    $row++
-    $detailRows = New-Object System.Collections.Generic.List[object]
-    $groupRows = New-Object System.Collections.Generic.List[int]
-    for ($ni = 0; $ni -lt $nodes.Count; $ni++) {
-        $n = $nodes[$ni]
-        $kvs = $detailByNode[$ni]
-        $firstOfNode = $true
-        foreach ($kv in $kvs) {
-            if ($firstOfNode) {
-                $groupRows.Add($detailRows.Count)
-                $detailRows.Add(@($n.Row, (ConvertTo-CellText $n.Name -SingleLine), (Get-XRayCategoryDef $n.Category).Label, (ConvertTo-CellText $kv[0] -SingleLine), $null, $null, $null, $null, (ConvertTo-CellText $kv[1] -SingleLine)))
-                $firstOfNode = $false
-            } else {
-                $detailRows.Add(@($null, $null, $null, (ConvertTo-CellText $kv[0] -SingleLine), $null, $null, $null, $null, (ConvertTo-CellText $kv[1] -SingleLine)))
+    if ($NoDetails) {
+        Write-XRaySectionTitle -Ws $Ws -Row $row -Text '詳細属性 (省略)' -Note '完全な属性は元の Raw data で確認してください。' -LastCol $lastCol -Theme $T
+    } else {
+        Write-XRaySectionTitle -Ws $Ws -Row $row -Text '詳細属性' -Note 'http / aws / sql / annotations / metadata など全属性を キー.パス 形式で展開。No はタイムラインの No。' -LastCol $lastCol -Theme $T
+        $row++
+        $dh = New-Object System.Collections.Generic.List[object]
+        $dhl = New-Object System.Collections.Generic.List[object]
+        foreach ($x in @('No', '名前', '分類', 'キー', $null, $null, $null, $null, '値')) { $dhl.Add($x) }
+        $dh.Add($dhl.ToArray())
+        [void](Write-Rows -Ws $Ws -Row $row -Col 1 -Rows $dh -AsText -HeaderRows 1)
+        Set-XRayHeaderRow (Get-XRayRange $Ws $row 1 $row $lastCol) $T
+        $row++
+        $detailRows = New-Object System.Collections.Generic.List[object]
+        $groupRows = New-Object System.Collections.Generic.List[int]
+        for ($ni = 0; $ni -lt $nodes.Count; $ni++) {
+            $n = $nodes[$ni]
+            $kvs = $detailByNode[$ni]
+            $firstOfNode = $true
+            foreach ($kv in $kvs) {
+                if ($firstOfNode) {
+                    $groupRows.Add($detailRows.Count)
+                    $detailRows.Add(@($n.Row, (ConvertTo-CellText $n.Name -SingleLine), (Get-XRayCategoryDef $n.Category).Label, (ConvertTo-CellText $kv[0] -SingleLine), $null, $null, $null, $null, (ConvertTo-CellText $kv[1] -SingleLine)))
+                    $firstOfNode = $false
+                } else {
+                    $detailRows.Add(@($null, $null, $null, (ConvertTo-CellText $kv[0] -SingleLine), $null, $null, $null, $null, (ConvertTo-CellText $kv[1] -SingleLine)))
+                }
             }
         }
-    }
-    if ($detailRows.Count -gt 0) {
-        $dFirst = $row
-        [void](Write-Rows -Ws $Ws -Row $dFirst -Col 1 -Rows $detailRows -AsText)
-        $dLast = $dFirst + $detailRows.Count - 1
-        (Get-XRayRange $Ws $dFirst 2 $dLast 2).Font.Bold = $true
-        (Get-XRayRange $Ws $dFirst 4 $dLast 4).Font.Color = $T.Sub
-        (Get-XRayRange $Ws $dFirst 3 $dLast 3).HorizontalAlignment = -4108
-        (Get-XRayRange $Ws $dFirst 1 $dLast 1).HorizontalAlignment = -4108
-        Add-XRayCategoryFormats (Get-XRayRange $Ws $dFirst 3 $dLast 3) $T
-        # ノードの区切り線 (ノード数が多いときは COM 呼び出しを抑えるため省略)
-        if ($groupRows.Count -le 400) {
-            foreach ($g in $groupRows) {
-                if ($g -eq 0) { continue }
-                $gl = (Get-XRayRange $Ws ($dFirst + $g) 1 ($dFirst + $g) $lastCol).Borders.Item(8)
-                $gl.LineStyle = 1; $gl.Weight = 1; $gl.Color = $T.Hair
+        if ($detailRows.Count -gt 0) {
+            $dFirst = $row
+            [void](Write-Rows -Ws $Ws -Row $dFirst -Col 1 -Rows $detailRows -AsText)
+            $dLast = $dFirst + $detailRows.Count - 1
+            (Get-XRayRange $Ws $dFirst 2 $dLast 2).Font.Bold = $true
+            (Get-XRayRange $Ws $dFirst 4 $dLast 4).Font.Color = $T.Sub
+            (Get-XRayRange $Ws $dFirst 3 $dLast 3).HorizontalAlignment = -4108
+            (Get-XRayRange $Ws $dFirst 1 $dLast 1).HorizontalAlignment = -4108
+            Add-XRayCategoryFormats (Get-XRayRange $Ws $dFirst 3 $dLast 3) $T
+            # ノードの区切り線 (ノード数が多いときは COM 呼び出しを抑えるため省略)
+            if ($groupRows.Count -le 400) {
+                foreach ($g in $groupRows) {
+                    if ($g -eq 0) { continue }
+                    $gl = (Get-XRayRange $Ws ($dFirst + $g) 1 ($dFirst + $g) $lastCol).Borders.Item(8)
+                    $gl.LineStyle = 1; $gl.Weight = 1; $gl.Color = $T.Hair
+                }
             }
         }
     }
@@ -590,7 +599,7 @@ function Write-IndexSheet {
 
 function Export-XRayTraceWorkbook {
     # Models: @{ SheetBase; Model } の一覧。Excel: Excel.Application (COM) またはテスト用の模擬。
-    param($Excel, $Models, [string]$OutputPath, [int]$Buckets, [switch]$NoIndex)
+    param($Excel, $Models, [string]$OutputPath, [int]$Buckets, [switch]$NoIndex, [switch]$NoDetails)
     $T = Get-XRayTheme
     $wb = New-XRayWorkbook $Excel 1
     Set-XRayWorkbookFont $wb $T
@@ -609,7 +618,7 @@ function Export-XRayTraceWorkbook {
         }
         $sheetName = ConvertTo-SafeSheetName -Name $item.SheetBase -Used $used
         $ws.Name = $sheetName
-        $info = Write-TraceSheet -Wb $wb -Ws $ws -Model $item.Model -BucketCount $Buckets -Theme $T
+        $info = Write-TraceSheet -Wb $wb -Ws $ws -Model $item.Model -BucketCount $Buckets -Theme $T -NoDetails:$NoDetails
         $info | Add-Member -NotePropertyName Sheet -NotePropertyValue $sheetName
         $info | Add-Member -NotePropertyName Source -NotePropertyValue $item.Model.SourceName
         $indexRows.Add($info)
@@ -619,5 +628,5 @@ function Export-XRayTraceWorkbook {
     if ($null -ne $indexSheet) { Write-IndexSheet -Wb $wb -Ws $indexSheet -IndexRows $indexRows -Theme $T }
     $wb.Worksheets.Item(1).Activate()
     $wb.SaveAs($OutputPath, 51)
-    return $wb
+    return , $wb
 }

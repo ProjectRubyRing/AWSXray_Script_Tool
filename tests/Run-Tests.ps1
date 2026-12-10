@@ -120,6 +120,33 @@ It 'parent_id が循環参照していてもクラッシュせず全ノードを
     Assert-Equal 1 $m.Roots.Count 'broken cycle root'
 }
 
+It '復元した階層と表示上の親IDが一致し、孤立・循環を注記する' {
+    $m = Get-Model '{"Segments":[{"Document":{"id":"r","subsegments":[{"id":"embedded","parent_id":"wrong"}]}},{"Document":{"id":"orphan","parent_id":"missing"}},{"Document":{"id":"cycle","parent_id":"cycle"}}]}'
+    Assert-Equal 'r' (Get-Node $m 'embedded').ParentId
+    Assert-True ((Get-Node $m 'embedded').Note -like '*不一致*') 'mismatch'
+    Assert-True ((Get-Node $m 'orphan').Note -like '*存在しない*') 'orphan'
+    Assert-True ((Get-Node $m 'cycle').Note -like '*循環*') 'cycle'
+}
+It '未完了の子が重なる場合は親の自己時間を欠測にする' {
+    $m = Get-Model '{"id":"a","start_time":1000,"end_time":1001,"subsegments":[{"id":"pending","start_time":1000.2,"in_progress":true},{"id":"measured","start_time":1000.5,"end_time":1000.7}]}'
+    Assert-Equal 1000.0 (Get-Node $m 'a').DurationMs
+    Assert-True ($null -eq (Get-Node $m 'a').SelfMs) 'parent self unknown'
+    Assert-Equal 200.0 (Get-Node $m 'measured').SelfMs
+    Assert-Equal 2 $m.Analysis.SelfMissing
+    Assert-True ((Get-Node $m 'a').Note -like '*自己時間は未集計*') 'visible note'
+    $other = Get-Model '{"id":"a","start_time":1,"end_time":2,"subsegments":[{"id":"pending","start_time":3,"in_progress":true}]}'
+    Assert-Equal 1000.0 (Get-Node $other 'a').SelfMs
+}
+It 'タイムラインのバーは表示用の丸めに引きずられない' {
+    $m = Get-Model '{"id":"a","start_time":1,"end_time":1.000002,"subsegments":[{"id":"later","start_time":1.0000014,"end_time":1.0000016}]}'
+    $n = Get-Node $m 'later'
+    $r = Get-XRayTimelineRow $n $m 10
+    $bars = @($r[8..17])
+    Assert-True ($null -ne $bars[7]) 'bucket at true start'
+    Assert-True ($null -eq $bars[5]) 'not at rounded start'
+    Assert-Equal 0.001 $r[5] 'display rounded as before'
+}
+
 It '重複 ID と異なる trace_id を含むトレースを拒否する' {
     foreach ($json in @(
         '{"Segments":[{"Document":{"id":"a","start_time":1,"end_time":2}},{"Document":{"id":"a","start_time":1,"end_time":2}}]}',
@@ -148,6 +175,13 @@ It '推論された DynamoDB セグメントを Java 時間や追加のクエリ
     Assert-Equal 1 $m.Analysis.Stats.DbQuery.Events
     Assert-Equal 800.0 $m.Analysis.Stats.DbQuery.SelfMs
     Assert-Equal 200.0 $m.Analysis.Stats.App.SelfMs
+}
+It '入れ子でも SQL が異なる場合は別の操作として数える' {
+    $m = Get-Model '{"id":"r","start_time":0,"end_time":1,"subsegments":[{"id":"outer","start_time":0.1,"end_time":0.9,"sql":{"sanitized_query":"SELECT 1"},"subsegments":[{"id":"same","start_time":0.2,"end_time":0.3,"sql":{"sanitized_query":"SELECT 1"}},{"id":"other","start_time":0.4,"end_time":0.5,"sql":{"sanitized_query":"UPDATE t SET v = 1"}}]}]}'
+    Assert-Equal 2 $m.Analysis.Stats.DbQuery.Events
+    Assert-Equal 900.0 $m.Analysis.Stats.DbQuery.DurationMs
+    Assert-True ((Get-Node $m 'same').Note -like '*外側*') 'same SQL wrapper'
+    Assert-True ((Get-Node $m 'other').Note -notlike '*外側*') 'different SQL not suppressed'
 }
 It 'Apache Commons DBCP の借り受けと Lambda サービスの初期化を識別する' {
     $m = Get-Model '{"id":"s","origin":"AWS::Lambda","start_time":1,"subsegments":[{"id":"init","name":"Initialization"},{"id":"pool","name":"org.apache.commons.dbcp2.BasicDataSource.getConnection"}]}'
@@ -601,6 +635,60 @@ try {
         $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
         Assert-Equal 2 $j.sheets.Count 'index + one trace'
         Assert-Equal 'mixed_2' $j.sheets[1].name
+    }
+    It 'NoDetails は属性だけを省略し、Index とタイムラインを残す' {
+        $inDir = Join-Path $outDir 'nodetails-in'
+        [void][IO.Directory]::CreateDirectory($inDir)
+        [IO.File]::WriteAllText((Join-Path $inDir 'trace.json'), '{"id":"a","name":"app","start_time":1,"end_time":2,"metadata":{"default":{"unused_attribute":"value_only_in_details"}}}')
+        $out = Join-Path $outDir 'nodetails.json'
+        & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $inDir -OutputPath $out -NoDetails -ExcelFactory { New-Object XRayMock.Application }
+        $j = [IO.File]::ReadAllText($out)
+        Assert-True ($j.Contains('"name":"Index"')) 'index kept'
+        Assert-True ($j.Contains('セグメント タイムライン')) 'timeline kept'
+        Assert-True ($j.Contains('詳細属性 (省略)')) 'omission labeled'
+        Assert-True (-not $j.Contains('value_only_in_details')) 'attribute omitted'
+    }
+    It 'タイムランキングは欠測を末尾に置き、同値は入力順、集計は全行を使用する' {
+        $p = Join-Path $outDir 'ranking.csv'
+        [IO.File]::WriteAllLines($p, @(
+           'Trace ID,Trace status,HTTP method,URL,Response time,Duration',
+           '1-67571503-00112233445566778899aaa1,OK,GET,/path,10 ms,100 ms',
+           '1-67571503-00112233445566778899aaa2,Fault,GET,/path,90 ms,20 ms',
+           '1-67571503-00112233445566778899aaa3,Error,GET,/path,,800 ms',
+           '1-67571503-00112233445566778899aaa4,Throttle,GET,/path,90 ms,90 ms'
+        ))
+        $outil = Join-Root 'scripts\Format-TraceList.ps1'
+        foreach ($sort in @('ResponseTime','Duration')) {
+            $out = Join-Path $outDir ($sort + '.json')
+            & $outil -InputPath $p -OutputPath $out -SortBy $sort -ExcelFactory { New-Object XRayMock.Application }
+            $j = Get-Content -Raw -LiteralPath $out -Encoding UTF8 | ConvertFrom-Json
+            $ids = @($j.sheets[0].cells | Where-Object { $_.r -gt 1 -and $_.c -eq 2 } | Sort-Object r | ForEach-Object { $_.v.Substring($_.v.Length - 1) })
+            if ($sort -eq 'ResponseTime') { Assert-Equal '2413' ($ids -join '') }
+            else { Assert-Equal '3142' ($ids -join '') }
+            $stats = @($j.sheets[1].cells | Where-Object { $_.r -eq 2 -and $_.c -ge 2 } | Sort-Object c | ForEach-Object { $_.v })
+            Assert-Equal '4,1,1,1,63.3,10,90,90,3' ($stats -join ',') 'count/status/average/min/p95/max/valid'
+        }
+    }
+    It 'Force でも SaveAs が失敗すれば既存レポートを保持する' {
+        $out = Join-Path $outDir 'force-safe.xlsx'
+        [IO.File]::WriteAllText($out, 'original')
+        $threw = $false
+        try {
+            Write-XRayReportFile -OutputPath $out -Force -ExcelFactory { New-Object XRayMock.Application } -WriteWorkbook {
+                param($xl, $savePath)
+                [IO.File]::WriteAllText($savePath, 'partial')
+                throw 'simulated save failure'
+            }
+        } catch { $threw = $true }
+        Assert-True $threw 'simulated failure reported'
+        Assert-Equal 'original' ([IO.File]::ReadAllText($out))
+        Assert-Equal 0 @(Get-ChildItem -LiteralPath $outDir -Force -Filter '.xray-*').Count
+        Write-XRayReportFile -OutputPath $out -Force -ExcelFactory { New-Object XRayMock.Application } -WriteWorkbook {
+            param($xl, $savePath)
+            [IO.File]::WriteAllText($savePath, 'success')
+            return $xl.Workbooks.Add()
+        }
+        Assert-Equal 'success' ([IO.File]::ReadAllText($out))
     }
     It '既存レポートを無指定で上書きしない' {
         $out = Join-Path $outDir 'existing.xlsx'

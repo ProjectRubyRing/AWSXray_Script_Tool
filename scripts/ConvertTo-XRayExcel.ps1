@@ -18,7 +18,8 @@ param(
     [switch]$Visible,
     # テスト用: Excel.Application の代わりに使うオブジェクトを返すスクリプトブロック (通常は指定しない)
     [scriptblock]$ExcelFactory,
-    [switch]$Force
+    [switch]$Force,
+    [switch]$NoDetails
 )
 
 $ErrorActionPreference = 'Stop'
@@ -94,7 +95,7 @@ if ($models.Count -eq 0) { Write-Host '出力可能なトレースがありま�
 
 Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -ExcelFactory $ExcelFactory -WriteWorkbook {
     param($xl, $savePath)
-    Export-XRayTraceWorkbook -Excel $xl -Models $models -OutputPath $savePath -Buckets $Buckets -NoIndex:$NoIndex
+    Export-XRayTraceWorkbook -Excel $xl -Models $models -OutputPath $savePath -Buckets $Buckets -NoIndex:$NoIndex -NoDetails:$NoDetails
 }
 Write-Host ("完了: {0}" -f $OutputPath) -ForegroundColor Green
 if ($failed.Count -gt 0) { Write-Host ("解析できなかったファイル: {0}" -f ($failed -join ', ')) -ForegroundColor Yellow }

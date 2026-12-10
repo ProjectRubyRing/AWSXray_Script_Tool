@@ -164,13 +164,27 @@ function Get-XRayBucketRange {
     return @($b0, $b1)
 }
 
+function Get-XRayQuerySignature {
+    # 明示的に別の SQL / DynamoDB 操作が記録されている場合だけ、同じ分類でも別操作として扱う。
+    param($Doc)
+    $sql = [string](Get-Val (Get-Val $Doc 'sql') 'sanitized_query')
+    if (-not $sql) {
+        $attr = Get-XRayAttributeIndex $Doc
+        $sql = [string]$attr['db.query.text']
+        if (-not $sql) { $sql = [string]$attr['db.statement'] }
+    }
+    if ($sql.Trim()) { return 'sql:' + $sql.Trim() }
+    $aws = Get-Val $Doc 'aws'
+    $op = [string](Get-Val $aws 'operation')
+    if ($op) { return 'aws:' + $op + ':' + [string](Get-Val $aws 'table_name') }
+    return ''
+}
+
 function Invoke-XRayTraceAnalysis {
     # モデルの各ノードに Category / CategoryCode / SelfMs / SelfIntervals / DurationMs / Note を付け、
     # 分類別の集計と DB 接続イベント一覧を Model.Analysis に格納する。
     param($Model, [double]$SlowBorrowMs = 50)
     $nodes = $Model.Nodes
-    $traceEnd = $null
-    if ($null -ne $Model.TraceStart) { $traceEnd = $Model.TraceStart + $Model.TotalMs / 1000.0 }
 
     $no = 1
     foreach ($n in $nodes) {
@@ -181,24 +195,33 @@ function Invoke-XRayTraceAnalysis {
         $n.SelfMs = $null
         $n.SelfIntervals = $null
         $n.SlowBorrow = $false
+        $n.SelfIncomplete = $false
         if ($null -ne $n.Start -and $null -ne $n.End -and $n.End -ge $n.Start) { $n.DurationMs = ($n.End - $n.Start) * 1000.0 }
     }
 
     foreach ($n in $nodes) {
         if ($null -eq $n.DurationMs) { continue }
-        $ivs = New-Object System.Collections.Generic.List[object]
+        if ($n.Children.Count -eq 0) {
+            $n.SelfMs = $n.DurationMs
+            if ($n.DurationMs -gt 0) { $n.SelfIntervals = ,@($n.Start, $n.End) }
+            continue
+        }
+        $ivs = [System.Collections.Generic.List[object]]::new()
         foreach ($c in $n.Children) {
-            if ($null -eq $c.Start) { continue }
-            if ($null -ne $c.End -and $c.End -lt $c.Start) { continue }
-            $ce = $c.End
-            if ($null -eq $ce) { $ce = $traceEnd }
-            if ($null -eq $ce) { continue }
+            if (($null -ne $c.Start -and $c.Start -ge $n.End) -or
+                ($null -ne $c.End -and $c.End -le $n.Start)) { continue }
+            if ($null -eq $c.Start -or $null -eq $c.End -or $c.End -lt $c.Start) {
+                # 不明な区間をトレース末尾で補うと、親の自己時間を実測値のように誤表示する。
+                $n.SelfIncomplete = $true
+                break
+            }
             $s = [math]::Max([double]$c.Start, [double]$n.Start)
-            $e = [math]::Min([double]$ce, [double]$n.End)
+            $e = [math]::Min([double]$c.End, [double]$n.End)
             if ($e -gt $s) { $ivs.Add(@($s, $e)) }
         }
+        if ($n.SelfIncomplete) { continue }
         $union = Get-XRayIntervalUnion $ivs
-        $self = New-Object System.Collections.Generic.List[object]
+        $self = [System.Collections.Generic.List[object]]::new()
         $cursor = [double]$n.Start
         foreach ($u in $union) {
             if ($u[0] -gt $cursor) { $self.Add(@($cursor, $u[0])) }
@@ -215,7 +238,9 @@ function Invoke-XRayTraceAnalysis {
     # createPoolEntry の内側の Driver.connect、SQL サブセグメントの内側のローカル処理)。
     # 件数・合計所要・最大所要は一番外側だけで数え、二重に数えない (自己時間は元々重ならないのでそのまま)。
     $outerOf = @{}
+    $querySignatures = @{}
     foreach ($n in $nodes) {
+        if ($n.Category -eq 'DbQuery') { $querySignatures[$n] = Get-XRayQuerySignature $n.Doc }
         if ($n.Kind -eq 'Segment') {
             # X-Ray が下流に補った推論セグメントは呼び出し元と同じ操作を表す。
             if ((Test-Truthy (Get-Val $n.Doc 'inferred')) -and $n.Parent -and $n.Parent.Category -eq $n.Category) {
@@ -226,7 +251,13 @@ function Invoke-XRayTraceAnalysis {
         $p = $n.Parent
         while ($null -ne $p -and $p.Kind -ne 'Segment') {
             if ($p.Category -eq $n.Category) {
-                if ($outerOf.ContainsKey($p)) { $outerOf[$n] = $outerOf[$p] } else { $outerOf[$n] = $p }
+                $outer = $p
+                if ($outerOf.ContainsKey($p)) { $outer = $outerOf[$p] }
+                if ($n.Category -eq 'DbQuery' -and $querySignatures[$n]) {
+                    if (($querySignatures[$p] -and $querySignatures[$p] -cne $querySignatures[$n]) -or
+                        ($querySignatures[$outer] -and $querySignatures[$outer] -cne $querySignatures[$n])) { break }
+                }
+                $outerOf[$n] = $outer
                 break
             }
             $p = $p.Parent
@@ -245,7 +276,9 @@ function Invoke-XRayTraceAnalysis {
     # 注記 (事実ベース / 推定は「推定」と明記)
     $events = New-Object System.Collections.Generic.List[object]
     foreach ($n in $nodes) {
-        $notes = New-Object System.Collections.Generic.List[string]
+        $notes = [System.Collections.Generic.List[string]]::new()
+        if ($n.HierarchyNote) { $notes.Add($n.HierarchyNote) }
+        if ($n.SelfIncomplete) { $notes.Add('子の時間範囲が不明なため、自己時間は未集計') }
         if ($outerOf.ContainsKey($n) -and $n.Category -in @('DbQuery', 'DbBorrow', 'DbConnect')) {
             $notes.Add(('外側の{0} (No.{1}) の内側 (件数・合計は外側で 1 回と数える)' -f (Get-XRayCategoryDef $n.Category).Label, $outerOf[$n].Row))
         }
@@ -288,10 +321,15 @@ function Invoke-XRayTraceAnalysis {
     $selfTotal = 0.0
     foreach ($k in $stats.Keys) { $selfTotal += $stats[$k].SelfMs }
 
-    $slow = @($nodes | Where-Object { $_.SlowBorrow -and -not $outerOf.ContainsKey($_) }).Count
+    $slow = 0; $selfMissing = 0
+    foreach ($n in $nodes) {
+        if ($n.SlowBorrow -and -not $outerOf.ContainsKey($n)) { $slow++ }
+        if ($null -eq $n.SelfMs) { $selfMissing++ }
+    }
     $Model | Add-Member -Force -NotePropertyName Analysis -NotePropertyValue ([pscustomobject]@{
             Stats        = $stats
             SelfTotalMs  = $selfTotal
+            SelfMissing  = $selfMissing
             DbEvents     = $events
             SlowBorrows  = $slow
             SlowBorrowMs = $SlowBorrowMs

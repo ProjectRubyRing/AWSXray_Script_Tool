@@ -35,13 +35,17 @@ function Read-ToolTextFile {
     # UTF-8 として不正なバイト列なら ANSI (メモ帳の「ANSI」保存。日本語 Windows では Shift_JIS) として読み直す。
     # ([IO.File]::ReadAllText(path, UTF8) は不正なバイトを黙って U+FFFD に置き換え、日本語の見出しや値が文字化けする)
     param([Parameter(Mandatory)][string]$Path, [System.Text.Encoding]$Fallback)
-    $bytes = [System.IO.File]::ReadAllBytes($Path)
-    $n = $bytes.Length
+    return (ConvertFrom-ToolTextBytes -Bytes ([IO.File]::ReadAllBytes($Path)) -Path $Path -Fallback $Fallback)
+}
+
+function ConvertFrom-ToolTextBytes {
+    param([byte[]]$Bytes, [string]$Path, [System.Text.Encoding]$Fallback)
+    $n = $Bytes.Length
     if ($n -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { return [System.Text.Encoding]::UTF8.GetString($bytes, 3, $n - 3) }
     if ($n -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) { return [System.Text.Encoding]::Unicode.GetString($bytes, 2, $n - 2) }
     if ($n -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) { return [System.Text.Encoding]::BigEndianUnicode.GetString($bytes, 2, $n - 2) }
-    $strict = New-Object System.Text.UTF8Encoding($false, $true)
-    try { return $strict.GetString($bytes) } catch { Write-Verbose $_.Exception.Message }
+    $strict = [System.Text.UTF8Encoding]::new($false, $true)
+    try { return $strict.GetString($bytes) } catch [System.Text.DecoderFallbackException] { Write-Verbose $_.Exception.Message }
     if ($null -eq $Fallback) { $Fallback = Get-ToolAnsiEncoding }
     Write-Warning ('{0} は UTF-8 ではないため {1} として読み込みました。文字化けする場合は UTF-8 で保存し直してください。' -f $Path, $Fallback.WebName)
     return $Fallback.GetString($bytes)
@@ -509,9 +513,10 @@ function Get-XRaySortedKeys {
     # 辞書のキーを文字列として昇順に並べる (Sort-Object と同じ「カルチャ依存・大文字小文字を区別しない」順)。
     # 性能: Sort-Object のパイプラインは 1 回ごとの起動コストが大きく、属性の多いトレースで支配的だった。
     param($Dict)
-    $keys = [string[]]::new($Dict.Count)
+    # ユーザー属性に Keys や Count があっても辞書本体のプロパティを参照する。
+    $keys = [string[]]::new($Dict.psbase.Count)
     $i = 0
-    foreach ($k in $Dict.Keys) { $keys[$i] = [string]$k; $i++ }
+    foreach ($k in $Dict.psbase.Keys) { $keys[$i] = [string]$k; $i++ }
     if ($keys.Count -gt 1) { [Array]::Sort($keys, $script:XRayKeyComparer) }
     return , $keys
 }
@@ -520,7 +525,7 @@ function Add-FlatRows {
     # 辞書/配列を「キーパス, 値」の行へ展開する (キーは昇順ソートして出力を決定的にする)
     param([string]$Prefix, $Value, $Rows)
     if ($Value -is [System.Collections.IDictionary]) {
-        if ($Value.Count -eq 0) { $Rows.Add(@($Prefix, '{}')); return }
+        if ($Value.psbase.Count -eq 0) { $Rows.Add(@($Prefix, '{}')); return }
         foreach ($k in (Get-XRaySortedKeys $Value)) {
             $p = $k
             if ($Prefix) { $p = "$Prefix.$k" }
@@ -644,7 +649,14 @@ function Get-AlternateOutputPath {
     $dir = Split-Path -Parent $Path
     $stem = [IO.Path]::GetFileNameWithoutExtension($Path)
     $ext = [IO.Path]::GetExtension($Path)
-    return (Join-Path $dir ('{0}_{1:HHmmss_fff}{2}' -f $stem, (Get-Date), $ext))
+    $suffix = '_{0:HHmmss_fff}{1}' -f (Get-Date), $ext
+    $maxStem = $script:ExcelMaxPathLength - (Join-Path $dir $suffix).Length
+    if ($maxStem -lt 0) { throw '別名で保存できるパスの長さを超えています。-OutputPath で短いパスを指定してください。' }
+    if ($stem.Length -gt $maxStem) {
+        if ($maxStem -gt 0 -and [char]::IsHighSurrogate($stem[$maxStem - 1])) { $maxStem-- }
+        $stem = $stem.Substring(0, $maxStem)
+    }
+    return (Join-Path $dir ($stem + $suffix))
 }
 
 function Write-XRayReportFile {

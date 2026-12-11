@@ -212,7 +212,7 @@ function Write-XRayTimelineTable {
 }
 
 function Write-TraceSheet {
-    param($Wb, $Ws, $Model, [int]$BucketCount, $Theme, [switch]$NoDetails)
+    param($Wb, $Ws, $Model, [int]$BucketCount, $Theme, [switch]$NoDetails, [switch]$NoIndex)
     $T = $Theme
     $NB = $BucketCount
     $nodes = $Model.Nodes.ToArray()
@@ -361,13 +361,19 @@ function Write-TraceSheet {
     $bFirst = $row
     $brows = [System.Collections.Generic.List[object]]::new()
     $selfTotal = [double]$an.SelfTotalMs
+    $hasSelfTime = $an.SelfMissing -lt $nodes.Count
     foreach ($d in (Get-XRayCategoryDefs)) {
         $s = $st[$d.Key]
-        $pct = $null; if ($selfTotal -gt 0) { $pct = $s.SelfMs / $selfTotal }
+        $pct = $null
+        $selfMs = $null
+        if ($s.SelfCount -gt 0) {
+            $selfMs = [math]::Round($s.SelfMs, 3)
+            if ($selfTotal -gt 0) { $pct = $s.SelfMs / $selfTotal }
+        }
         $line = [System.Collections.Generic.List[object]]::new()
         $line.Add($null); $line.Add($d.Description); $line.Add($d.Label); $line.Add($null)
         $line.Add($s.Count)
-        if ($s.Count -gt 0) { $line.Add([math]::Round($s.SelfMs, 3)); $line.Add($pct); $line.Add($s.MaxMs) } else { $line.Add($null); $line.Add($null); $line.Add($null) }
+        $line.Add($selfMs); $line.Add($pct); $line.Add($s.MaxMs)
         $n = 0
         if ($null -ne $pct) { $n = [int][math]::Round($pct * $NB) }
         if ($n -eq 0 -and $s.SelfMs -gt 0) { $n = 1 }
@@ -375,7 +381,9 @@ function Write-TraceSheet {
         $brows.Add($line.ToArray())
     }
     $totPct = $null; if ($selfTotal -gt 0) { $totPct = 1.0 }
-    $brows.Add(@($null, $breakdownTotalLabel, $null, $null, $nodes.Count, [math]::Round($selfTotal, 3), $totPct, $null))
+    $totalValue = $null
+    if ($hasSelfTime) { $totalValue = [math]::Round($selfTotal, 3) }
+    $brows.Add(@($null, $breakdownTotalLabel, $null, $null, $nodes.Count, $totalValue, $totPct, $null))
     [void](Write-Rows -Ws $Ws -Row $bFirst -Col 1 -Rows $brows -AsText)
     $bLast = $bFirst + $brows.Count - 1
     (Get-XRayRange $Ws $bFirst $script:ColTimeline $bLast ($after - 1)).NumberFormat = ';;;'
@@ -396,6 +404,7 @@ function Write-TraceSheet {
     $row = $bLast + 2
 
     # ---- DB 接続イベント
+    $dbSection = $row
     Write-XRaySectionTitle -Ws $Ws -Row $row -Text 'DB 接続イベント (プール借り受け・初期接続)' -Note 'トレースに記録された getConnection / connect などのサブセグメントのみ。推測で作り出さない。' -LastCol $lastCol -Theme $T
     $row++
     $evRows = [System.Collections.Generic.List[object]]::new()
@@ -418,6 +427,7 @@ function Write-TraceSheet {
     }
 
     # ---- タイムライン
+    $timelineSection = $row
     Write-XRaySectionTitle -Ws $Ws -Row $row -Text 'セグメント タイムライン' -Note '色 = 分類 (Java / DB クエリ / DB 借り受け / DB 初期接続 / 外部・AWS / 初期化)。薄いグレー = 処理中。' -LastCol $lastCol -Theme $T
     $row++
     $tlRows = [System.Collections.Generic.List[object]]::new()
@@ -437,6 +447,7 @@ function Write-TraceSheet {
     $row = $tl.Last + 2
 
     # ---- エラー / 例外
+    $errorSection = $row
     Write-XRaySectionTitle -Ws $Ws -Row $row -Text 'エラー / 例外' -Note 'Fault・Error・Throttle のノードと、例外 (cause) が記録されたノード。No はタイムラインの No。' -LastCol $lastCol -Theme $T
     $row++
     $eh = [System.Collections.Generic.List[object]]::new()
@@ -472,6 +483,7 @@ function Write-TraceSheet {
     $row += $errRows.Count + 1
 
     # ---- 詳細属性
+    $detailSection = $row
     if ($NoDetails) {
         Write-XRaySectionTitle -Ws $Ws -Row $row -Text '詳細属性 (省略)' -Note '完全な属性は元の Raw data で確認してください。' -LastCol $lastCol -Theme $T
     } else {
@@ -524,16 +536,34 @@ function Write-TraceSheet {
         }
     }
 
-    if ($overall -ne 'OK' -and $T.StatusFill.ContainsKey($overall)) { try { $Ws.Tab.Color = $T.StatusFill[$overall] } catch { Write-Verbose $_.Exception.Message } }
-    Set-XRaySheetView -Workbook $Wb -Ws $Ws -SplitColumn 2
+    $sheetAddress = "'" + $Ws.Name.Replace("'", "''") + "'!"
+    if (-not $NoIndex) {
+        [void]$Ws.Hyperlinks.Add((Get-XRayCell $Ws 4 2), '', "'Index'!A1", 'トレース一覧へ戻る', 'Index に戻る')
+    }
+    $sectionLinks = @(
+        @{ Column = 3; Row = $timelineSection; Label = 'タイムライン' },
+        @{ Column = 4; Row = $dbSection; Label = 'DB接続' },
+        @{ Column = 5; Row = $errorSection; Label = '例外' }
+    )
+    if (-not $NoDetails) { $sectionLinks += @{ Column = 6; Row = $detailSection; Label = '詳細属性' } }
+    foreach ($section in $sectionLinks) {
+        [void]$Ws.Hyperlinks.Add((Get-XRayCell $Ws 4 $section.Column), '', ($sheetAddress + 'A' + $section.Row), $section.Label, $section.Label)
+    }
 
-    $sx = $an.Stats
+    if ($overall -ne 'OK' -and $T.StatusFill.ContainsKey($overall)) { try { $Ws.Tab.Color = $T.StatusFill[$overall] } catch { Write-Verbose $_.Exception.Message } }
+    Set-XRaySheetView -Workbook $Wb -Ws $Ws -SplitRow 4 -SplitColumn 2
+
+    $indexSelfMs = @{}
+    foreach ($category in @('App', 'DbQuery', 'DbBorrow', 'Remote')) {
+        $s = $st[$category]
+        if ($s.Count -eq 0 -or $s.SelfCount -gt 0) { $indexSelfMs[$category] = [math]::Round($s.SelfMs, 3) }
+    }
     return [pscustomobject]@{
         TraceId = $Model.TraceId; Start = (ConvertTo-LocalTimeText $Model.TraceStart); TotalMs = [math]::Round($total, 3)
         Segments = $segCount; Subsegments = $subCount; Faults = $faults; Errors = $errors; Throttles = $throttles
         Status = $overall; RootUrl = $(if ($null -ne $rootNode) { ConvertTo-CellText $rootNode.Resource -SingleLine } else { '' })
-        AppMs = $sx['App'].SelfMs; DbQueryMs = $sx['DbQuery'].SelfMs; DbBorrowMs = $sx['DbBorrow'].SelfMs
-        DbConnects = $sx['DbConnect'].Events; DbConnectMs = $sx['DbConnect'].SelfMs; RemoteMs = $sx['Remote'].SelfMs
+        AppMs = $indexSelfMs['App']; DbQueryMs = $indexSelfMs['DbQuery']; DbBorrowMs = $indexSelfMs['DbBorrow']
+        DbConnects = $st['DbConnect'].Events; DbConnectMs = $st['DbConnect'].SelfMs; RemoteMs = $indexSelfMs['Remote']
         TimelineRow = $tlHeaderRow
     }
 }
@@ -569,7 +599,7 @@ function Write-IndexSheet {
     $n = 1
     foreach ($i in $IndexRows) {
         $rows.Add(@($n, $i.Sheet, (ConvertTo-CellText $i.TraceId -SingleLine), $i.Start, $i.TotalMs, $i.Status,
-                [math]::Round($i.AppMs, 3), [math]::Round($i.DbQueryMs, 3), [math]::Round($i.DbBorrowMs, 3), $i.DbConnects, [math]::Round($i.RemoteMs, 3),
+                $i.AppMs, $i.DbQueryMs, $i.DbBorrowMs, $i.DbConnects, $i.RemoteMs,
                 $i.Segments, $i.Subsegments, $i.Faults, $i.Errors, $i.Throttles, (ConvertTo-CellText $i.RootUrl -SingleLine), (ConvertTo-CellText $i.Source -SingleLine)))
         $n++
     }
@@ -627,7 +657,7 @@ function Export-XRayTraceWorkbook {
         }
         $sheetName = ConvertTo-SafeSheetName -Name $item.SheetBase -Used $used
         $ws.Name = $sheetName
-        $info = Write-TraceSheet -Wb $wb -Ws $ws -Model $item.Model -BucketCount $Buckets -Theme $T -NoDetails:$NoDetails
+        $info = Write-TraceSheet -Wb $wb -Ws $ws -Model $item.Model -BucketCount $Buckets -Theme $T -NoDetails:$NoDetails -NoIndex:$NoIndex
         $info | Add-Member -NotePropertyName Sheet -NotePropertyValue $sheetName
         $info | Add-Member -NotePropertyName Source -NotePropertyValue $item.Model.SourceName
         $indexRows.Add($info)

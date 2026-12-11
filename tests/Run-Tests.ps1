@@ -426,6 +426,17 @@ It '詳細属性のキー順は Sort-Object と同じ (カルチャ依存・大�
     $expected = @($d.Keys | Sort-Object { [string]$_ }) -join '|'
     Assert-Equal $expected ((Get-XRaySortedKeys $d) -join '|')
 }
+It 'メタデータの Keys / Count 属性で分類や詳細属性の展開が壊れない' {
+    $m = Get-Model '{"id":"root","start_time":1000,"end_time":1001,"subsegments":[{"id":"child","start_time":1000,"end_time":1001,"metadata":{"Keys":"namespace","default":{"Keys":"value","Count":0,"db_system":"postgresql"}}}]}'
+    $node = Get-Node $m 'child'
+    Assert-Equal 'DbQuery' $node.Category
+    $details = @{}
+    foreach ($row in (Get-NodeDetailRows $node)) { $details[$row[0]] = $row[1] }
+    Assert-Equal 'value' $details['metadata.default.Keys']
+    Assert-Equal '0' $details['metadata.default.Count']
+    Assert-Equal 'postgresql' $details['metadata.default.db_system']
+    Assert-Equal 'namespace' $details['metadata.Keys']
+}
 It 'クリップボードの内容を Raw data / トレース一覧 / その他 に判定する' {
     Assert-Equal 'json' (Get-ClipboardContentKind '  {"Id":"1-a","Segments":[]}')
     Assert-Equal 'json' (Get-ClipboardContentKind 'Raw data [JSON] [{"id":"a"}] Copied!')
@@ -466,6 +477,15 @@ try {
         $ws = $wb.Worksheets.Item('pending')
         $theme = Get-XRayTheme
         Assert-Equal $theme.StatusFill['Pending'] $ws.Tab.ColorValue 'pending tab color'
+        Assert-True ($null -eq $wb.Worksheets.Item('Index').Cells.Item(6, 7).Value2) 'missing App self time in Index'
+        $data = [IO.File]::ReadAllText((Join-Path $outDir 'pending.json')) | ConvertFrom-Json
+        $detail = $data.sheets[1]
+        $timeline = $detail.cells | Where-Object { $_.v -eq 'セグメント タイムライン' }
+        $link = $detail.links | Where-Object { $_.sub -eq ("'pending'!A{0}" -f $timeline.r) }
+        Assert-Equal 4 $link.r 'timeline navigation at the top'
+        Assert-Equal 4 $detail.splitRow 'navigation stays visible'
+        Assert-Equal 2 $detail.splitCol 'name and number stay visible'
+        Assert-Equal 1 @($detail.links | Where-Object { $_.sub -eq "'Index'!A1" }).Count 'back to Index'
     }
     It '長い詳細属性キーがあっても自己[ms]列(H列)が極端に広がらない' {
         $m = Get-Model (New-Doc @(@{ id = 's1'; name = 'svc'; start_time = 1000.1; end_time = 1000.2; metadata = @{ default = @{ ('very_long_metadata_key_' + ('x' * 60)) = 'val' } } }))
@@ -754,6 +774,14 @@ try {
         $sh = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0]
         Assert-Equal 1 $sh.links.Count
         Assert-True ($sh.links[0].address.EndsWith($id)) 'validated trace envelope'
+
+        $second = @{ Id = $otherId; Segments = @(@{ Document = @{ id = 't' } }) } | ConvertTo-Json -Depth 8
+        [IO.File]::WriteAllText((Join-Path $raw 'notepad.txt'), $second)
+        $ambiguousOut = Join-Path $tool 'ambiguous.json'
+        & (Join-Path $tool 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $ambiguousOut -ExcelFactory { New-Object XRayMock.Application }
+        $ambiguous = ([IO.File]::ReadAllText($ambiguousOut) | ConvertFrom-Json).sheets[0]
+        Assert-Equal 0 $ambiguous.links.Count 'the raw .txt adds a second matching ID'
+        Assert-True (($ambiguous.cells | Where-Object { $_.r -eq 2 -and $_.c -eq 14 }).v -like '*一致する候補が 2 件*') 'ambiguity reported'
     }
     It 'クリップボードから同じトレースを再保存しても前回の JSON を残し、先頭の角括弧ラベルも除去できる' {
         $stash = Join-Path $outDir 'clipboard'
@@ -919,6 +947,57 @@ try {
         Assert-Equal 2 $LASTEXITCODE
         Assert-True (@($log | Where-Object { $_ -like '*2_ConvertJsonToExcel.bat*' }).Count -ge 1) 'guidance for Raw data'
     }
+    It 'CSV をクリップボードから直接または保存経由で取り込み、引用符付き URL と数値列を保持する' {
+        $id = '1-67571503-00112233445566778899aabe'
+        $clip = "Response time [ms],Trace ID,URL,Duration [ms]" + [Environment]::NewLine + ('12,{0},"https://example.test/a,b",50' -f $id)
+        $listDir = Join-Path $outDir 'csv-clip'
+        & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -Once -OutputDir (Join-Path $outDir 'csv-raw') -TraceListDir $listDir -ClipboardProvider { $clip }
+        Assert-Equal 0 $LASTEXITCODE 'clipboard save'
+        foreach ($mode in @('file', 'clipboard')) {
+            $out = Join-Path $outDir "$mode-from-clipboard.json"
+            if ($mode -eq 'file') {
+                & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $listDir -OutputPath $out -ExcelFactory { New-Object XRayMock.Application }
+            } else {
+                function Get-Clipboard { param([switch]$Raw) $clip }
+                & (Join-Root 'scripts\Format-TraceList.ps1') -Clipboard -OutputPath $out -ExcelFactory { New-Object XRayMock.Application }
+            }
+            Assert-Equal 0 $LASTEXITCODE "${mode}: CSV converted"
+            $cells = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0].cells
+            Assert-Equal 'https://example.test/a,b' ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 7 }).v 'quoted URL'
+            Assert-Equal 12 ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 9 }).v 'response time'
+            Assert-Equal 50 ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 10 }).v 'duration'
+        }
+    }
+    It 'TSV のクリップボード保存で最終行の末尾の空欄を保持する' {
+        $id = '1-67571503-00112233445566778899aabe'
+        $clip = "Trace ID`tResponse time`tDuration`r`n$id`t15 ms`t`r`n"
+        $listDir = Join-Path $outDir 'tsv-clip'
+        & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -Once -OutputDir (Join-Path $outDir 'tsv-raw') -TraceListDir $listDir -ClipboardProvider { $clip }
+        Assert-Equal 0 $LASTEXITCODE
+        $saved = Get-ChildItem -LiteralPath $listDir -File
+        Assert-Equal $clip ([IO.File]::ReadAllText($saved.FullName)) 'trailing empty TSV field'
+        $out = Join-Path $outDir 'tsv-clip.json'
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $listDir -OutputPath $out -ExcelFactory { New-Object XRayMock.Application }
+        Assert-Equal 0 $LASTEXITCODE
+        $cells = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0].cells
+        Assert-Equal 15 ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 9 }).v
+        Assert-True ($null -eq ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 10 }).v) 'duration missing'
+    }
+    It '明示指定した入力の一部がない場合も正常分を出力し、部分失敗を返す' {
+        $missing = Join-Path $outDir 'missing.txt'
+        $raw = Join-Root 'samples\sample_trace_fault.json'
+        $list = Join-Root 'samples\sample_tracelist_tab.txt'
+        $detailsOut = Join-Path $outDir 'missing-detail.json'
+        & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -Path @($missing, $raw) -OutputPath $detailsOut -ExcelFactory { New-Object XRayMock.Application }
+        Assert-Equal 3 $LASTEXITCODE 'raw partial exit'
+        Assert-True (Test-Path -LiteralPath $detailsOut) 'raw partial workbook'
+        foreach ($bad in @($missing, $raw)) {
+            $listOut = Join-Path $outDir ('mixed-' + [IO.Path]::GetFileName($bad) + '.json')
+            & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath @($list, $bad) -OutputPath $listOut -ExcelFactory { New-Object XRayMock.Application }
+            Assert-Equal 3 $LASTEXITCODE 'list partial exit'
+            Assert-True (Test-Path -LiteralPath $listOut) 'list partial workbook'
+        }
+    }
     It 'Excel が保存できない長さの出力パスは Excel を起動する前に分かりやすく拒否する' {
         $long = Join-Path $outDir (('d' * 120) + '\' + ('e' * 100) + '.xlsx')
         $state = @{ Started = $false }
@@ -928,6 +1007,14 @@ try {
         } catch { $threw = $_.Exception.Message }
         Assert-True ($threw -like '*パスが長すぎます*218*') ("message: $threw")
         Assert-True (-not $state.Started) 'Excel not started'
+    }
+    It '元の出力パスが Excel の上限に達していても別名は上限内になる' {
+        $path = Join-Path $outDir (('x' * (218 - (Join-Path $outDir '.xlsx').Length)) + '.xlsx')
+        $alternate = Get-AlternateOutputPath $path
+        Assert-Equal 218 $path.Length
+        Assert-True ($alternate.Length -le 218) 'alternate within Excel path limit'
+        Assert-Equal $outDir (Split-Path -Parent $alternate)
+        Assert-True ($alternate -match '_\d{6}_\d{3}\.xlsx$') 'retains timestamp and extension'
     }
 } finally {
     Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue

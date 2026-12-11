@@ -52,20 +52,20 @@ function Find-SameContentFile {
 function Save-NewFile {
     # 既存ファイルを上書きせずに保存する。同名があれば短いサフィックスを付ける。戻り値: 保存したパス
     param([string]$Dir, [string]$Stem, [string]$Ext, [byte[]]$Bytes)
-    $path = Resolve-ToolPath (Join-Path $Dir ($Stem + $Ext))
-    while ($true) {
-        try { $file = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write); break }
+    $path = Join-Path $Dir ($Stem + $Ext)
+    $temp = Join-Path $Dir ('.xray-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        # 変換スクリプトが書き込み途中の .json / .txt を読まないよう、書き終えてから公開する。
+        [IO.File]::WriteAllBytes($temp, $Bytes)
+        try { [IO.File]::Move($temp, $path) }
         catch [IO.IOException] {
             if (-not [IO.File]::Exists($path)) { throw }
             $suffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
-            $path = Resolve-ToolPath (Join-Path $Dir ("${Stem}_$suffix$Ext"))
+            $path = Join-Path $Dir ("${Stem}_$suffix$Ext")
+            [IO.File]::Move($temp, $path)
         }
-    }
-    $written = $false
-    try { $file.Write($Bytes, 0, $Bytes.Length); $file.Flush(); $written = $true }
-    finally {
-        $file.Dispose()
-        if (-not $written) { [IO.File]::Delete($path) }
+    } finally {
+        if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
     }
     return $path
 }
@@ -118,7 +118,8 @@ function Save-RawJsonText {
 function Save-TraceListText {
     param([string]$Text)
     # 一覧はメモ帳でも開けるよう UTF-8 (BOM 付き) で保存する。改行は CRLF に揃える。
-    $body = ($Text.Trim() -split "\r?\n") -join "`r`n"
+    # タブは空欄の区切りなので、先頭と末尾では改行と BOM だけを除く。
+    $body = ($Text.Trim([char[]]@("`r", "`n", [char]0xFEFF)) -split "\r?\n") -join "`r`n"
     $enc = [Text.UTF8Encoding]::new($true)
     $bytes = [byte[]]($enc.GetPreamble() + $enc.GetBytes($body + "`r`n"))
     # 一覧のフォルダは一覧を取り込んだときだけ作る
@@ -185,7 +186,7 @@ if (-not $canWatch) {
         $in = Read-Host ('[{0}] コピーしたら Enter (終了: q + Enter)' -f (Get-CountText))
         if ($in -match '^[qQ]') { break }
         try { Add-Count (Import-ClipboardText (Read-ClipboardText)) }
-        catch { Write-Host ("  クリップボードを読めませんでした: {0}" -f $_.Exception.Message) -ForegroundColor Yellow }
+        catch { Write-Warning ('取り込みに失敗しました: {0}' -f $_.Exception.Message) }
     }
     Write-Host ("終了: {0} を保存しました。" -f (Get-CountText))
     exit 0
@@ -214,8 +215,12 @@ while ($true) {
         $last = $text
         if ($force -or -not [string]::IsNullOrWhiteSpace($text)) {
             Write-Host ('{0:HH:mm:ss} クリップボードが変わりました' -f (Get-Date))
-            Add-Count (Import-ClipboardText $text -Quiet:(-not $force))
-            Write-Host ('  [{0}]' -f (Get-CountText)) -ForegroundColor DarkGray
+            try {
+                Add-Count (Import-ClipboardText $text -Quiet:(-not $force))
+                Write-Host ('  [{0}]' -f (Get-CountText)) -ForegroundColor DarkGray
+            } catch {
+                Write-Warning ('取り込みに失敗しました。原因を解消し、Enter で同じ内容を再試行できます。詳細: {0}' -f $_.Exception.Message)
+            }
         }
         $force = $false
     }

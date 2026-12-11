@@ -44,13 +44,13 @@ function Get-XRayAttributeIndex {
     if ($ann -is [System.Collections.IDictionary]) { $sources.Add($ann) }
     $meta = $Doc['metadata']
     if ($meta -is [System.Collections.IDictionary]) {
-        foreach ($ns in @($meta.Keys)) {
+        foreach ($ns in $meta.psbase.Keys) {
             $m = $meta[$ns]
             if ($m -is [System.Collections.IDictionary]) { $sources.Add($m) }
         }
     }
     foreach ($src in $sources) {
-        foreach ($k in @($src.Keys)) {
+        foreach ($k in $src.psbase.Keys) {
             $v = $src[$k]
             if ($null -eq $v -or $v -is [System.Collections.IDictionary]) { continue }
             $nk = ([string]$k).ToLowerInvariant().Replace('_', '.')
@@ -89,7 +89,7 @@ function Get-XRayNodeCategory {
     $cands = Get-XRayNameCandidates $Node $attr
     # 性能: Get-Val (関数呼び出し) ではなく辞書を直接引く (存在しないキーは $null)
     $sql = $doc['sql']
-    $hasSql = ($sql -is [System.Collections.IDictionary]) -and $sql.Count -gt 0
+    $hasSql = ($sql -is [System.Collections.IDictionary]) -and $sql.psbase.Count -gt 0
     $hasStatement = ($hasSql -and ($sql['sanitized_query'] -or $sql['preparation'])) -or $attr.ContainsKey('db.statement') -or $attr.ContainsKey('db.operation') -or $attr.ContainsKey('db.query.text')
     $hasDbAttr = $hasStatement -or $hasSql -or $attr.ContainsKey('db.system') -or $attr.ContainsKey('db.system.name')
     $ns = [string]$doc['namespace']
@@ -321,12 +321,15 @@ function Invoke-XRayTraceAnalysis {
     $stats = [ordered]@{}
     foreach ($d in $script:XRayCategoryDefs) {
         # Count/SelfMs: 全ノード (処理時間の内訳用)。Events/DurationMs/MaxMs: 同じ分類の入れ子を除いた外側のノードだけ (操作の回数と所要)
-        $stats[$d.Key] = [pscustomobject]@{ Key = $d.Key; Count = 0; Events = 0; TimedEvents = 0; SelfMs = 0.0; DurationMs = 0.0; MaxMs = $null }
+        $stats[$d.Key] = [pscustomobject]@{ Key = $d.Key; Count = 0; Events = 0; TimedEvents = 0; SelfCount = 0; SelfMs = 0.0; DurationMs = 0.0; MaxMs = $null }
     }
     foreach ($n in $nodes) {
         $st = $stats[$n.Category]
         $st.Count++
-        if ($null -ne $n.SelfMs) { $st.SelfMs += $n.SelfMs }
+        if ($null -ne $n.SelfMs) {
+            $st.SelfCount++
+            $st.SelfMs += $n.SelfMs
+        }
         if ($outerOf.ContainsKey($n)) { continue }
         $st.Events++
         if ($null -ne $n.DurationMs) {

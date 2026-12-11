@@ -49,6 +49,7 @@ if ($SlowBorrowMs -lt 0) { $SlowBorrowMs = 0 }
 # ================================================================ main
 $files = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
 $inputLabel = $InputDir
+$failed = [System.Collections.Generic.List[string]]::new()
 $isJsonLike = { param($f) $f.Extension -in @('.json', '.txt') }
 if ($Path) {
     # ドラッグ＆ドロップ / 明示指定: ファイルはそのまま、フォルダは直下の *.json / *.txt
@@ -61,6 +62,7 @@ if ($Path) {
         } elseif (Test-Path -LiteralPath $full -PathType Leaf) {
             $files.Add((Get-Item -LiteralPath $full))
         } else {
+            $failed.Add($full)
             Write-Warning "見つかりません: $full"
         }
     }
@@ -89,20 +91,20 @@ Write-Host ("対象JSON: {0} 件  (入力: {1})" -f $files.Count, $inputLabel)
 
 # 先にJSONを解析 (Excelは解析成功分があるときだけ起動)
 $models = [System.Collections.Generic.List[object]]::new()
-$failed = [System.Collections.Generic.List[string]]::new()
 $seenHashes = @{}
 $seenTraceIds = @{}
 $sha = [System.Security.Cryptography.SHA256]::Create()
 foreach ($f in $files) {
     try {
         # 同じ内容のファイル (同じ Raw data を二重に保存・コピーしたもの) は 1 回だけ変換する
-        $hash = [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($f.FullName)))
+        $bytes = [IO.File]::ReadAllBytes($f.FullName)
+        $hash = [BitConverter]::ToString($sha.ComputeHash($bytes))
         if ($seenHashes.ContainsKey($hash)) {
             Write-Host ("  [スキップ] {0} : {1} と同じ内容" -f $f.Name, $seenHashes[$hash]) -ForegroundColor DarkGray
             continue
         }
         $seenHashes[$hash] = $f.Name
-        $text = Read-ToolTextFile -Path $f.FullName
+        $text = ConvertFrom-ToolTextBytes -Bytes $bytes -Path $f.FullName
         $parsed = ConvertFrom-JsonText $text
         $traces = Get-TraceObjects $parsed
         $idx = 1
@@ -133,15 +135,15 @@ foreach ($f in $files) {
         Write-Host ("  [解析NG] {0} : {1}" -f $f.Name, $_.Exception.Message) -ForegroundColor Red
     }
 }
+$sha.Dispose()
 if ($models.Count -eq 0) { Write-Host '出力可能なトレースがありません。' -ForegroundColor Red; exit 2 }
 
-$sha.Dispose()
 $OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -ExcelFactory $ExcelFactory -WriteWorkbook {
     param($xl, $savePath)
     Export-XRayTraceWorkbook -Excel $xl -Models $models -OutputPath $savePath -Buckets $Buckets -NoIndex:$NoIndex -NoDetails:$NoDetails
 }
 Write-Host ("完了: {0}" -f $OutputPath) -ForegroundColor Green
-if ($failed.Count -gt 0) { Write-Host ("解析できなかったファイル: {0}" -f ($failed -join ', ')) -ForegroundColor Yellow }
+if ($failed.Count -gt 0) { Write-Host ("処理できなかった入力: {0}" -f ($failed -join ', ')) -ForegroundColor Yellow }
 # -Visible は従来の引数 (常に開く)。テスト (ExcelFactory 指定) では開かない
 if ($Visible -or (-not $NoOpen -and -not $ExcelFactory -and [bool]$cfg.OpenOutput)) { Open-XRayOutput $OutputPath }
 if ($failed.Count -gt 0) { exit 3 }

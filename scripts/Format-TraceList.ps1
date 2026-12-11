@@ -118,9 +118,13 @@ function ConvertTo-TraceEntry {
     $times = [System.Collections.Generic.List[double]]::new()
     # 単位が Age と時間の両方に該当する値は、コードより前にあり後続の時間値が2個以上ある場合だけ Age と推定する。
     $remainingTimes = 0
-    foreach ($cellText in $Record.Cells) { if ($null -ne (ConvertTo-Ms $cellText)) { $remainingTimes++ } }
-    foreach ($cell in $Record.Cells) {
-        $c = $cell
+    $cellTimes = [object[]]::new($Record.Cells.Count)
+    for ($i = 0; $i -lt $Record.Cells.Count; $i++) {
+        $cellTimes[$i] = ConvertTo-Ms $Record.Cells[$i]
+        if ($null -ne $cellTimes[$i]) { $remainingTimes++ }
+    }
+    for ($i = 0; $i -lt $Record.Cells.Count; $i++) {
+        $c = $Record.Cells[$i]
         if (-not $e.TraceId) {
             $kind = Get-TraceIdKind $c
             if ($kind -eq 'full') {
@@ -142,7 +146,7 @@ function ConvertTo-TraceEntry {
         }
         if ($c -match $StatusRegex -and -not $e.Status) { $e.Status = $c; continue }
         if ($c -match ('^' + $TimestampRegex) -and -not $e.Timestamp) { $e.Timestamp = $c; continue }
-        $ms = ConvertTo-Ms $c
+        $ms = $cellTimes[$i]
         if ($null -ne $ms) { $remainingTimes-- }
         if ($c -match $AgeRegex -and -not $e.Age -and ($null -eq $ms -or ($null -eq $e.Code -and $remainingTimes -ge 2))) { $e.Age = $c; continue }
         if ($null -ne $ms -and $times.Count -lt 2) {
@@ -284,14 +288,19 @@ function Read-TraceListEntries {
     param([string]$Text, [string]$Source, [switch]$Csv)
     if ($Csv) { Read-TabularTraceEntries -Text $Text -Source $Source -Delimiter ','; return }
     $lines = $Text -split "\r?\n"
-    $first = $lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
-    if ($first -and $first.Contains("`t")) {
-        foreach ($label in ($first -split "`t")) {
-            if ($TraceListHeaders[$label.Trim().Trim('"')] -eq 'TraceId') {
-                Read-TabularTraceEntries -Text $Text -Source $Source -Delimiter "`t"
-                return
+    foreach ($first in $lines) {
+        if ([string]::IsNullOrWhiteSpace($first)) { continue }
+        # クリップボード経由で .txt に保存された CSV も、見出しがあれば列名で読む。
+        foreach ($delimiter in @("`t", ',')) {
+            if (-not $first.Contains($delimiter)) { continue }
+            foreach ($label in $first.Split([char]$delimiter)) {
+                if ($TraceListHeaders[$label.Trim().Trim('"')] -eq 'TraceId') {
+                    Read-TabularTraceEntries -Text $Text -Source $Source -Delimiter $delimiter
+                    return
+                }
             }
         }
+        break
     }
     foreach ($r in (Read-TraceListRecords -Lines $lines -Source $Source)) { ConvertTo-TraceEntry $r }
 }
@@ -308,6 +317,7 @@ function Get-UrlKey {
 # ================================================================ 入力
 $useClipboard = [bool]$Clipboard
 $fileList = @()
+$failedFiles = 0
 if (-not $useClipboard) {
     # 複数のファイル・フォルダを受け付ける (bat へのドラッグ＆ドロップ)。フォルダは直下の *.txt / *.tsv / *.csv
     $fileList = @(foreach ($ip in $InputPath) {
@@ -315,7 +325,10 @@ if (-not $useClipboard) {
                 Get-ChildItem -LiteralPath $ip -File | Where-Object { $_.Extension -in '.txt', '.tsv', '.csv' } | Sort-Object Name
             } elseif (Test-Path -LiteralPath $ip -PathType Leaf) {
                 Get-Item -LiteralPath $ip
-            } elseif ($inputWasExplicit) { Write-Warning "見つかりません: $ip" }
+            } elseif ($inputWasExplicit) {
+                $failedFiles++
+                Write-Warning "見つかりません: $ip"
+            }
         })
     if ($fileList.Count -eq 0) {
         if ($inputWasExplicit) { throw ("指定した入力に対象ファイルがありません: {0}" -f ($InputPath -join ', ')) }
@@ -325,7 +338,6 @@ if (-not $useClipboard) {
     }
 }
 
-$failedFiles = 0
 $rawJsonInputs = 0
 $parsedEntries = if ($useClipboard) {
     $text = Get-Clipboard -Raw
@@ -335,13 +347,18 @@ $parsedEntries = if ($useClipboard) {
     }
     Write-Host '入力: クリップボード'
     if ((Get-ClipboardContentKind $text) -eq 'json') { $rawJsonInputs++ }
-    Read-TraceListEntries -Text $text -Source '(clipboard)'
+    else { Read-TraceListEntries -Text $text -Source '(clipboard)' }
 } else {
     foreach ($f in $fileList) {
         Write-Host ("入力: {0}" -f $f.FullName)
         try {
             $t = Read-ToolTextFile -Path $f.FullName
-            if ((Get-ClipboardContentKind $t) -eq 'json') { $rawJsonInputs++; Write-Warning ('{0} は Raw data (JSON) のようです。input\json に置いて 2_ConvertJsonToExcel.bat で変換してください。' -f $f.Name) }
+            if ((Get-ClipboardContentKind $t) -eq 'json') {
+                $rawJsonInputs++
+                $failedFiles++
+                Write-Warning ('{0} は Raw data (JSON) のようです。input\json に置いて 2_ConvertJsonToExcel.bat で変換してください。' -f $f.Name)
+                continue
+            }
             Read-TraceListEntries -Text $t -Source $f.Name -Csv:($f.Extension -eq '.csv')
         } catch {
             $failedFiles++
@@ -384,7 +401,8 @@ if ($abbrevCount -gt 0) {
     }
     $jsonDir = Join-Path (Join-Path $root 'input') 'json'
     if (Test-Path -LiteralPath $jsonDir -PathType Container) {
-        foreach ($jf in @(Get-ChildItem -LiteralPath $jsonDir -Filter '*.json' -File -ErrorAction Continue)) {
+        foreach ($jf in (Get-ChildItem -LiteralPath $jsonDir -File -ErrorAction Continue)) {
+            if ($jf.Extension -notin @('.json', '.txt')) { continue }
             if ($jf.Length -gt 50MB) { Write-Warning ("ID 照合を省略しました (50 MB 超): {0}" -f $jf.Name); continue }
             try {
                 $traces = Get-TraceObjects (ConvertFrom-JsonText (Read-ToolTextFile -Path $jf.FullName))

@@ -77,17 +77,9 @@ function Save-NewFile {
 function Save-RawJsonText {
     # 戻り値: 'saved' / 'duplicate' / 'invalid'
     param([string]$Text)
-    # 外側の括弧を維持する。解析失敗後に内側の配列やオブジェクトを拾うと、欠損データを正常として保存してしまう。
-    $trim = $Text.Trim() -replace '^[^\[\]{}]*\[JSON\]\s*', ''
-    $brackets = [char[]]'{}[]'
-    $start = $trim.IndexOfAny($brackets)
-    if ($start -lt 0) {
-        Write-Host '  JSONが見つかりません({ ... } または [ ... ] が見つかりません)。Raw data 全体をコピーしてください。' -ForegroundColor Yellow
-        return 'invalid'
-    }
-    $json = $trim.Substring($start, $trim.LastIndexOfAny($brackets) - $start + 1)
     $traceId = $null
     try {
+        $json = Get-XRayClipboardJsonText $Text
         $traces = Get-TraceObjects (ConvertFrom-JsonText $json)
         foreach ($trace in $traces) {
             if ($trace.Error) { throw $trace.Error }

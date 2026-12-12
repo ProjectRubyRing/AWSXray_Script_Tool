@@ -34,7 +34,7 @@ if (-not $PSBoundParameters.ContainsKey('SortBy')) { $SortBy = [string]$cfg.Trac
 if ($SortBy -notin @('InputOrder', 'ResponseTime', 'Duration')) { throw 'TraceListSortBy は InputOrder、ResponseTime、Duration のいずれかを指定してください。' }
 if (-not $Region) { $Region = [string]$cfg.Region }
 $Region = $Region.Trim()
-if ($Region -notmatch '^[a-z]{2}(?:-[a-z]+)+-\d+$') { throw "AWS リージョン名が不正です: $Region" }
+if (-not $script:RegionRx.IsMatch($Region)) { throw "AWS リージョン名が不正です: $Region" }
 $InputPath = @($InputPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim().Trim('"') })
 $inputWasExplicit = $InputPath.Count -gt 0
 if (-not $inputWasExplicit) { $InputPath = @(Join-Path (Join-Path $root 'input') 'tracelist') }
@@ -399,7 +399,13 @@ $parsedEntries = if ($useClipboard) {
                 Write-Warning ('{0} は Raw data (JSON) のようです。input\json に置いて 2_ConvertJsonToExcel.bat で変換してください。' -f $f.Name)
                 continue
             }
-            Read-TraceListEntries -Text $t -Source $f.Name -Csv:($f.Extension -eq '.csv')
+            $fileEntries = Read-TraceListEntries -Text $t -Source $f.Name -Csv:($f.Extension -eq '.csv')
+            if ($null -eq $fileEntries) {
+                $failedFiles++
+                Write-Warning ('{0} に有効な行がありません。トレース ID を含む範囲をコピーしてください。' -f $f.Name)
+                continue
+            }
+            $fileEntries
         } catch {
             $failedFiles++
             Write-Warning ('{0} の読み込みを続行できません: {1}' -f $f.Name, $_.Exception.Message)
@@ -457,27 +463,33 @@ if ($abbrevCount -gt 0) {
             }
         }
     }
+    # 同じ列幅では見える先頭・末尾の長さが共通。長さの組ごとに既知 ID を一度だけ走査する。
+    # Get-TraceIdKind で検証済みの表記だけを照合し、同じ表記の別行は出力時に残す。
+    $patterns = @{}
+    $lookups = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($e in $entries) {
         if (-not $e.IdAbbreviated) { continue }
-        $parts = @([regex]::Split($e.TraceId, $EllipsisChars))
-        $prefix = ''; $suffix = ''
-        if ($parts.Count -ge 2) {
-            if ($parts[0]) { $prefix = $parts[0] }
-            if ($parts[$parts.Count - 1]) { $suffix = $parts[$parts.Count - 1] }
+        $parts = $script:EllipsisRx.Split($e.TraceId)
+        $left = $parts[0].Length; $right = $parts[1].Length
+        $patterns["$left-$right"] = @($left, $right)
+        $lookups[($parts -join '...')] = [pscustomobject]@{ Hits = 0; Id = '' }
+    }
+    foreach ($pattern in $patterns.Values) {
+        $left = $pattern[0]; $right = $pattern[1]
+        foreach ($candidate in $known.Keys) {
+            $key = $candidate.Substring(0, $left) + '...' + $candidate.Substring($candidate.Length - $right)
+            $hit = $lookups[$key]
+            if ($null -ne $hit) { $hit.Hits++; $hit.Id = $candidate }
         }
-        $cands = @()
-        # 表示されている部分が短すぎると偶然一致しやすいので、8 文字以上のときだけ照合する
-        if (($prefix.Length + $suffix.Length) -ge 8) {
-            $cands = @(foreach ($candidate in $known.Keys) {
-                if ($candidate.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and
-                    $candidate.EndsWith($suffix, [StringComparison]::OrdinalIgnoreCase)) { $candidate }
-            })
-        }
-        if ($cands.Count -eq 1) {
-            $e.ResolvedId = $cands[0]
-            $e.IdNote = ('省略表記 (完全な ID: {0} — {1} の ID と一意に一致。リンクはこの ID で作成)' -f $cands[0], $known[$cands[0]])
-        } elseif ($cands.Count -gt 1) {
-            $e.IdNote = ('省略表記 (完全な ID は不明: 一致する候補が {0} 件。リンクなし)' -f $cands.Count)
+    }
+    foreach ($e in $entries) {
+        if (-not $e.IdAbbreviated) { continue }
+        $hit = $lookups[$script:EllipsisRx.Replace($e.TraceId, '...')]
+        if ($hit.Hits -eq 1) {
+            $e.ResolvedId = $hit.Id
+            $e.IdNote = ('省略表記 (完全な ID: {0} — {1} の ID と一意に一致。リンクはこの ID で作成)' -f $hit.Id, $known[$hit.Id])
+        } elseif ($hit.Hits -gt 1) {
+            $e.IdNote = ('省略表記 (完全な ID は不明: 一致する候補が {0} 件。リンクなし)' -f $hit.Hits)
         } else {
             $e.IdNote = '省略表記 (完全な ID は不明。リンクなし)'
         }
@@ -669,7 +681,7 @@ $OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -ExcelF
 }
 Write-Host ("完了: {0}" -f $OutputPath) -ForegroundColor Green
 if (-not $NoOpen -and -not $ExcelFactory -and [bool]$cfg.OpenOutput) { Open-XRayOutput $OutputPath }
-Write-Host '次の手順: 気になるトレースIDのリンクを開き、Raw data をコピー → 1_SaveRawJsonFromClipboard.bat → 2_ConvertJsonToExcel.bat'
+Write-Host '1 件の詳細を見るには、トレース ID のリンク先で Raw data をコピーし、2_ConvertJsonToExcel_Clipboard.bat を実行します。'
 if ($script:TraceListInvalidRows -gt 0) {
     Write-Warning ('入力に不正な行または項目が {0} 件ありました。集計は有効なデータのみです。' -f $script:TraceListInvalidRows)
 }

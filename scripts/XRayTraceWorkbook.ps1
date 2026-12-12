@@ -251,6 +251,12 @@ function Write-TraceSheet {
     $segRoots = @($Model.Roots | Where-Object { $_.Kind -eq 'Segment' -and $null -ne $_.Start } | Sort-Object Start)
     if ($segRoots.Count -gt 0) { $rootNode = $segRoots[0] } elseif ($nodes.Count -gt 0) { $rootNode = $nodes[0] }
     $total = [double]$Model.TotalMs
+    $measuredMs = $null
+    $durationText = '算出不可'
+    if ($Model.HasDuration) {
+        $measuredMs = [math]::Round($total, 3)
+        $durationText = (Format-XRayMsText $total) + ' ms'
+    }
     $after = $script:ColTimeline + $NB
     $lastCol = $after + 5
 
@@ -339,7 +345,7 @@ function Write-TraceSheet {
     $rootText = ''
     if ($null -ne $rootNode) { $rootText = ('{0} {1}' -f $rootNode.Method, (ConvertTo-CellText $rootNode.Resource -SingleLine)).Trim() }
     # 文中の ms はセルと同じ丸め (Format-XRayMsText)。'{0:#,##0.0}' -f では Index・タイムラインのセルと 0.1 ms ずれることがある
-    $subtitle = @((ConvertTo-LocalTimeText $Model.TraceStart), ((Format-XRayMsText $total) + ' ms'), $overall, $rootText) | Where-Object { $_ }
+    $subtitle = @((ConvertTo-LocalTimeText $Model.TraceStart), $durationText, $overall, $rootText) | Where-Object { $_ }
     $c = Get-XRayCell $Ws 3 1
     $c.NumberFormat = '@'
     $c.Value2 = [string](ConvertTo-CellText ($subtitle -join '   ·   ') -SingleLine)
@@ -368,7 +374,7 @@ function Write-TraceSheet {
     $summary.Add(@($null, 'ソースファイル', (ConvertTo-CellText $Model.SourceName -SingleLine)))
     $summary.Add(@($null, '開始時刻 (ローカル)', (ConvertTo-LocalTimeText $Model.TraceStart)))
     $summary.Add(@($null, '開始時刻 (UTC)', (ConvertTo-LocalTimeText $Model.TraceStart -Utc)))
-    $summary.Add(@($null, '所要時間 (セグメントから算出)', ((Format-XRayMsText $total) + ' ms')))
+    $summary.Add(@($null, '所要時間 (セグメントから算出)', $durationText))
     $summary.Add(@($null, '所要時間 (JSON の Duration)', $jsonDur))
     $statusRowOffset = $summary.Count
     $summary.Add(@($null, 'ステータス', $overall))
@@ -496,7 +502,7 @@ function Write-TraceSheet {
     $tlRows = [System.Collections.Generic.List[object]]::new()
     $comp = Get-XRayCompositeCodes $Model $NB
     $cline = [System.Collections.Generic.List[object]]::new()
-    foreach ($x in @($null, '全体 (各時点で最も時間を占めた処理)', $null, $null, $null, 0.0, [math]::Round($total, 3), $null)) { $cline.Add($x) }
+    foreach ($x in @($null, '全体 (各時点で最も時間を占めた処理)', $null, $null, $null, 0.0, $measuredMs, $null)) { $cline.Add($x) }
     for ($b = 0; $b -lt $NB; $b++) { if ($comp[$b] -gt 0) { $cline.Add($comp[$b]) } else { $cline.Add($null) } }
     $tlRows.Add($cline.ToArray())
     foreach ($n in $nodes) { $tlRows.Add((Get-XRayTimelineRow $n $Model $NB)) }
@@ -638,7 +644,7 @@ function Write-TraceSheet {
         if ($s.Count -eq 0 -or $s.SelfCount -gt 0) { $indexSelfMs[$category] = [math]::Round($s.SelfMs, 3) }
     }
     return [pscustomobject]@{
-        TraceId = $Model.TraceId; Start = (ConvertTo-LocalTimeText $Model.TraceStart); TotalMs = [math]::Round($total, 3)
+        TraceId = $Model.TraceId; Start = (ConvertTo-LocalTimeText $Model.TraceStart); TotalMs = $measuredMs
         Segments = $segCount; Subsegments = $subCount; Faults = $faults; Errors = $errors; Throttles = $throttles
         Status = $overall; RootUrl = $(if ($null -ne $rootNode) { ConvertTo-CellText $rootNode.Resource -SingleLine } else { '' })
         AppMs = $indexSelfMs['App']; DbQueryMs = $indexSelfMs['DbQuery']; DbBorrowMs = $indexSelfMs['DbBorrow']

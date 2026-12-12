@@ -1,4 +1,4 @@
 # cmd.exe can misparse LF-only batch files, so keep *.bat as CRLF bytes in the repo
 # (no conversion on checkout, git archive or the GitHub ZIP download).
-*.bat -text
+*.bat -text whitespace=cr-at-eol
 *.xlsx binary

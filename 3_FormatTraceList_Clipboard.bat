@@ -7,7 +7,11 @@ rem PSModulePath is cleared because a PowerShell 7 window passes its own module 
 rem Windows PowerShell 5.1 cannot load some of its own commands (Import-PowerShellDataFile, Get-FileHash).
 cd /d "%~dp0"
 set "PSModulePath="
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Format-TraceList.ps1" -Clipboard
+rem Prefer an installed PowerShell 7 for Excel COM. Windows PowerShell 5.1 remains the default on stock Windows.
+set "XRAY_PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if exist "%LOCALAPPDATA%\Microsoft\WindowsApps\pwsh.exe" set "XRAY_PS=%LOCALAPPDATA%\Microsoft\WindowsApps\pwsh.exe"
+if exist "%ProgramFiles%\PowerShell\7\pwsh.exe" set "XRAY_PS=%ProgramFiles%\PowerShell\7\pwsh.exe"
+"%XRAY_PS%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Format-TraceList.ps1" -Clipboard
 set "XRAY_RC=%ERRORLEVEL%"
 echo.
 pause

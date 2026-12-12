@@ -229,6 +229,23 @@ function Get-XRayQuerySignature {
     return ''
 }
 
+function Test-XRaySlowBorrow {
+    param($Node, [double]$ThresholdMs)
+    if ($null -eq $Node.DurationMs) { return $false }
+    # エポック秒同士を double で引くと 50ms が 49.999952ms になる場合がある。
+    # しきい値付近では元の十進表記で比較する。表示用の丸めでは直前の値も該当してしまう。
+    if ([math]::Abs($Node.DurationMs - $ThresholdMs) -lt 0.001) {
+        $style = [Globalization.NumberStyles]::Float
+        $inv = [Globalization.CultureInfo]::InvariantCulture
+        $start = [decimal]0; $end = [decimal]0
+        if ([decimal]::TryParse([string]$Node.Doc['start_time'], $style, $inv, [ref]$start) -and
+            [decimal]::TryParse([string]$Node.Doc['end_time'], $style, $inv, [ref]$end)) {
+            return [double](($end - $start) * [decimal]1000) -ge $ThresholdMs
+        }
+    }
+    return $Node.DurationMs -ge $ThresholdMs
+}
+
 function Invoke-XRayTraceAnalysis {
     # モデルの各ノードに Category / CategoryCode / SelfMs / SelfIntervals / DurationMs / Note を付け、
     # 分類別の集計と DB 接続イベント一覧を Model.Analysis に格納する。
@@ -363,7 +380,7 @@ function Invoke-XRayTraceAnalysis {
         } elseif ($n.Category -eq 'DbBorrow') {
             if ($connectBelow[$i]) {
                 $notes.Add('借り受け中に初期接続が発生 (スパンからの推定)')
-            } elseif ($null -ne $n.DurationMs -and $n.DurationMs -ge $SlowBorrowMs) {
+            } elseif (Test-XRaySlowBorrow $n $SlowBorrowMs) {
                 $notes.Add(('借り受けが {0}ms 以上 (推定: 物理接続の新規作成 または プールの空き待ち)' -f $SlowBorrowMs))
                 $n.SlowBorrow = $true
             }

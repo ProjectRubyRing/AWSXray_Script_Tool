@@ -38,7 +38,12 @@ $tmp = Join-Path $outDir ('.xray-' + [guid]::NewGuid().ToString('N') + '.tmp')
 try {
     [IO.File]::WriteAllText($tmp, $sb.ToString(), (New-Object System.Text.UTF8Encoding $false))
     if ($Force -and [IO.File]::Exists($OutputPath)) {
-        [IO.File]::Replace($tmp, $OutputPath, [System.Management.Automation.Language.NullString]::Value)
+        $replace = Join-Path $PSScriptRoot 'Replace-XRayFile.ps1'
+        if (Test-Path -LiteralPath $replace -PathType Leaf) {
+            & $replace -TempPath $tmp -OutputPath $OutputPath
+        } else {
+            [IO.File]::Replace($tmp, $OutputPath, [System.Management.Automation.Language.NullString]::Value)
+        }
     } else { [IO.File]::Move($tmp, $OutputPath) }
 } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
 Write-Host ("作成しました: {0}" -f $OutputPath) -ForegroundColor Green

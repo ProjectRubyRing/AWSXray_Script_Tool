@@ -41,6 +41,7 @@ function Get-SheetLinks {
     # シートのリンク一覧: r, c, address (URL), sub (ブック内のリンク先。'#' の後ろ), text (表示名)
     param($Sheet)
     foreach ($cell in $Sheet.cells) {
+        if (-not $cell.isFormula) { continue }
         $m = [regex]::Match([string]$cell.v, $script:LinkFormulaRegex)
         if (-not $m.Success) { continue }
         $loc = $m.Groups[1].Value.Replace('""', '"')
@@ -96,6 +97,12 @@ It '壊れた Segment.Document の位置と理由をエラーに残す' {
     Assert-True ($t[0].Error.Length -gt 'Segments[1] の解析に失敗しました: '.Length) 'has inner reason'
     $t2 = Get-TraceObjects (ConvertFrom-JsonText '{"Segments":[{"Document":{"name":"noid"}}]}')
     Assert-True ($t2[0].Error -like '*id がありません*') ("error: " + $t2[0].Error)
+}
+It 'Segment の外側と Document の ID が違う場合はそのトレースだけを拒否する' {
+    $ts = Get-TraceObjects (ConvertFrom-JsonText '{"Traces":[{"Id":"bad","Segments":[{"Id":"a","Document":{"id":"b"}}]},{"Id":"good","Segments":[{"Id":"c","Document":{"id":"c"}}]}]}')
+    Assert-True ($ts[0].Error -like '*不一致*') 'mismatched segment'
+    Assert-Equal 0 $ts[0].Docs.Count
+    Assert-Equal 1 $ts[1].Docs.Count
 }
 It '埋め込みサブセグメントの親IDを補う' {
     $m = Get-Model ([IO.File]::ReadAllText((Join-Root 'samples\sample_trace_ok_object_doc.json')))
@@ -166,6 +173,20 @@ It '復元した階層と表示上の親IDが一致し、孤立・循環を注�
     Assert-True ((Get-Node $m 'embedded').Note -like '*不一致*') 'mismatch'
     Assert-True ((Get-Node $m 'orphan').Note -like '*存在しない*') 'orphan'
     Assert-True ((Get-Node $m 'cycle').Note -like '*循環*') 'cycle'
+}
+It '独立ドキュメントの長い親子関係は途中の埋め込みノードを含めて循環を切る' {
+    $docs = foreach ($i in 0..799) {
+        $parent = if ($i -eq 0) { 'n799' } elseif ($i -eq 1) { 'embedded' } else { 'n' + ($i - 1) }
+        @{ id = "n$i"; parent_id = $parent }
+    }
+    $docs[0].subsegments = @(@{ id = 'embedded' })
+    $m = New-XRayTraceModel ([pscustomobject]@{ Docs = $docs; TraceId = 'chain' })
+    Assert-Equal 801 $m.Nodes.Count
+    Assert-Equal 1 $m.Roots.Count
+    Assert-Equal 'n799' $m.Roots[0].Id 'same edge is cut as in input order'
+    Assert-True ($m.Roots[0].HierarchyNote -like '*循環*') 'cycle'
+    Assert-Equal 800 $m.Nodes[800].Depth
+    Assert-Equal 'n798' $m.Nodes[800].Id
 }
 It '未完了の子が重なる場合は親の自己時間を欠測にする' {
     $m = Get-Model '{"id":"a","start_time":1000,"end_time":1001,"subsegments":[{"id":"pending","start_time":1000.2,"in_progress":true},{"id":"measured","start_time":1000.5,"end_time":1000.7}]}'
@@ -286,6 +307,7 @@ It '詳細ブックのコンソールリンクは完全なトレース ID のと
         Assert-Equal 1 $console.Count 'detail console link'
         Assert-Equal 'https://ap-northeast-1.console.aws.amazon.com/cloudwatch/home?region=ap-northeast-1#xray:traces/1-675714fb-3a1b2c3d4e5f60718293a4b5' $console[0].address 'console url'
         Assert-Equal $null (Get-XRayConsoleTraceUrl 'ap-northeast-1' '1-pending') 'invalid id has no url'
+        Assert-Equal $null (Get-XRayConsoleTraceUrl 'bad/path' $m.TraceId) 'invalid region has no url'
     } finally { Remove-Item -LiteralPath $linkDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 It 'DB の子でも明示的 HTTP 呼び出しは Remote として扱う' {
@@ -319,6 +341,12 @@ It 'Apache Commons DBCP の借り受けと Lambda サービスの初期化を識
     $m = Get-Model '{"id":"s","origin":"AWS::Lambda","start_time":1,"subsegments":[{"id":"init","name":"Initialization"},{"id":"pool","name":"org.apache.commons.dbcp2.BasicDataSource.getConnection"}]}'
     Assert-Equal 'Init' (Get-Node $m 'init').Category
     Assert-Equal 'DbBorrow' (Get-Node $m 'pool').Category
+}
+It 'エポック秒で記録された借り受けをしきい値ちょうどと直前で区別する' {
+    $m = Get-Model '{"id":"r","start_time":1765281100,"end_time":1765281101,"subsegments":[{"id":"at","name":"HikariDataSource.getConnection","start_time":1765281100,"end_time":1765281100.05},{"id":"before","name":"HikariDataSource.getConnection","start_time":1765281100,"end_time":1765281100.0499999}]}'
+    Assert-True (Get-Node $m 'at').SlowBorrow '50ms'
+    Assert-True (-not (Get-Node $m 'before').SlowBorrow) 'below 50ms'
+    Assert-Equal 1 $m.Analysis.SlowBorrows
 }
 It '同一モデルを再解析した際に SlowBorrow が残らない' {
     $m = Get-Model (New-Doc @(@{ id = 'borrow'; name = 'HikariDataSource.getConnection'; start_time = 1000.1; end_time = 1000.2 }))
@@ -503,6 +531,17 @@ It 'シート名: 予約名 History と 31 文字超と制御文字を回避' {
     Assert-Equal 'History_' (ConvertTo-SafeSheetName -Name 'history' -Used $used) 'history'
     Assert-Equal 31 (ConvertTo-SafeSheetName -Name ('x' * 40) -Used $used).Length 'len'
     Assert-Equal 'a_b' (ConvertTo-SafeSheetName -Name ("a`nb") -Used $used) 'ctrl char'
+}
+It 'セルと重複したシート名を短縮してもサロゲートペアを分断しない' {
+    $emoji = [char]::ConvertFromUtf32(0x1f600)
+    $used = [System.Collections.Generic.HashSet[string]]::new()
+    $base = 'a' * 30
+    Assert-Equal $base (ConvertTo-SafeSheetName ($base + $emoji) $used)
+    $short = 'b' * 28
+    [void](ConvertTo-SafeSheetName ($short + $emoji) $used)
+    Assert-Equal ($short + '_2') (ConvertTo-SafeSheetName ($short + $emoji) $used)
+    $text = 'x' * 31999
+    Assert-True ((ConvertTo-CellText ($text + $emoji)) -ceq ($text + '...(truncated)')) 'valid text'
 }
 It '詳細属性はキー昇順に展開され、SingleLine 指定で改行がスペースになる' {
     $m = Get-Model (New-Doc @(@{ id = 's1'; name = "q`n1"; start_time = 1000.1; end_time = 1000.2; annotations = @{ z = 1; a = 2 } }))
@@ -691,6 +730,24 @@ It '離れた範囲を 255 文字以内の複数範囲の番地にまとめ、�
 $outDir = Join-Path ([IO.Path]::GetTempPath()) ('xray_test_' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $outDir | Out-Null
 try {
+    It 'Index の外部入力は = や HYPERLINK で始まっても文字列として書く' {
+        $models = New-Object System.Collections.Generic.List[object]
+        foreach ($id in @('=1+1', '=HYPERLINK("https://example.com","text")')) {
+            $m = Get-Model '{"id":"root","start_time":1,"end_time":1}'
+            $m.TraceId = $id
+            $models.Add([pscustomobject]@{ SheetBase = 'literal'; Model = $m })
+        }
+        $path = Join-Path $outDir 'literal.json'
+        [void](Export-XRayTraceWorkbook -Excel (New-Object XRayMock.Application) -Models $models -OutputPath $path -Region 'ap-northeast-1' -Buckets 10 *>&1)
+        $idx = ([IO.File]::ReadAllText($path) | ConvertFrom-Json).sheets[0]
+        foreach ($row in 6, 7) {
+            $idCell = $idx.cells | Where-Object { $_.r -eq $row -and $_.c -eq 3 }
+            Assert-Equal $models[$row-6].Model.TraceId $idCell.v 'literal preserved'
+            Assert-True (-not $idCell.isFormula) 'untrusted input'
+            Assert-True ($idx.cells | Where-Object { $_.r -eq $row -and $_.c -eq 2 }).isFormula 'generated sheet link'
+            Assert-Equal 0 ($idx.cells | Where-Object { $_.r -eq $row -and $_.c -eq 5 }).v 'measured zero'
+        }
+    }
     It 'Pending のみのトレースをエラーなく出力でき、ステータス色が正しく設定される' {
         $m = Get-Model '{"Id":"1-pending","Segments":[{"Document":{"id":"p1","name":"pending-svc","start_time":1000.0,"in_progress":true}}]}'
         $models = New-Object System.Collections.Generic.List[object]
@@ -700,6 +757,8 @@ try {
         $ws = $wb.Worksheets.Item('pending')
         $theme = Get-XRayTheme
         Assert-Equal $theme.StatusFill['Pending'] $ws.Tab.ColorValue 'pending tab color'
+        Assert-Equal $null $wb.Worksheets.Item('Index').Cells.Item(6, 5).Value2 'unknown total'
+        Assert-Equal '算出不可' $ws.Cells.Item(9, 3).Value2 'duration not zero'
         Assert-True ($null -eq $wb.Worksheets.Item('Index').Cells.Item(6, 7).Value2) 'missing App self time in Index'
         $data = [IO.File]::ReadAllText((Join-Path $outDir 'pending.json')) | ConvertFrom-Json
         $detail = $data.sheets[1]
@@ -875,6 +934,38 @@ try {
         Assert-Equal 3 $links[1].r 'link row resolved abbreviated'
         Assert-True ($links[1].address.EndsWith('/1-675714fb-3a1b2c3d4e5f60718293a4b5')) ('resolved link: ' + $links[1].address)
     }
+    It '省略記号・大文字小文字・省略の位置が異なっても一意の候補だけをリンクする' {
+        $tool = (New-Item -ItemType Directory -Path (Join-Path $outDir 'id-positions')).FullName
+        Copy-Item -LiteralPath (Join-Root 'scripts') -Destination $tool -Recurse
+        $csv = Join-Path $tool 'short.csv'
+        $out = Join-Path $tool 'short.json'
+        $id1 = '1-12345678-0000000000000000abcdefab'
+        $id2 = '1-abcdefab-1111111111111111abcdefab'
+        [IO.File]::WriteAllLines($csv, @('Trace ID,Status', "$id1,OK", "$id2,OK",
+            '1-12345678...,OK', '1-ABCDEFAB⋯EFAB,OK', '…abcdefab,OK', '...0ABCDEFAB,OK', '…0abcdefab,OK'))
+        & (Join-Path $tool 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } *>&1 | Out-Null
+        Assert-Equal 0 $LASTEXITCODE
+        $sheet = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0]
+        $links = @(Get-SheetLinks $sheet | Sort-Object r)
+        Assert-Equal '2,3,4,5,7,8' ($links.r -join ',')
+        Assert-True ($links[2].address.EndsWith($id1)) 'prefix'
+        Assert-True ($links[3].address.EndsWith($id2)) 'middle ellipsis'
+        Assert-True ($links[4].address.EndsWith($id1) -and $links[5].address.EndsWith($id1)) 'suffix'
+        Assert-True (($sheet.cells | Where-Object { $_.r -eq 6 -and $_.c -eq 14 }).v -like '*候補が 2 件*') 'ambiguous'
+    }
+    It '一覧の一部のファイルに有効なデータがない場合は警告し、正常分を返す' {
+        $bad = Join-Path $outDir 'no-records.txt'
+        foreach ($body in @('unrecognized', 'Trace ID,Status')) {
+            [IO.File]::WriteAllText($bad, $body)
+            $out = Join-Path $outDir ($body + '.json')
+            $files = @($bad, (Join-Root 'samples\sample_tracelist_tab.txt'))
+            $log = & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $files -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } *>&1 | Out-String
+            Assert-Equal 3 $LASTEXITCODE 'partial result'
+            Assert-True ($log.Contains('no-records.txt') -and $log.Contains('有効な行がありません')) 'missing records warning'
+            $sheet = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0]
+            Assert-Equal 4 @(Get-SheetLinks $sheet).Count 'valid file'
+        }
+    }
     It 'Format-TraceList.ps1 をサンプルで最後まで実行できる' {
         $out = Join-Path $outDir 'list.json'
         & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Root 'samples') -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } | Out-Null
@@ -1031,6 +1122,21 @@ try {
         Assert-True $threw 'existing path rejected'
         Assert-Equal 'keep' ([IO.File]::ReadAllText($out))
     }
+    It '書き込みロック中の既存レポートは Force でも保持し、別名で保存する' {
+        $out = Join-Path $outDir 'locked.xlsx'
+        [IO.File]::WriteAllText($out, 'keep')
+        $handle = [IO.File]::OpenRead($out)
+        try {
+            $alt = Write-XRayReportFile -OutputPath $out -Force -ExcelFactory { New-Object XRayMock.Application } -WriteWorkbook {
+                param($xl, $savePath)
+                [IO.File]::WriteAllText($savePath, 'new')
+                return $xl.Workbooks.Add()
+            }
+            Assert-True ($out -ne $alt) 'alternate'
+            Assert-Equal 'new' ([IO.File]::ReadAllText($alt))
+        } finally { $handle.Dispose() }
+        Assert-Equal 'keep' ([IO.File]::ReadAllText($out))
+    }
     It '解析開始後に同名レポートができても上書きせず、作成した結果は別名で残す' {
         $out = Join-Path $outDir 'competing.xlsx'
         $warn = $null
@@ -1127,6 +1233,18 @@ try {
         $bak = @(Get-ChildItem -LiteralPath $outDir -Filter 'restored.xlsx.*.bak')
         Assert-Equal 1 $bak.Count
         Assert-Equal 'backup content' ([IO.File]::ReadAllText($bak[0].FullName))
+    }
+    It 'Base64 と復元の Force は置換後も同じアクセス権を保ち、バックアップを残さない' {
+        $base64 = Join-Path $outDir 'force.b64.txt'
+        $out = Join-Path $outDir 'force-guide.xlsx'
+        [IO.File]::WriteAllText($base64, 'old')
+        [IO.File]::WriteAllText($out, 'old')
+        if ($env:OS -eq 'Windows_NT') { $before = (Get-Acl -LiteralPath $out).Sddl }
+        & (Join-Root 'scripts\Encode-XlsxToBase64.ps1') -OutputPath $base64 -Force *>&1 | Out-Null
+        & (Join-Root 'scripts\Restore-XlsxFromBase64.ps1') -InputPath $base64 -OutputPath $out -Force *>&1 | Out-Null
+        Assert-Equal (Get-FileHash -LiteralPath (Join-Root 'XRay_Guide.xlsx')).Hash (Get-FileHash -LiteralPath $out).Hash
+        if ($env:OS -eq 'Windows_NT') { Assert-Equal $before (Get-Acl -LiteralPath $out).Sddl }
+        Assert-Equal 0 @(Get-ChildItem $outDir -Filter 'force-guide.xlsx.*.bak').Count
     }
     It '新規復元・同一内容の再実行・破損データ拒否・相対パスでの往復を検証する' {
         $restore = Join-Root 'scripts\Restore-XlsxFromBase64.ps1'
@@ -1241,6 +1359,34 @@ try {
         $log = & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $dir -OutputPath (Join-Path $outDir 'list-as-raw.json') -ExcelFactory { New-Object XRayMock.Application } 6>&1 | ForEach-Object { "$_" }
         Assert-Equal 2 $LASTEXITCODE 'nothing to convert'
         Assert-True (@($log | Where-Object { $_ -like '*トレース一覧のようです*3_FormatTraceList.bat*' }).Count -eq 1) 'guidance for a trace list'
+    }
+    It 'Raw data を入力フォルダに保存せずクリップボードだけから Excel に変換する' {
+        $tool = (New-Item -ItemType Directory -Path (Join-Path $outDir 'clipboard-only')).FullName
+        Copy-Item -LiteralPath (Join-Root 'scripts') -Destination $tool -Recurse
+        $convert = Join-Path $tool 'scripts\ConvertTo-XRayExcel.ps1'
+        $out = Join-Path $tool 'report.json'
+        $clip = 'Raw data [JSON] ' + [IO.File]::ReadAllText((Join-Root 'samples\sample_trace_fault.json')) + ' Copied!'
+        function Get-Clipboard { param([switch]$Raw) $clip }
+        & $convert -Clipboard -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } *>&1 | Out-Null
+        Assert-Equal 0 $LASTEXITCODE
+        $report = [IO.File]::ReadAllText($out) | ConvertFrom-Json
+        Assert-Equal 2 $report.sheets.Count
+        Assert-Equal '3a1b2c3d4e5f60718293a4b5' $report.sheets[1].name
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $tool 'input'))) 'no saved clipboard'
+        $bad = Join-Path $tool 'bad.json'
+        $message = ''
+        try { & $convert -Clipboard -Path $tool -OutputPath $bad -ExcelFactory { throw 'unexpected Excel' } }
+        catch { $message = $_.Exception.Message }
+        Assert-True ($message -like '*同時に指定できません*') 'ambiguous input rejected'
+        foreach ($clip in @('Raw data [JSON] [{"id":"broken","start_time":1}', 'unrelated text', '')) {
+            & $convert -Clipboard -OutputPath $bad -ExcelFactory { throw 'should not start Excel' } *>&1 | Out-Null
+            Assert-Equal 2 $LASTEXITCODE
+            Assert-True (-not (Test-Path -LiteralPath $bad)) 'no partial workbook'
+        }
+        $clip = '{"Traces":[{"Id":"a","Segments":[{"Document":{"id":"s"}}]},{"Id":"b","Segments":[]}]}'
+        & $convert -Clipboard -OutputPath $bad -ExcelFactory { New-Object XRayMock.Application } *>&1 | Out-Null
+        Assert-Equal 3 $LASTEXITCODE
+        Assert-Equal 2 ([IO.File]::ReadAllText($bad) | ConvertFrom-Json).sheets.Count
     }
     It 'CSV をクリップボードから直接または保存経由で取り込み、引用符付き URL と数値列を保持する' {
         $id = '1-67571503-00112233445566778899aabe'

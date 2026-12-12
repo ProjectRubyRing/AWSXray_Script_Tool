@@ -11,7 +11,7 @@ AWS CLI / AWS SDK が使えず、**AWSマネジメントコンソールの閲覧
 - **動作環境**: Windows 11 / Windows PowerShell 5.1（標準搭載）/ Microsoft Excel（デスクトップ版）
   - PowerShell 7 でも動作します（JSON の読み込みは System.Text.Json に自動で切り替わり、日時らしい文字列も書かれたまま読みます）
 - **実行ポリシーの考慮不要**: 各 `.bat` ファイルが `-ExecutionPolicy Bypass` をそのプロセス限りで指定して PowerShell を起動するため、PC のシステム設定変更や署名対応は不要です
-- `.bat` はエクスプローラーからのダブルクリック・ドラッグ＆ドロップのほか、コマンドプロンプトや PowerShell 7 のウィンドウから実行しても動きます（PowerShell 7 のモジュールの設定を引き継がないようにして Windows PowerShell 5.1 を起動します）
+- Excel 変換用の 2 番・3 番の BAT は、インストール済みの PowerShell 7（Program Files 配下の標準パス、次に Microsoft Store 版の実行エイリアス）を優先します。見つからない場合と、1 番・4 番の BAT では Windows PowerShell 5.1 を使います。どの BAT も親ウィンドウのモジュールパスを引き継ぎません。
 
 ---
 
@@ -28,6 +28,7 @@ AWSXray_Script_Tool/
 │
 ├── 1_SaveRawJsonFromClipboard.bat     # [起動用] コピーするだけで Raw data JSON / トレース一覧を自動保存（起動したままにする）
 ├── 2_ConvertJsonToExcel.bat           # [起動用] input\json\*.json を Excel に変換（1トレース=1シート）。ファイルのドロップも可
+├── 2_ConvertJsonToExcel_Clipboard.bat # [起動用] コピー中の Raw data だけを直接 Excel 化
 ├── 3_FormatTraceList.bat              # [起動用] input\tracelist\ のトレース一覧テキストを Excel 化。ファイルのドロップも可
 ├── 3_FormatTraceList_Clipboard.bat    # [起動用] クリップボードのトレース一覧を直接 Excel 化
 ├── 4_RestoreExcelFromBase64.bat       # [起動用] Base64テキストから XRay_Guide.xlsx を復元
@@ -39,6 +40,7 @@ AWSXray_Script_Tool/
 ├── samples/                           # 動作確認用サンプルデータ（JSON / トレース一覧テキスト）
 │   └── sample_trace_java_db_synthetic.json  # 合成サンプル: Java + DB プール借り受け・初期接続の表示確認用（実在のトレースではない）
 ├── docs/
+│   ├── Implementation_Review.md       # 処理の流れ・修正理由・検証結果
 │   └── XRay_Filter_Expressions.md     # X-Ray コンソール用 フィルタ式リファレンス
 └── scripts/                           # PowerShell スクリプト本体（直接起動せず .bat から使用）
     ├── XRayCommon.ps1                 # 共通関数（JSON 読み込み・トレースのモデル化・Excel 共通・テーマ）
@@ -48,6 +50,7 @@ AWSXray_Script_Tool/
     ├── ConvertTo-XRayExcel.ps1
     ├── Format-TraceList.ps1
     ├── Build-GuideWorkbook.ps1
+    ├── Replace-XRayFile.ps1           # 作業ファイルと既存ファイルの置換
     ├── Encode-XlsxToBase64.ps1
     └── Restore-XlsxFromBase64.ps1
 tests/                                 # 自動テスト（Excel 不要。模擬 Excel で出力内容を検証）
@@ -60,7 +63,18 @@ tests/                                 # 自動テスト（Excel 不要。模擬
 
 ## 基本の調査フロー（全体像）
 
-トレース ID が既に分かっている場合は、コンソールの「トレース」の検索欄に ID を入力して詳細を開き、手順 3 から始められます。1 件だけ調べるときは一覧用 Excel を作る手間が省けます。[AWS 公式のトレース表示手順](https://docs.aws.amazon.com/xray/latest/devguide/xray-console-traces.html)
+トレース ID が既に分かっている場合は、コンソールの「トレース」の検索欄に ID を入力して詳細を開けます。1 件だけ調べるときは一覧用 Excel を作る手間が省けます。[AWS 公式のトレース表示手順](https://docs.aws.amazon.com/xray/latest/devguide/xray-console-traces.html)
+
+### 今開いているトレースだけ調べる
+
+1. トレース詳細の「Raw data（未加工データ）」で JSON 全体をコピーします。
+2. **`2_ConvertJsonToExcel_Clipboard.bat`** をダブルクリックします。現在のコピーだけを読み、`output\` に詳細ブックを作ります。以前の調査ファイルは混ざりません。
+
+この操作では `input\json\` に JSON を保存しません。自動保存用の 1 番の BAT を起動している場合は、そちらが別途保存します。保存したくない場合はコピーの前に 1 番を `q` で終了してください。Excel には URL・SQL などが残り得ます。
+
+PowerShell からは `pwsh -NoProfile -File .\scripts\ConvertTo-XRayExcel.ps1 -Clipboard` でも実行できます。`-NoDetails` や `-NoOpen` との併用も可能です。`-Path` や `-InputDir` とは併用できません。
+
+### 複数のトレースや一覧を集めて調べる
 
 **最初に `1_SaveRawJsonFromClipboard.bat` を起動して、ウィンドウを開いたままにしておきます。** 以降はブラウザでコピー（`Ctrl+C`）するだけで、内容を判定して保存します（この画面に戻って Enter を押す必要はありません）。
 
@@ -86,7 +100,7 @@ tests/                                 # 自動テスト（Excel 不要。模擬
    `2_ConvertJsonToExcel.bat` をダブルクリックします。`input\json\` 内の `.json` / `.txt` が読み込まれ、`output\XRay_Trace_YYYYMMDD_HHMMSS_mmm.xlsx` が作成されて Excel で開きます。同じ内容のファイルは 1 回だけ変換します。  
    特定のファイルだけを変換したいときは、JSON ファイル（またはフォルダ）を `2_ConvertJsonToExcel.bat` のアイコンに**ドラッグ＆ドロップ**します（一覧も同様に `3_FormatTraceList.bat` へドロップできます）。
 
-> `input\json\` と `input\tracelist\` のファイルは実行のたびにすべて読み込まれます。調査対象が変わったら、古いファイルを別のフォルダへ移すか削除してください。  
+> ファイル指定なしで通常の変換用 BAT を実行すると、対応する入力フォルダの全ファイルが対象です。調査対象を限定したい場合は、対象ファイルを BAT にドロップするか、直接変換用の `_Clipboard.bat` を使用してください。
 > 作成したブックを自動で開かないようにするには、`config.psd1` の `OpenOutput` を `$false` にします。
 
 ---
@@ -115,6 +129,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\ConvertTo-XRay
 ### 1. Raw data JSON → Excel 変換（`2_ConvertJsonToExcel.bat`）
 
 各トレースを別のワークシートに出力し、先頭に全体の `Index` シートを作成します。
+開始・終了がそろった有効な区間が 1 つもない場合、セグメントから算出する所要時間はサマリで「算出不可」、Index とタイムラインの全体行で空欄になります。開始と終了が同時刻の実測値は 0 ms です。JSON の Duration は別に表示します。
 シート名は JSON のファイル名です。1_ で保存したファイル（`<トレースID>.json`）は、トレース ID の末尾 24 桁をシート名にします（シート名は 31 文字までのため、以前は ID の末尾が切れていました。コンソールの一覧で ID が省略表示されるときに見える末尾と同じ部分で探せます）。完全な ID は各シートの 2 行目と Index にあります。Index のトレース ID は、完全な ID のときコンソールの該当トレースへのリンクです。
 配色はモノトーン（黒・グレー・白）が基調で、色は「処理の分類」と「異常ステータス」にだけ使います。
 
@@ -248,7 +263,7 @@ powershell -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
 
 - **「Excelを起動できませんでした」と表示される**  
   本ツールは Excel の COM オートメーション（`Excel.Application`）を使用します。Windows 版のデスクトップ Microsoft Excel がインストールされている必要があります（Web 版 Excel のみの環境では動作しません）。
-  Excel を手動で開けて、PowerShell 7 が既に利用できる PC では、ツールのフォルダで `pwsh -NoProfile -File .\scripts\ConvertTo-XRayExcel.ps1` を実行できます。一覧は `pwsh -NoProfile -File .\scripts\Format-TraceList.ps1 -Clipboard` で開いているコンソールからのコピーを取り込みます。
+  まず Excel を手動で開けるか確認してください。2 番・3 番の BAT は標準の場所に PowerShell 7 があれば自動で使います。別の場所にインストールしていて `pwsh` が使える場合は、ツールのフォルダで `pwsh -NoProfile -File .\scripts\ConvertTo-XRayExcel.ps1 -Clipboard` を実行すると、コピーした Raw data を直接変換できます。一覧のコピーには `pwsh -NoProfile -File .\scripts\Format-TraceList.ps1 -Clipboard` を使います。
 - **ドラッグ＆ドロップしたファイルが見つからないと表示される**  
   フォルダ名やファイル名に `&` `^` `%` などの記号が入っていると、Windows のコマンドプロンプトが引数を正しく渡せない場合があります。名前を変えるか、`input\json\` / `input\tracelist\` に置いてダブルクリックで実行してください。
 - **1_SaveRawJsonFromClipboard.bat がコピーを取り込まない**  
@@ -265,7 +280,9 @@ powershell -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
 
 ### 入力品質と安全性
 
-- 同一トレース内にセグメント ID の重複やトレース ID の不整合がある場合、誤集計を避けるためそのトレースを拒否します。重複が正当な更新であっても自動マージしません。複数トレースの一部だけ失敗した場合は終了コード 3 です。
+- 同一トレース内にセグメント ID の重複、`Segment.Id` と `Document.id` の不一致、トレース ID の不整合がある場合、誤集計を避けるためそのトレースを拒否します。重複が正当な更新であっても自動マージしません。複数トレースの一部だけ失敗した場合は終了コード 3 です。
+- 複数の一覧ファイルのうち、見出しだけのファイルや、トレース ID を持つ行がないファイルがあれば、ファイル名を警告し、正常分を出力して終了コード 3 を返します。全入力を通して有効な行がなければ終了コード 2 です。
+- Excel のリンク列ではツールが生成したリンクだけを数式として扱います。入力から読み込んだ `=` で始まる ID も文字列として保持します。
 - 一覧の CSV/見出し付き TSV の不正な数値・列数・ID は警告し、無効値を欠測または行除外とした部分出力は終了コード 3 を返します。集計の `応答時間有効件数` は平均・P95・最大の母数です。`< 1 ms` などは上限値で近似し、その他列に元の表記を残します。見出しなしの入力は推定であり、曖昧な値には見出し付き TSV/CSV を推奨します。
 - Base64 エンコードで既存ファイルを置換するときは `-Force` が必要です。入力と出力の同一パスは禁止します。
 - `input/` と `output/` は Git の管理対象から除外しています。URL・SQL・IP・例外情報等の機密性を確認し、実データをリポジトリへコミットしないでください。除外設定は既に追跡されているファイルには適用されません。

@@ -4,6 +4,7 @@
 .DESCRIPTION
   input\json フォルダ内の *.json (メモ帳で保存した *.txt も可) を読み込み、トレースごとに 1 シートを出力する。
   ファイルやフォルダを 2_ConvertJsonToExcel.bat にドラッグ＆ドロップすると、それだけを変換する (-Path)。
+  -Clipboard はクリップボードの Raw data だけを変換する。input\json を読み書きしない。
   同じ内容のファイルは 1 回だけ変換する。作成したブックは既定で Excel で開く (config.psd1 の OpenOutput / -NoOpen)。
   シート構成: サマリ / 処理時間の内訳 (自己時間) / DB 接続イベント / セグメント タイムライン / エラー・例外 / 詳細属性
   タイムラインは処理の分類 (Java処理 / DBクエリ / DB借り受け / DB初期接続 / 外部・AWS / 初期化) で色分けする。
@@ -14,6 +15,7 @@
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$InputDir,
+    [switch]$Clipboard,
     # 変換するファイルまたはフォルダ (ドラッグ＆ドロップ用。指定すると InputDir の代わりに使う)
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$Path,
     [string]$OutputPath,
@@ -33,8 +35,12 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'XRayTraceWorkbook.ps1')
 
 $inputWasExplicit = $PSBoundParameters.ContainsKey('InputDir')
+if ($Clipboard -and ($inputWasExplicit -or $PSBoundParameters.ContainsKey('Path'))) {
+    throw '-Clipboard と -InputDir または -Path は同時に指定できません。'
+}
 $root = Get-ToolRoot
 $cfg = Get-ToolConfig
+if (-not $script:RegionRx.IsMatch(([string]$cfg.Region).Trim())) { throw 'config.psd1 の Region に正しい AWS リージョン名を指定してください。' }
 if (-not $InputDir) { $InputDir = Join-Path (Join-Path $root 'input') 'json' }
 if (-not $OutputPath) { $OutputPath = Join-Path (Join-Path $root 'output') ('XRay_Trace_{0:yyyyMMdd_HHmmss_fff}.xlsx' -f (Get-Date)) }
 $OutputPath = Resolve-ToolPath $OutputPath
@@ -47,11 +53,14 @@ if ($SlowBorrowMs -lt 0) { $SlowBorrowMs = [double]$cfg.SlowBorrowMs }
 if ($SlowBorrowMs -lt 0) { $SlowBorrowMs = 0 }
 
 # ================================================================ main
-$files = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
+$files = [System.Collections.Generic.List[object]]::new()
 $inputLabel = $InputDir
 $failed = [System.Collections.Generic.List[string]]::new()
 $isJsonLike = { param($f) $f.Extension -in @('.json', '.txt') }
-if ($Path) {
+if ($Clipboard) {
+    $inputLabel = 'クリップボード'
+    $files.Add([pscustomobject]@{ Name = '(clipboard)' })
+} elseif ($Path) {
     # ドラッグ＆ドロップ / 明示指定: ファイルはそのまま、フォルダは直下の *.json / *.txt
     $inputLabel = ($Path -join ', ')
     foreach ($p in $Path) {
@@ -96,16 +105,25 @@ $seenTraceIds = @{}
 $sha = [System.Security.Cryptography.SHA256]::Create()
 foreach ($f in $files) {
     try {
-        # 同じ内容のファイル (同じ Raw data を二重に保存・コピーしたもの) は 1 回だけ変換する
-        $bytes = [IO.File]::ReadAllBytes($f.FullName)
-        $text = ConvertFrom-ToolTextBytes -Bytes $bytes -Path $f.FullName
-        # BOM の有無や UTF-16 / ANSI で保存し直しただけの同じ Raw data は 1 回だけ変換する
-        $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text)))
-        if ($seenHashes.ContainsKey($hash)) {
-            Write-Host ("  [スキップ] {0} : {1} と同じ内容" -f $f.Name, $seenHashes[$hash]) -ForegroundColor DarkGray
-            continue
+        if ($Clipboard) {
+            $clip = Get-Clipboard -Raw
+            if ((Get-ClipboardContentKind $clip) -eq 'tracelist') {
+                throw 'トレース一覧のようです。3_FormatTraceList_Clipboard.bat で整形してください。'
+            }
+            $text = Get-XRayClipboardJsonText $clip
+        } else {
+            $bytes = [IO.File]::ReadAllBytes($f.FullName)
+            $text = ConvertFrom-ToolTextBytes -Bytes $bytes -Path $f.FullName
+            # BOM の有無や UTF-16 / ANSI で保存し直しただけの同じ Raw data は 1 回だけ変換する
+            if ($files.Count -gt 1) {
+                $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text)))
+                if ($seenHashes.ContainsKey($hash)) {
+                    Write-Host ("  [スキップ] {0} : {1} と同じ内容" -f $f.Name, $seenHashes[$hash]) -ForegroundColor DarkGray
+                    continue
+                }
+                $seenHashes[$hash] = $f.Name
+            }
         }
-        $seenHashes[$hash] = $f.Name
         # よくある取り違え: トレース一覧 (input\tracelist 用) を Raw data として渡した。JSON の解析エラーではなく正しい手順を案内する
         if (-not $text.Contains('{') -and (Get-ClipboardContentKind $text) -eq 'tracelist') {
             $failed.Add($f.Name)
@@ -125,6 +143,9 @@ foreach ($f in $files) {
                 if ($t.Error) { throw $t.Error }
                 $m = New-XRayTraceModel -TraceInfo $t -SourceName $f.Name
                 if ($m.Nodes.Count -eq 0) { throw 'セグメントが含まれていません。' }
+                if ($Clipboard -and $script:IdFullRx.IsMatch([string]$m.TraceId)) {
+                    $name = Get-XRaySheetBaseName $m.TraceId
+                }
                 [void](Invoke-XRayTraceAnalysis -Model $m -SlowBorrowMs $SlowBorrowMs)
                 if ($m.TraceId -and $seenTraceIds.ContainsKey($m.TraceId)) {
                     # 内容が異なる同一トレース (処理中に取得した版と完了後の版など)。どちらも出力し、取り違えないよう知らせる

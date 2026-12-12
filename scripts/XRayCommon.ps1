@@ -216,6 +216,7 @@ $script:EllipsisChars = '(?:\.{3}|' + [string][char]0x2026 + '|' + [string][char
 $script:AbbrevIdRegex = '^(?:(?:' + $EllipsisChars + ')[0-9A-Za-z\-]+|[0-9A-Za-z\-]+(?:' + $EllipsisChars + ')|[0-9A-Za-z\-]+(?:' + $EllipsisChars + ')[0-9A-Za-z\-]+)$'
 # 性能: 一覧の行・セルごとに使うため、正規表現は一度だけ作る (-match と同じく大文字小文字を区別しない)
 $script:IdFullRx = [regex]::new('^' + $script:IdRegex + '$', 'IgnoreCase, CultureInvariant')
+$script:RegionRx = [regex]::new('^[a-z]{2}(?:-[a-z]+)+-[0-9]+\z', 'IgnoreCase, CultureInvariant')
 $script:AbbrevIdRx = [regex]::new($script:AbbrevIdRegex, 'IgnoreCase, CultureInvariant')
 $script:EllipsisRx = [regex]::new($script:EllipsisChars)
 $script:HexBodyRx = [regex]::new('^[a-f-]+$', 'IgnoreCase, CultureInvariant')
@@ -238,7 +239,7 @@ function Get-XRayConsoleTraceUrl {
     param([string]$Region, [string]$TraceId)
     if ([string]::IsNullOrWhiteSpace($Region) -or [string]::IsNullOrWhiteSpace($TraceId)) { return $null }
     $id = $TraceId.Trim()
-    if (-not $script:IdFullRx.IsMatch($id)) { return $null }
+    if (-not $script:IdFullRx.IsMatch($id) -or -not $script:RegionRx.IsMatch($Region.Trim())) { return $null }
     return ('https://{0}.console.aws.amazon.com/cloudwatch/home?region={0}#xray:traces/{1}' -f $Region.Trim(), $id.ToLowerInvariant())
 }
 
@@ -257,6 +258,16 @@ function Split-LineCells {
     $cells = $Line -split "`t"
     if ($cells.Count -eq 1 -and $Line -match '\S\s{2,}\S') { $cells = $Line -split '\s{2,}' }
     return $cells
+}
+
+function Get-XRayClipboardJsonText {
+    # 外側の括弧を維持する。切れた配列の中のオブジェクトだけを正常な入力として採用しない。
+    param([string]$Text)
+    $trim = $Text.Trim() -replace '^[^\[\]{}]*\[JSON\]\s*', ''
+    $brackets = [char[]]'{}[]'
+    $start = $trim.IndexOfAny($brackets)
+    if ($start -lt 0) { throw 'JSON が見つかりません。Raw data 全体をコピーしてください。' }
+    return $trim.Substring($start, $trim.LastIndexOfAny($brackets) - $start + 1)
 }
 
 function Get-ClipboardContentKind {
@@ -372,6 +383,9 @@ function Get-TraceObjects {
                 if ($d -is [string]) { $d = ConvertFrom-JsonText $d }
                 if ($d -isnot [System.Collections.IDictionary]) { throw 'Segment.Document が JSON オブジェクトではありません。' }
                 if ([string]::IsNullOrWhiteSpace([string](Get-Val $d 'id'))) { throw 'Segment.Document に id がありません。' }
+                if ($seg.ContainsKey('Document') -and $seg['Id'] -and $seg['Id'] -ne $d['id']) {
+                    throw 'Segment.Id と Document.id が不一致です。'
+                }
                 $docs.Add($d)
                 $segIndex++
             }
@@ -574,19 +588,6 @@ function Add-FlatNode {
     }
 }
 
-function Test-IsAncestor {
-    # Node から親をたどって CandidateAncestor に着くか。循環に備えて、たどる回数に上限を設ける。
-    # ([pscustomobject] のハッシュ値はすべて同じなので、たどったノードを HashSet で覚える方法は遅い)
-    param($CandidateAncestor, $Node, [int]$MaxSteps = 1000000)
-    $cur = $Node
-    while ($null -ne $cur -and $MaxSteps -ge 0) {
-        if ([object]::ReferenceEquals($cur, $CandidateAncestor)) { return $true }
-        $cur = $cur.Parent
-        $MaxSteps--
-    }
-    return $false
-}
-
 function Get-XRayTraceIdFast {
     # トレース ID の取得と、ID 重複・trace_id 不整合の検査だけを行う。New-XRayTraceModel と同じ理由で拒否する。
     # クリップボード保存と一覧の省略 ID 照合は、Excel 用のノード (HTTP・リソース・時刻) を作る必要がない。
@@ -652,8 +653,12 @@ function New-XRayTraceModel {
     }
 
     $idMap = @{}
+    # 埋め込みの親は必ず子より先に登録される。各ノードが属する木の根を Order で管理する。
+    $component = [int[]]::new($nodes.Count)
     $traceId = $TraceInfo.TraceId
     foreach ($n in $nodes) {
+        if ($null -eq $n.Parent) { $component[$n.Order] = $n.Order }
+        else { $component[$n.Order] = $component[$n.Parent.Order] }
         $docTraceId = [string](Get-Val $n.Doc 'trace_id')
         if ($docTraceId) {
             if ($traceId -and $traceId -ne $docTraceId) { throw 'トレース ID とセグメントの trace_id が一致しません。' }
@@ -667,8 +672,15 @@ function New-XRayTraceModel {
     foreach ($t in $tops) {
         if ($t.ParentId -and $idMap.ContainsKey($t.ParentId)) {
             $p = $idMap[$t.ParentId]
-            # 自己参照や循環参照 (A -> B -> A) を作らないよう祖先チェックを行う
-            if (-not (Test-IsAncestor -CandidateAncestor $t -Node $p -MaxSteps $nodes.Count)) {
+            # 未接続の $t は自分の木の根。同じ木への接続だけが循環になる。
+            # 経路を圧縮するのは判定用の配列のみ。表示・自己時間用の親は変更しない。
+            $rootOrder = $p.Order
+            while ($component[$rootOrder] -ne $rootOrder) {
+                $component[$rootOrder] = $component[$component[$rootOrder]]
+                $rootOrder = $component[$rootOrder]
+            }
+            if ($rootOrder -ne $t.Order) {
+                $component[$t.Order] = $rootOrder
                 $t.Parent = $p
                 $p.Children.Add($t)
                 continue
@@ -687,11 +699,12 @@ function New-XRayTraceModel {
     foreach ($r in (Get-XRaySortedNodes $roots.ToArray())) { Add-FlatNode -Node $r -Depth 0 -Out $flat -Visited $visited }
     foreach ($n in $nodes) { if (-not $visited[$n.Order]) { Add-FlatNode -Node $n -Depth 0 -Out $flat -Visited $visited } }
 
-    $traceStart = $null; $traceEnd = $null
+    $traceStart = $null; $traceEnd = $null; $hasDuration = $false
     foreach ($n in $flat) {
         if ($null -eq $n.Start -or ($null -ne $n.End -and $n.End -lt $n.Start)) { continue }
         $end = $n.End
         if ($null -eq $end) { $end = $n.Start }
+        else { $hasDuration = $true }
         if ($null -eq $traceStart -or $n.Start -lt $traceStart) { $traceStart = $n.Start }
         if ($null -eq $traceEnd -or $end -gt $traceEnd) { $traceEnd = $end }
     }
@@ -706,6 +719,7 @@ function New-XRayTraceModel {
         Nodes         = $flat
         Roots         = $roots
         TraceStart    = $traceStart
+        HasDuration   = $hasDuration
         TotalMs       = $totalMs
     }
 }
@@ -951,7 +965,11 @@ function New-XRayLinkFormula {
     # 数式中の文字列は 255 文字までなので、超える場合は $null (リンクなし) を返す。
     param([string]$Location, [string]$Text)
     if ([string]::IsNullOrEmpty($Location) -or $Location.Length -gt 255 -or $Text.Length -gt 255) { return $null }
-    return '=HYPERLINK("' + $Location.Replace('"', '""') + '","' + $Text.Replace('"', '""') + '")'
+    # 入力に同じ数式文字列があっても区別できるよう、生成したリンクだけに型名を持たせる。
+    return [pscustomobject]@{
+        PSTypeName = 'XRay.LinkFormula'
+        Formula = '=HYPERLINK("' + $Location.Replace('"', '""') + '","' + $Text.Replace('"', '""') + '")'
+    }
 }
 
 function New-XRayWorkbook {
@@ -975,10 +993,7 @@ function Get-AlternateOutputPath {
     $suffix = '_{0:HHmmss_fff}{1}' -f (Get-Date), $ext
     $maxStem = $script:ExcelMaxPathLength - (Join-Path $dir $suffix).Length
     if ($maxStem -lt 0) { throw '別名で保存できるパスの長さを超えています。-OutputPath で短いパスを指定してください。' }
-    if ($stem.Length -gt $maxStem) {
-        if ($maxStem -gt 0 -and [char]::IsHighSurrogate($stem[$maxStem - 1])) { $maxStem-- }
-        $stem = $stem.Substring(0, $maxStem)
-    }
+    if ($stem.Length -gt $maxStem) { $stem = Get-XRayTextPrefix $stem $maxStem }
     return (Join-Path $dir ($stem + $suffix))
 }
 
@@ -1001,7 +1016,7 @@ function Write-XRayReportFile {
         } finally { Close-ExcelApplication -Excel $xl -Workbook $wb }
         try {
             if ($Force -and [IO.File]::Exists($OutputPath)) {
-                [IO.File]::Replace($savePath, $OutputPath, [System.Management.Automation.Language.NullString]::Value)
+                & (Join-Path $PSScriptRoot 'Replace-XRayFile.ps1') -TempPath $savePath -OutputPath $OutputPath
             } else { [IO.File]::Move($savePath, $OutputPath) }
         } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
             # 既存の出力を Excel で開いたまま -Force で上書きしようとした場合など。作成済みの結果は捨てずに別名で残す。
@@ -1030,6 +1045,13 @@ function Open-XRayOutput {
 $script:XRayCtrlRegex = [regex]::new('[\x00-\x08\x0B\x0C\x0E-\x1F]')
 $script:XRayAnyCtrlRegex = [regex]::new('[\x00-\x1F]')
 
+function Get-XRayTextPrefix {
+    param([string]$Text, [int]$Length)
+    if ($Text.Length -le $Length) { return $Text }
+    if ($Length -gt 0 -and [char]::IsHighSurrogate($Text[$Length - 1])) { $Length-- }
+    return $Text.Substring(0, $Length)
+}
+
 function ConvertTo-CellText {
     # 長すぎないよう / 制御文字を除去してセル用文字列にする (数式化は Write-Rows -AsText で防止)
     # -SingleLine: 改行やタブを単一スペースに置換し、1行表示のセルで2行目以降が隠れるのを防ぐ
@@ -1040,7 +1062,7 @@ function ConvertTo-CellText {
     if ($s.Length -le 32000 -and -not $script:XRayAnyCtrlRegex.IsMatch($s)) { return $s }
     $s = $script:XRayCtrlRegex.Replace($s, '')
     if ($SingleLine) { $s = [regex]::Replace($s, '[\r\n\t]+', ' ') }
-    if ($s.Length -gt 32000) { $s = $s.Substring(0, 32000) + '...(truncated)' }
+    if ($s.Length -gt 32000) { $s = (Get-XRayTextPrefix $s 32000) + '...(truncated)' }
     return $s
 }
 
@@ -1105,7 +1127,7 @@ function Write-Rows {
     #   文字列と数値が混在する列は、数値も文字列にして '@' で書き込む。
     # -HeaderRows: 先頭 n 行を見出しとして扱い、列の判定から除外する (見出しは常に文字列)。
     # -FormulaColumns: 数式を書き込む列 (Col から数えた 0 始まりの位置。-AsText と使う)。データ行は「標準」書式にし、
-    #   '=' で始まる文字列 (New-XRayLinkFormula の HYPERLINK など) は数式として書き込む。それ以外の文字列は先頭に ' を付けて
+    #   New-XRayLinkFormula で生成したリンクだけ数式として書き込む。入力由来の文字列は必ず先頭に ' を付けて
     #   文字列として書き込む (日付や数値に自動変換させない)。
     # 文字列の先頭の ' は Excel が「文字列として扱う印」として取り除く (文字列書式のセルでも同じ)。先頭が ' の値は ' をもう 1 つ付けて元の値を保つ。
     param($Ws, [int]$Row, [int]$Col, $Rows, [switch]$AsText, [int]$HeaderRows = 0, [int[]]$FormulaColumns)
@@ -1132,15 +1154,16 @@ function Write-Rows {
         for ($j = 0; $j -lt $n; $j++) {
             $v = $r[$j]
             if ($null -eq $v) { continue }
+            if ($isData -and $isFormula[$j] -and $v.PSObject.TypeNames[0] -eq 'XRay.LinkFormula') {
+                $arr[$i, $j] = $v.Formula
+                continue
+            }
             if ($v -is [System.Management.Automation.PSObject]) { $v = $v.PSObject.BaseObject }
             if ($v -is [string]) {
+                if ($v.Length -gt 32000 -or $ctrl.IsMatch($v)) { $v = ConvertTo-CellText $v }
                 if ($isData -and $isFormula[$j]) {
-                    if (-not $v.StartsWith('=', [StringComparison]::Ordinal)) {
-                        if ($v.Length -gt 32000 -or $ctrl.IsMatch($v)) { $v = ConvertTo-CellText $v }
-                        $v = "'" + $v
-                    }
+                    $v = "'" + $v
                 } else {
-                    if ($v.Length -gt 32000 -or $ctrl.IsMatch($v)) { $v = ConvertTo-CellText $v }
                     if ($v.Length -gt 0 -and $v[0] -eq $quote) { $v = "'" + $v }
                     if ($isData) { $hasStr[$j] = $true }
                 }
@@ -1302,12 +1325,12 @@ function ConvertTo-SafeSheetName {
     if (-not $n) { $n = 'Sheet' }
     # "History" は Excel の予約名でシート名に使えない
     if ($n -ieq 'History') { $n = 'History_' }
-    if ($n.Length -gt 31) { $n = $n.Substring(0, 31) }
+    if ($n.Length -gt 31) { $n = Get-XRayTextPrefix $n 31 }
     $base = $n; $i = 2
     while ($Used -contains $n.ToLowerInvariant()) {
         $suffix = "_$i"
         $n = $base
-        if ($n.Length + $suffix.Length -gt 31) { $n = $n.Substring(0, 31 - $suffix.Length) }
+        if ($n.Length + $suffix.Length -gt 31) { $n = Get-XRayTextPrefix $n (31 - $suffix.Length) }
         $n = $n + $suffix
         $i++
     }

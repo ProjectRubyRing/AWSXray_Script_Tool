@@ -77,12 +77,18 @@ try {
             Write-Host ("復元済み: {0} (SHA256: {1})" -f $OutputPath, $hash)
             exit 0
         }
-        if ($Force) {
-            # .NET Framework でも利用できる Move の上書き代替。PowerShell の $null は string 引数に空文字として渡ることがある。
-            [IO.File]::Replace($tmp, $OutputPath, [System.Management.Automation.Language.NullString]::Value)
-        } else {
+        $backup = [System.Management.Automation.Language.NullString]::Value
+        if (-not $Force) {
             $backup = '{0}.{1:yyyyMMdd_HHmmss_fff}.{2}.bak' -f $OutputPath, (Get-Date), [guid]::NewGuid().ToString('N').Substring(0, 8)
+        }
+        $replace = Join-Path $PSScriptRoot 'Replace-XRayFile.ps1'
+        if (Test-Path -LiteralPath $replace -PathType Leaf) {
+            & $replace -TempPath $tmp -OutputPath $OutputPath -BackupPath $backup
+        } else {
+            # 復元スクリプトだけを配布した場合も従来どおり動作する。
             [IO.File]::Replace($tmp, $OutputPath, $backup)
+        }
+        if (-not $Force) {
             Write-Host ("既存ファイルを退避しました: {0}" -f $backup) -ForegroundColor Yellow
         }
     } else {

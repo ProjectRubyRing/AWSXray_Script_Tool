@@ -13,6 +13,7 @@ namespace XRayMock
     public class CellData
     {
         public object Value;
+        public bool IsFormula;
         public int Fill = -1;
         public bool Bold;
         public bool Italic;
@@ -301,6 +302,7 @@ namespace XRayMock
                 var d = kv.Value; int r = (int)(kv.Key >> 20); int c = (int)(kv.Key & 0xFFFFF);
                 if (!f) sb.Append(','); f = false;
                 sb.Append("{\"r\":").Append(r).Append(",\"c\":").Append(c).Append(",\"v\":").Append(Workbook.V(d.Value));
+                if (d.IsFormula) sb.Append(",\"isFormula\":true");
                 if (d.Fill >= 0) sb.Append(",\"fill\":").Append(d.Fill);
                 if (d.Bold) sb.Append(",\"b\":true");
                 if (d.Italic) sb.Append(",\"i\":true");
@@ -349,11 +351,11 @@ namespace XRayMock
             foreach (var a in AreaList()) for (int r = a[0]; r <= a[2]; r++) for (int c = a[1]; c <= a[3]; c++) yield return Sheet.Cell(r, c);
         }
         // Excel は文字列の先頭の ' を「文字列として扱う印」として取り除き、値には残さない (文字列書式のセルでも同じ)
-        static object Entered(object v)
+        static void Enter(CellData cell, object v)
         {
             var s = v as string;
-            if (s != null && s.Length > 0 && s[0] == '\'') return s.Substring(1);
-            return v;
+            cell.IsFormula = s != null && s.Length > 0 && s[0] == '=' && cell.NumberFormat != "@";
+            cell.Value = s != null && s.Length > 0 && s[0] == '\'' ? s.Substring(1) : v;
         }
         public object Value2
         {
@@ -366,9 +368,9 @@ namespace XRayMock
                 {
                     int rows = arr.GetLength(0), cols = arr.GetLength(1);
                     if (rows != R2 - R1 + 1 || cols != C2 - C1 + 1) throw new ArgumentException("array size mismatch");
-                    for (int i = 0; i < rows; i++) for (int j = 0; j < cols; j++) Sheet.Cell(R1 + i, C1 + j).Value = Entered(arr[i, j]);
+                    for (int i = 0; i < rows; i++) for (int j = 0; j < cols; j++) Enter(Sheet.Cell(R1 + i, C1 + j), arr[i, j]);
                 }
-                else foreach (var d in Each()) d.Value = Entered(value);
+                else foreach (var d in Each()) Enter(d, value);
             }
         }
         public object Value { get { return Value2; } set { Value2 = value; } }

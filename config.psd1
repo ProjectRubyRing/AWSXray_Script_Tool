@@ -15,4 +15,8 @@
 
     # Open the created workbook in Excel automatically ($true / $false)
     OpenOutput = $true
+
+    # 1_SaveRawJsonFromClipboard: play the Windows notification sound when a copy is saved,
+    # and the warning sound when it cannot be saved (e.g. the Raw data was copied only partly) ($true / $false)
+    ClipboardSound = $true
 }

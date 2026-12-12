@@ -66,22 +66,23 @@ function Test-IpAddress {
     return [System.Net.IPAddress]::TryParse($t, [ref]$ip)
 }
 
+# 性能: 行・セルごとに使う正規表現は一度だけ作る
+$TimeRx = [regex]::new($TimeRegex, 'IgnoreCase, CultureInvariant')
+$TimestampInCellRx = [regex]::new('^(.*?)\s*\((' + $TimestampRegex + '[^)]*)\)$')
+
 function ConvertTo-Ms {
     param([string]$Text)
-    $m = [regex]::Match($Text.Trim(), $TimeRegex, 'IgnoreCase')
+    $m = $TimeRx.Match($Text.Trim())
     if (-not $m.Success) { return $null }
-    $numStr = ($m.Groups[1].Value -replace ',', '') + $m.Groups[2].Value
-    $v = ConvertTo-Double $numStr
-    if ($null -eq $v -or $v -lt 0 -or $v -gt ([double]::MaxValue / 60000.0)) { return $null }
-    switch ($m.Groups[3].Value.ToLowerInvariant()) {
-        'min' { return $v * 60000.0 }
-        'mins' { return $v * 60000.0 }
-        's' { return $v * 1000.0 }
-        'sec' { return $v * 1000.0 }
-        'secs' { return $v * 1000.0 }
-        'ms' { return $v }
-        default { return $v / 1000.0 }
-    }
+    # ConvertTo-Double と同じ解釈 (InvariantCulture)。関数を呼ばずに直接変換する (性能)
+    $v = 0.0
+    if (-not [double]::TryParse($m.Groups[1].Value.Replace(',', '') + $m.Groups[2].Value, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$v)) { return $null }
+    if ([double]::IsNaN($v) -or [double]::IsInfinity($v) -or $v -lt 0 -or $v -gt ([double]::MaxValue / 60000.0)) { return $null }
+    $unit = $m.Groups[3].Value.ToLowerInvariant()
+    if ($unit -eq 'ms') { return $v }
+    if ($unit -eq 's' -or $unit -eq 'sec' -or $unit -eq 'secs') { return $v * 1000.0 }
+    if ($unit -eq 'min' -or $unit -eq 'mins') { return $v * 60000.0 }
+    return $v / 1000.0   # µs / μs / us
 }
 
 function Read-TraceListRecords {
@@ -106,6 +107,18 @@ function Read-TraceListRecords {
     }
     return $records
 }
+
+function New-TraceEntry {
+    # 一覧の 1 行 (空の値で初期化)
+    param([string]$Source)
+    return [pscustomobject]@{
+        TraceId = ''; Status = ''; Timestamp = ''; Age = ''; Method = ''; Url = ''; Code = $null
+        ResponseMs = $null; DurationMs = $null; ClientIp = ''; Other = ''; Source = $Source
+        IdAbbreviated = $false; IdNote = ''; ResolvedId = ''
+    }
+}
+
+$TimestampStartRx = [regex]::new('^' + $TimestampRegex, 'IgnoreCase, CultureInvariant')   # -match と同じく大文字小文字を区別しない
 
 function ConvertTo-TraceEntry {
     param($Record)
@@ -138,14 +151,14 @@ function ConvertTo-TraceEntry {
                 continue
             }
         }
-        $mAge = [regex]::Match($c, '^(.*?)\s*\((' + $TimestampRegex + '[^)]*)\)$')
+        $mAge = $TimestampInCellRx.Match($c)
         if ($mAge.Success -and -not $e.Timestamp) {
             $e.Age = $mAge.Groups[1].Value.Trim()
             $e.Timestamp = $mAge.Groups[2].Value.Trim()
             continue
         }
         if ($c -match $StatusRegex -and -not $e.Status) { $e.Status = $c; continue }
-        if ($c -match ('^' + $TimestampRegex) -and -not $e.Timestamp) { $e.Timestamp = $c; continue }
+        if (-not $e.Timestamp -and $TimestampStartRx.IsMatch($c)) { $e.Timestamp = $c; continue }
         $ms = $cellTimes[$i]
         if ($null -ne $ms) { $remainingTimes-- }
         if ($c -match $AgeRegex -and -not $e.Age -and ($null -eq $ms -or ($null -eq $e.Code -and $remainingTimes -ge 2))) { $e.Age = $c; continue }
@@ -224,6 +237,13 @@ function Read-TabularTraceEntries {
         }
         $invalid = 0
         $idColumn = [array]::IndexOf($fields, 'TraceId')
+        # 列ごとの判定は行ごとに繰り返さず、先に決めておく (性能): 'Number' を除いた意味 / 数値の検証対象か / 上限表記 (< 1 ms) の対象か
+        $baseFields = [string[]]::new($fields.Count); $checked = [bool[]]::new($fields.Count); $isTime = [bool[]]::new($fields.Count)
+        for ($i = 0; $i -lt $fields.Count; $i++) {
+            $baseFields[$i] = $fields[$i] -replace 'Number$'
+            $isTime[$i] = $baseFields[$i] -eq 'ResponseMs' -or $baseFields[$i] -eq 'DurationMs'
+            $checked[$i] = $isTime[$i] -or $baseFields[$i] -eq 'Code'
+        }
         while (-not $parser.EndOfData) {
             try { $values = $parser.ReadFields() }
             catch [Microsoft.VisualBasic.FileIO.MalformedLineException] { $invalid++; continue }
@@ -231,10 +251,12 @@ function Read-TabularTraceEntries {
             $blank = $true
             foreach ($v in $values) { if (-not [string]::IsNullOrWhiteSpace($v)) { $blank = $false; break } }
             if ($blank) { continue }
+            # 区切り文字の無い 1 項目だけの行 (ページごとに一緒にコピーされた表のタイトルなど) はデータではないので読み飛ばす
+            if ($values.Count -eq 1 -and $header.Count -gt 1 -and $null -eq (Get-TraceIdKind $values[0])) { continue }
             if ($values.Count -ne $header.Count) { $invalid++; continue }
             # 複数ページを追記したファイルには途中にも同じ見出しが入る。
             if ($values[$idColumn] -eq $header[$idColumn] -and [Collections.StructuralComparisons]::StructuralEqualityComparer.Equals($values, $header)) { continue }
-            $e = ConvertTo-TraceEntry ([pscustomobject]@{ Source = $Source; Cells = @() })
+            $e = New-TraceEntry $Source
             $other = [System.Collections.Generic.List[string]]::new()
             for ($i = 0; $i -lt $values.Count; $i++) {
                 $v = $values[$i].Trim()
@@ -252,7 +274,7 @@ function Read-TabularTraceEntries {
                     'ResponseMsNumber' { $e.ResponseMs = ConvertTo-TraceListMsNumber $v }
                     'DurationMsNumber' { $e.DurationMs = ConvertTo-TraceListMsNumber $v }
                     'Timestamp' {
-                        $m = [regex]::Match($v, '^(.*?)\s*\((' + $TimestampRegex + '[^)]*)\)$')
+                        $m = $TimestampInCellRx.Match($v)
                         if ($m.Success) {
                             $e.Timestamp = $m.Groups[2].Value.Trim()
                             if (-not $e.Age) { $e.Age = $m.Groups[1].Value.Trim() }
@@ -263,12 +285,11 @@ function Read-TabularTraceEntries {
                         else { $other.Add($v) }
                     }
                 }
-                $field = $fields[$i] -replace 'Number$'
-                if ($field -in @('ResponseMs', 'DurationMs', 'Code') -and $null -eq $e.$field) {
+                if ($checked[$i] -and $null -eq $e.($baseFields[$i])) {
                     $other.Add(('不正な {0}: {1}' -f $header[$i], $v))
                     $script:TraceListInvalidRows++
                     Write-Warning ('{0}: 不正な {1} を欠測値として扱います。' -f $Source, $header[$i])
-                } elseif ($field -in @('ResponseMs', 'DurationMs') -and $v -match '^<') {
+                } elseif ($isTime[$i] -and $v.StartsWith('<', [StringComparison]::Ordinal)) {
                     $other.Add(('{0}: {1} (上限値で集計)' -f $header[$i], $v))
                 }
             }
@@ -284,24 +305,43 @@ function Read-TabularTraceEntries {
     }
 }
 
-function Read-TraceListEntries {
-    param([string]$Text, [string]$Source, [switch]$Csv)
-    if ($Csv) { Read-TabularTraceEntries -Text $Text -Source $Source -Delimiter ','; return }
-    $lines = $Text -split "\r?\n"
-    foreach ($first in $lines) {
-        if ([string]::IsNullOrWhiteSpace($first)) { continue }
-        # クリップボード経由で .txt に保存された CSV も、見出しがあれば列名で読む。
-        foreach ($delimiter in @("`t", ',')) {
-            if (-not $first.Contains($delimiter)) { continue }
-            foreach ($label in $first.Split([char]$delimiter)) {
-                if ($TraceListHeaders[$label.Trim().Trim('"')] -eq 'TraceId') {
-                    Read-TabularTraceEntries -Text $Text -Source $Source -Delimiter $delimiter
-                    return
-                }
+function Find-TraceListHeader {
+    # 見出し行 (Trace ID 列を含む、区切り文字のある行) を探す。戻り値: @(行の位置, 区切り文字) / 見つからなければ $null
+    # 表の上に一緒にコピーされたタイトル行 (例: "トレース (1,000+)") やフィルタ式の行は読み飛ばす。
+    # 最初のデータ行 (トレース ID のセルがある行) より後は探さない (見出しなしの一覧の推測処理を変えない)。
+    param([string[]]$Lines, [string[]]$Delimiters)
+    $limit = [math]::Min($Lines.Count, 50)
+    for ($i = 0; $i -lt $limit; $i++) {
+        $line = $Lines[$i]
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        foreach ($delimiter in $Delimiters) {
+            if (-not $line.Contains($delimiter)) { continue }
+            foreach ($label in $line.Split([char]$delimiter)) {
+                if ($TraceListHeaders[$label.Trim().Trim('"')] -eq 'TraceId') { return , @($i, $delimiter) }
             }
         }
-        break
+        $cells = @(Split-LineCells $line)
+        if ($cells.Count -eq 1 -and $line.Contains(',')) { $cells = $line -split ',' }
+        foreach ($cell in $cells) { if ($null -ne (Get-TraceIdKind ($cell.Trim().Trim('"')))) { return $null } }
     }
+    return $null
+}
+
+function Read-TraceListEntries {
+    param([string]$Text, [string]$Source, [switch]$Csv)
+    $lines = $Text -split "\r?\n"
+    # クリップボード経由で .txt に保存された CSV も、見出しがあれば列名で読む。.csv はカンマ区切りだけ
+    $delimiters = @("`t", ',')
+    if ($Csv) { $delimiters = @(',') }
+    $found = Find-TraceListHeader -Lines $lines -Delimiters $delimiters
+    if ($null -ne $found) {
+        $body = $Text
+        if ($found[0] -gt 0) { $body = $lines[$found[0]..($lines.Count - 1)] -join "`n" }
+        Read-TabularTraceEntries -Text $body -Source $Source -Delimiter $found[1]
+        return
+    }
+    # .csv は見出し必須 (見出しが無い場合は Read-TabularTraceEntries が理由を示して失敗する)
+    if ($Csv) { Read-TabularTraceEntries -Text $Text -Source $Source -Delimiter ','; return }
     foreach ($r in (Read-TraceListRecords -Lines $lines -Source $Source)) { ConvertTo-TraceEntry $r }
 }
 
@@ -512,40 +552,54 @@ $OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -ExcelF
     $withIdNote = $abbrevCount -gt 0
     if ($withIdNote) { $headerRow += 'ID表記' }
     $rows.Add($headerRow)
+    # トレース ID の列はコンソールのトレース詳細へのリンク (HYPERLINK 関数)。行ごとの Hyperlinks.Add は COM 呼び出しが多く、
+    # 3,000 行で 15 秒以上かかっていたため、数式としてまとめて書き込む。表示はコピーした ID の表記のまま。
+    # 省略表記の ID では正しい詳細画面を開けない。完全な ID と一意に一致した場合だけ、その ID でリンクを付ける
+    $base = 'https://{0}.console.aws.amazon.com/cloudwatch/home?region={0}#xray:traces/' -f $Region
+    # 列幅を決める文字列も同じ走査で集める (行数 x 列数の ForEach-Object を回さない)
+    $urlTexts = [System.Collections.Generic.List[string]]::new(); $urlTexts.Add('URL')
+    $ipTexts = [System.Collections.Generic.List[string]]::new(); $ipTexts.Add('クライアントIP')
+    $otherTexts = [System.Collections.Generic.List[string]]::new(); $otherTexts.Add('その他')
+    $srcTexts = [System.Collections.Generic.List[string]]::new(); $srcTexts.Add('ソース')
+    $noteTexts = [System.Collections.Generic.List[string]]::new(); $noteTexts.Add('ID表記')
+    $rx = $script:XRayAnyCtrlRegex
     $no = 1
     foreach ($e in $entries) {
-        $line = @($no, $e.TraceId, $e.Status, (ConvertTo-CellText $e.Timestamp -SingleLine), (ConvertTo-CellText $e.Age -SingleLine), $e.Method, (ConvertTo-CellText $e.Url -SingleLine),
-                $e.Code, $e.ResponseMs, $e.DurationMs, $e.ClientIp, (ConvertTo-CellText $e.Other -SingleLine), (ConvertTo-CellText $e.Source -SingleLine))
-        if ($withIdNote) { $line += (ConvertTo-CellText $e.IdNote -SingleLine) }
+        $idCell = $e.TraceId
+        $linkId = $null
+        if (-not $e.IdAbbreviated) { $linkId = $e.TraceId } elseif ($e.ResolvedId) { $linkId = $e.ResolvedId }
+        if ($linkId) {
+            $formula = New-XRayLinkFormula ($base + $linkId) ([string]$e.TraceId)
+            if ($formula) { $idCell = $formula }
+        }
+        # ConvertTo-CellText -SingleLine と同じ (性能: 整形が必要な値だけ関数を呼ぶ)
+        $texts = @($e.Timestamp, $e.Age, $e.Url, $e.Other, $e.Source, $e.IdNote)
+        for ($k = 0; $k -lt $texts.Count; $k++) {
+            $s = [string]$texts[$k]
+            if ($s.Length -gt 32000 -or $rx.IsMatch($s)) { $s = ConvertTo-CellText $s -SingleLine }
+            $texts[$k] = $s
+        }
+        $line = @($no, $idCell, $e.Status, $texts[0], $texts[1], $e.Method, $texts[2],
+                $e.Code, $e.ResponseMs, $e.DurationMs, $e.ClientIp, $texts[3], $texts[4])
+        if ($withIdNote) { $line += $texts[5]; $noteTexts.Add([string]$e.IdNote) }
         $rows.Add($line)
+        $urlTexts.Add([string]$e.Url); $ipTexts.Add([string]$e.ClientIp); $otherTexts.Add([string]$e.Other); $srcTexts.Add([string]$e.Source)
         $no++
     }
-    # 見出し行を除いて列の種類を判定する (数値列は数値のまま書き込み、並べ替え・集計できるようにする)
-    $rng = Write-Rows -Ws $ws -Row 1 -Col 1 -Rows $rows -AsText -HeaderRows 1
+    # 見出し行を除いて列の種類を判定する (数値列は数値のまま書き込み、並べ替え・集計できるようにする)。トレース ID の列は数式
+    $rng = Write-Rows -Ws $ws -Row 1 -Col 1 -Rows $rows -AsText -HeaderRows 1 -FormulaColumns @(1)
     $last = $rows.Count
-    $ws.Range($ws.Cells.Item(2, 9), $ws.Cells.Item($last, 10)).NumberFormat = '#,##0.0_)'
-    $ws.Range($ws.Cells.Item(2, 8), $ws.Cells.Item($last, 8)).NumberFormat = '0'
-    $ws.Range($ws.Cells.Item(1, 9), $ws.Cells.Item(1, 10)).HorizontalAlignment = -4152
-    $ws.Range($ws.Cells.Item(1, 9), $ws.Cells.Item(1, 10)).IndentLevel = 1
+    (Get-XRayRange $ws 2 9 $last 10).NumberFormat = '#,##0.0_)'
+    (Get-XRayRange $ws 2 8 $last 8).NumberFormat = '0'
+    $hdrMs = Get-XRayRange $ws 1 9 1 10
+    $hdrMs.HorizontalAlignment = -4152
+    $hdrMs.IndentLevel = 1
     $lo = $ws.ListObjects.Add(1, $rng, [System.Reflection.Missing]::Value, 1)
     $lo.Name = 'TraceList'
     $lo.TableStyle = 'TableStyleMedium1'   # モノトーン (黒の見出し + 淡いグレーの縞)
 
-    # コンソールのトレース詳細へのリンク
-    $base = 'https://{0}.console.aws.amazon.com/cloudwatch/home?region={0}#xray:traces/' -f $Region
-    for ($i = 0; $i -lt $entries.Count; $i++) {
-        # 省略表記の ID では正しい詳細画面を開けない。完全な ID と一意に一致した場合だけ、その ID でリンクを付ける
-        $linkId = $entries[$i].TraceId
-        if ($entries[$i].IdAbbreviated) {
-            if (-not $entries[$i].ResolvedId) { continue }
-            $linkId = $entries[$i].ResolvedId
-        }
-        $cell = $ws.Cells.Item($i + 2, 2)
-        [void]$ws.Hyperlinks.Add($cell, ($base + $linkId), '', 'X-Rayトレース詳細を開く', [string]$entries[$i].TraceId)
-    }
-
     # 条件付き書式 (ステータス / レスポンスコード)。英語・日本語どちらの表記でも色を付ける
-    $statusRng = $ws.Range($ws.Cells.Item(2, 3), $ws.Cells.Item($last, 3))
+    $statusRng = Get-XRayRange $ws 2 3 $last 3
     $pairs = @(
         @('Fault', 'Fault'), @('障害', 'Fault'),
         @('Error', 'Error'), @('エラー', 'Error'),
@@ -555,20 +609,18 @@ $OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -ExcelF
     foreach ($p in $pairs) {
         [void](Add-XRayValueFormat -Range $statusRng -Value $p[0] -Fill $T.StatusFill[$p[1]] -FontColor $T.White -Bold)
     }
-    $ws.Range($ws.Cells.Item(1, 1), $ws.Cells.Item($last, 1)).HorizontalAlignment = -4108
-    $ws.Range($ws.Cells.Item(1, 3), $ws.Cells.Item($last, 3)).HorizontalAlignment = -4108
-    $ws.Range($ws.Cells.Item(1, 6), $ws.Cells.Item($last, 6)).HorizontalAlignment = -4108
-    $codeRng = $ws.Range($ws.Cells.Item(2, 8), $ws.Cells.Item($last, 8))
+    # No・ステータス・メソッド・レスポンスコードの列は中央ぞろえ (複数範囲の番地で 1 回に設定)
+    $ws.Range(('A1:A{0},C1:C{0},F1:F{0},H1:H{0}' -f $last)).HorizontalAlignment = -4108
+    $codeRng = Get-XRayRange $ws 2 8 $last 8
     [void](Add-XRayValueFormat -Range $codeRng -Value 500 -Operator 7 -Fill $null -FontColor $T.StatusFill['Fault'] -Bold)   # 7 = xlGreaterEqual
-    $ws.Range($ws.Cells.Item(1, 8), $ws.Cells.Item($last, 8)).HorizontalAlignment = -4108
 
     # 列幅を内容に合わせて自動調整 (長い URL やその他・ソース名が途中で切れないように)
-    $urlW = Get-XRayFitWidth (@('URL') + @($entries | ForEach-Object { $_.Url })) 30 110 3
-    $ipW = Get-XRayFitWidth (@('クライアントIP') + @($entries | ForEach-Object { $_.ClientIp })) 16 42 3
-    $otherW = Get-XRayFitWidth (@('その他') + @($entries | ForEach-Object { $_.Other })) 14 60 3
-    $srcW = Get-XRayFitWidth (@('ソース') + @($entries | ForEach-Object { $_.Source })) 18 48 3
+    $urlW = Get-XRayFitWidth $urlTexts 30 110 3
+    $ipW = Get-XRayFitWidth $ipTexts 16 42 3
+    $otherW = Get-XRayFitWidth $otherTexts 14 60 3
+    $srcW = Get-XRayFitWidth $srcTexts 18 48 3
     $w = @(6, 38, 12, 22, 12, 10, $urlW, 18, 22, 15, $ipW, $otherW, $srcW)
-    if ($withIdNote) { $w += (Get-XRayFitWidth (@('ID表記') + @($entries | ForEach-Object { $_.IdNote })) 20 80 3) }
+    if ($withIdNote) { $w += (Get-XRayFitWidth $noteTexts 20 80 3) }
     # 見出しはテーブルのフィルタ ボタン・右寄せの字下げ・太字の分まで収める
     for ($c = 0; $c -lt $w.Count; $c++) { $w[$c] = [math]::Max([double]$w[$c], (Get-XRayHeaderWidth ([string]$rows[0][$c]))) }
     for ($c = 0; $c -lt $w.Count; $c++) { $ws.Columns.Item($c + 1).ColumnWidth = [double]$w[$c] }
@@ -580,16 +632,17 @@ $OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -ExcelF
     $rng2 = Write-Rows -Ws $ws2 -Row 1 -Col 1 -Rows $summaryRows -AsText -HeaderRows 1
     $n2 = $summaryRows.Count
     if ($n2 -ge 2) {
-        $ws2.Range($ws2.Cells.Item(2, 2), $ws2.Cells.Item($n2, 5)).NumberFormat = '#,##0_)'
-        $ws2.Range($ws2.Cells.Item(2, 6), $ws2.Cells.Item($n2, 9)).NumberFormat = '#,##0.0_)'
-        $ws2.Range($ws2.Cells.Item(1, 2), $ws2.Cells.Item(1, 9)).HorizontalAlignment = -4152
-        $ws2.Range($ws2.Cells.Item(1, 2), $ws2.Cells.Item(1, 9)).IndentLevel = 1
+        (Get-XRayRange $ws2 2 2 $n2 5).NumberFormat = '#,##0_)'
+        (Get-XRayRange $ws2 2 6 $n2 9).NumberFormat = '#,##0.0_)'
+        $hdr2 = Get-XRayRange $ws2 1 2 1 9
+        $hdr2.HorizontalAlignment = -4152
+        $hdr2.IndentLevel = 1
     }
     $lo2 = $ws2.ListObjects.Add(1, $rng2, [System.Reflection.Missing]::Value, 1)
     $lo2.Name = 'TraceSummary'
     $lo2.TableStyle = 'TableStyleMedium1'
     if ($n2 -ge 2) {
-        $errCols = $ws2.Range($ws2.Cells.Item(2, 3), $ws2.Cells.Item($n2, 5))
+        $errCols = Get-XRayRange $ws2 2 3 $n2 5
         [void](Add-XRayValueFormat -Range $errCols -Value 0 -Operator 5 -Fill $null -FontColor $T.StatusFill['Fault'] -Bold)   # 5 = xlGreater
     }
     $keyW = Get-XRayFitWidth (@($summaryRows | ForEach-Object { $_[0] })) 36 110 3

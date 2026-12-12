@@ -179,9 +179,15 @@ namespace XRayMock
         public CondFormat Add(int type, int op, string f1)
         {
             Counter.Calls++;
-            var cf = new CondFormat { R1 = _r.R1, C1 = _r.C1, R2 = _r.R2, C2 = _r.C2, Type = type, Op = op, Formula = f1 };
-            _r.Sheet.CFs.Add(cf);
-            return cf;
+            // 複数範囲に付けた 1 つのルールは、範囲ごとの記録にする (同じ色の設定を共有する)
+            CondFormat first = null;
+            foreach (var a in _r.AreaList())
+            {
+                var cf = new CondFormat { R1 = a[0], C1 = a[1], R2 = a[2], C2 = a[3], Type = type, Op = op, Formula = f1 };
+                if (first == null) first = cf; else { cf.Interior = first.Interior; cf.Font = first.Font; }
+                _r.Sheet.CFs.Add(cf);
+            }
+            return first;
         }
         public void Delete() { Counter.Calls++; }
     }
@@ -235,6 +241,36 @@ namespace XRayMock
             Counter.Calls++;
             var x = (Range)a; var y = (Range)b;
             return new Range(this, Math.Min(x.R1, y.R1), Math.Min(x.C1, y.C1), Math.Max(x.R2, y.R2), Math.Max(x.C2, y.C2));
+        }
+        // Range("B4") / Range("B4:H20") / Range("C6:C9,C20:C30") (複数範囲)。Excel と同じく番地の文字列は 255 文字まで。
+        public Range Range(object a)
+        {
+            Counter.Calls++;
+            var s = a as string;
+            if (s == null) { var x = (Range)a; return new Range(this, x.R1, x.C1, x.R2, x.C2); }
+            if (s.Length == 0 || s.Length > 255) throw new ArgumentException("address length " + s.Length);
+            var areas = new List<int[]>();
+            foreach (var part in s.Split(','))
+            {
+                var ends = part.Trim().Replace("$", "").Split(':');
+                if (ends.Length > 2) throw new ArgumentException("bad address " + part);
+                int r1, c1, r2, c2;
+                ParseCell(ends[0], out r1, out c1);
+                if (ends.Length == 2) ParseCell(ends[1], out r2, out c2); else { r2 = r1; c2 = c1; }
+                areas.Add(new int[] { Math.Min(r1, r2), Math.Min(c1, c2), Math.Max(r1, r2), Math.Max(c1, c2) });
+            }
+            var f = areas[0];
+            var rng = new Range(this, f[0], f[1], f[2], f[3]);
+            if (areas.Count > 1) rng.Areas = areas;
+            return rng;
+        }
+        static void ParseCell(string a, out int row, out int col)
+        {
+            int i = 0; col = 0;
+            while (i < a.Length && a[i] >= 'A' && a[i] <= 'Z') { col = col * 26 + (a[i] - 'A' + 1); i++; }
+            if (i == 0 || i == a.Length) throw new ArgumentException("bad address " + a);
+            row = int.Parse(a.Substring(i), NumberStyles.None, CultureInfo.InvariantCulture);
+            if (row < 1 || row > 1048576 || col < 1 || col > 16384) throw new ArgumentException("bad cell " + a);
         }
         public void Activate() { Counter.Calls++; Book.Active = this; }
 
@@ -301,13 +337,23 @@ namespace XRayMock
     public class Range
     {
         public Worksheet Sheet; public int R1, C1, R2, C2; public bool IsColumn, IsRow;
+        // 複数範囲 (Range("A1:B2,D4:E5")) のときの各範囲 {r1, c1, r2, c2}。null なら R1..R2 x C1..C2 の 1 範囲
+        public List<int[]> Areas;
         public Range(Worksheet ws, int r1, int c1, int r2, int c2) { Sheet = ws; R1 = r1; C1 = c1; R2 = r2; C2 = c2; }
         public int Row { get { return R1; } }
         public int Column { get { return C1; } }
+        internal List<int[]> AreaList() { return Areas ?? new List<int[]> { new int[] { R1, C1, R2, C2 } }; }
         internal IEnumerable<CellData> Each()
         {
             if (IsColumn || IsRow) throw new InvalidOperationException("whole row/column formatting is not supported by the mock");
-            for (int r = R1; r <= R2; r++) for (int c = C1; c <= C2; c++) yield return Sheet.Cell(r, c);
+            foreach (var a in AreaList()) for (int r = a[0]; r <= a[2]; r++) for (int c = a[1]; c <= a[3]; c++) yield return Sheet.Cell(r, c);
+        }
+        // Excel は文字列の先頭の ' を「文字列として扱う印」として取り除き、値には残さない (文字列書式のセルでも同じ)
+        static object Entered(object v)
+        {
+            var s = v as string;
+            if (s != null && s.Length > 0 && s[0] == '\'') return s.Substring(1);
+            return v;
         }
         public object Value2
         {
@@ -320,9 +366,9 @@ namespace XRayMock
                 {
                     int rows = arr.GetLength(0), cols = arr.GetLength(1);
                     if (rows != R2 - R1 + 1 || cols != C2 - C1 + 1) throw new ArgumentException("array size mismatch");
-                    for (int i = 0; i < rows; i++) for (int j = 0; j < cols; j++) Sheet.Cell(R1 + i, C1 + j).Value = arr[i, j];
+                    for (int i = 0; i < rows; i++) for (int j = 0; j < cols; j++) Sheet.Cell(R1 + i, C1 + j).Value = Entered(arr[i, j]);
                 }
-                else foreach (var d in Each()) d.Value = value;
+                else foreach (var d in Each()) d.Value = Entered(value);
             }
         }
         public object Value { get { return Value2; } set { Value2 = value; } }
@@ -387,21 +433,23 @@ namespace XRayMock
         // 7=xlEdgeLeft 8=xlEdgeTop 9=xlEdgeBottom 10=xlEdgeRight 11=xlInsideVertical 12=xlInsideHorizontal
         void Apply(Action<BorderSide> f)
         {
-            for (int r = _r.R1; r <= _r.R2; r++)
-                for (int c = _r.C1; c <= _r.C2; c++)
-                {
-                    int side = -1;
-                    if (_idx == 7 && c == _r.C1) side = 0;
-                    else if (_idx == 8 && r == _r.R1) side = 1;
-                    else if (_idx == 10 && c == _r.C2) side = 2;
-                    else if (_idx == 9 && r == _r.R2) side = 3;
-                    else if (_idx == 11 && c < _r.C2) side = 2;
-                    else if (_idx == 12 && r < _r.R2) side = 3;
-                    if (side < 0) continue;
-                    var d = _r.Sheet.Cell(r, c);
-                    if (d.Sides[side] == null) d.Sides[side] = new BorderSide { Style = 1 };
-                    f(d.Sides[side]);
-                }
+            // 複数範囲では範囲ごとの外枠・内側に引く (Excel と同じ)
+            foreach (var a in _r.AreaList())
+                for (int r = a[0]; r <= a[2]; r++)
+                    for (int c = a[1]; c <= a[3]; c++)
+                    {
+                        int side = -1;
+                        if (_idx == 7 && c == a[1]) side = 0;
+                        else if (_idx == 8 && r == a[0]) side = 1;
+                        else if (_idx == 10 && c == a[3]) side = 2;
+                        else if (_idx == 9 && r == a[2]) side = 3;
+                        else if (_idx == 11 && c < a[3]) side = 2;
+                        else if (_idx == 12 && r < a[2]) side = 3;
+                        if (side < 0) continue;
+                        var d = _r.Sheet.Cell(r, c);
+                        if (d.Sides[side] == null) d.Sides[side] = new BorderSide { Style = 1 };
+                        f(d.Sides[side]);
+                    }
         }
         public int LineStyle { get { return 1; } set { Counter.Calls++; Apply(s => s.Style = (value == -4142 ? 0 : value)); } }
         public object Color { get { return 0; } set { Counter.Calls++; int v = Convert.ToInt32(value); Apply(s => s.Color = v); } }

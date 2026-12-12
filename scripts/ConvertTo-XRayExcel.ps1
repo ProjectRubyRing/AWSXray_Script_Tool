@@ -105,12 +105,19 @@ foreach ($f in $files) {
         }
         $seenHashes[$hash] = $f.Name
         $text = ConvertFrom-ToolTextBytes -Bytes $bytes -Path $f.FullName
+        # よくある取り違え: トレース一覧 (input\tracelist 用) を Raw data として渡した。JSON の解析エラーではなく正しい手順を案内する
+        if (-not $text.Contains('{') -and (Get-ClipboardContentKind $text) -eq 'tracelist') {
+            $failed.Add($f.Name)
+            Write-Host ("  [解析NG] {0} : トレース一覧のようです。input\tracelist に置いて 3_FormatTraceList.bat で整形してください。" -f $f.Name) -ForegroundColor Red
+            continue
+        }
         $parsed = ConvertFrom-JsonText $text
         $traces = Get-TraceObjects $parsed
         $idx = 1
         $okCount = 0
         foreach ($t in $traces) {
-            $name = [System.IO.Path]::GetFileNameWithoutExtension($f.Name)
+            # <トレースID>.json (1_ の保存名) は ID の末尾 24 桁をシート名にする (コンソールの一覧の省略表示と同じ末尾で探せる)
+            $name = Get-XRaySheetBaseName ([System.IO.Path]::GetFileNameWithoutExtension($f.Name))
             if ($traces.Count -gt 1) { $name = "${name}_$idx" }
             $idx++
             try {

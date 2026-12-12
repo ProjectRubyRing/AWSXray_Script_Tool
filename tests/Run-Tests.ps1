@@ -28,6 +28,27 @@ function Assert-Equal { param($Expected, $Actual, [string]$What = '')
 }
 function Assert-True { param($Cond, [string]$What) if (-not $Cond) { throw "$What : expected true" } }
 function Join-Root { param([string]$Rel) return (Join-Path $root ($Rel.Replace('\', [IO.Path]::DirectorySeparatorChar))) }
+# リンクは HYPERLINK 関数として書き込む (模擬 Excel は数式を計算しないので、数式の文字列から読む)
+$script:LinkFormulaRegex = '^=HYPERLINK\("((?:[^"]|"")*)","((?:[^"]|"")*)"\)$'
+function Get-CellText {
+    # セルに表示される文字列 (HYPERLINK 関数なら表示名)
+    param($Value)
+    $m = [regex]::Match([string]$Value, $script:LinkFormulaRegex)
+    if ($m.Success) { return $m.Groups[2].Value.Replace('""', '"') }
+    return [string]$Value
+}
+function Get-SheetLinks {
+    # シートのリンク一覧: r, c, address (URL), sub (ブック内のリンク先。'#' の後ろ), text (表示名)
+    param($Sheet)
+    foreach ($cell in $Sheet.cells) {
+        $m = [regex]::Match([string]$cell.v, $script:LinkFormulaRegex)
+        if (-not $m.Success) { continue }
+        $loc = $m.Groups[1].Value.Replace('""', '"')
+        $address = $loc; $sub = ''
+        if ($loc.StartsWith('#')) { $address = ''; $sub = $loc.Substring(1) }
+        [pscustomobject]@{ r = $cell.r; c = $cell.c; address = $address; sub = $sub; text = $m.Groups[2].Value.Replace('""', '"') }
+    }
+}
 
 function Get-Model {
     param([string]$Json, [string]$Name = 'test.json')
@@ -163,6 +184,39 @@ It '混在 JSON の不正要素および未取得トレースを黙って捨て�
     $t = Get-TraceObjects (ConvertFrom-JsonText '[{"trace_id":"a","id":"a","start_time":1,"end_time":2},42,{"Traces":[],"UnprocessedTraceIds":["b"]}]')
     Assert-Equal 3 $t.Count
     Assert-Equal 2 @($t | Where-Object { $_.Error }).Count
+}
+It 'Segments の無いトレースは「セグメントなし」として扱い、不正な Segment と報告しない' {
+    $t = Get-TraceObjects (ConvertFrom-JsonText '{"Traces":[{"Id":"1-a"},{"Id":"1-b","Segments":null}]}')
+    Assert-Equal 2 $t.Count
+    foreach ($x in $t) {
+        Assert-True ($null -eq $x.Error) ('no parse error: ' + $x.Error)
+        Assert-Equal 0 $x.Docs.Count 'no documents'
+    }
+}
+It '多数のノード (4,000) でも構築と解析の時間がノード数の 2 乗で増えない' {
+    # [pscustomobject] はハッシュ値がすべて同じため、ノードをハッシュテーブルのキーにすると検索が線形になる
+    # (Windows PowerShell 5.1 では 4,000 ノードの解析に 40 秒以上かかっていた)
+    $subs = New-Object System.Collections.Generic.List[object]
+    for ($i = 0; $i -lt 1333; $i++) {
+        $s = 1000.0 + $i * 0.0005
+        $subs.Add(@{ id = "b$i"; name = 'HikariDataSource.getConnection'; start_time = $s; end_time = $s + 0.0004; subsegments = @(
+            @{ id = "c$i"; name = 'Driver.connect'; start_time = $s + 0.0001; end_time = $s + 0.0002 },
+            @{ id = "q$i"; name = 'db'; namespace = 'remote'; start_time = $s + 0.0002; end_time = $s + 0.0003; sql = @{ sanitized_query = 'SELECT 1' } }) })
+    }
+    $traces = Get-TraceObjects (ConvertFrom-JsonText (New-Doc $subs 1.0))
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $m = New-XRayTraceModel -TraceInfo $traces[0] -SourceName 'big'
+    [void](Invoke-XRayTraceAnalysis -Model $m -SlowBorrowMs 50)
+    $sec = $sw.Elapsed.TotalSeconds
+    Write-Host ("         モデル作成と解析 {0:0.0} 秒 ({1} ノード)" -f $sec, $m.Nodes.Count)
+    Assert-Equal 4000 $m.Nodes.Count 'nodes'
+    Assert-Equal 1333 $m.Analysis.Stats.DbBorrow.Events 'borrows'
+    Assert-Equal 1333 $m.Analysis.Stats.DbConnect.Events 'connects'
+    Assert-Equal 1333 $m.Analysis.Stats.DbQuery.Events 'queries'
+    Assert-Equal 'b0' $m.Nodes[1].Id 'children in start order'
+    Assert-Equal 'c0' $m.Nodes[2].Id 'pre-order (child before next sibling)'
+    Assert-True ((Get-Node $m 'b700').Note -like '*借り受け中に初期接続*') 'connect below borrow'
+    Assert-True ($sec -lt 30) ("model + analysis took {0:0.0} s" -f $sec)
 }
 It 'DB の子でも明示的 HTTP 呼び出しは Remote として扱う' {
     $m = Get-Model (New-Doc @(@{ id = 'db'; name = 'query'; sql = @{ sanitized_query = 'SELECT 1' }; start_time = 1000.1; end_time = 1000.3; subsegments = @(@{ id = 'http'; name = 'connect'; start_time = 1000.1; end_time = 1000.2; http = @{ request = @{ method = 'GET'; url = 'https://example.com' } } }) }))
@@ -437,6 +491,56 @@ It 'メタデータの Keys / Count 属性で分類や詳細属性の展開が�
     Assert-Equal 'postgresql' $details['metadata.default.db_system']
     Assert-Equal 'namespace' $details['metadata.Keys']
 }
+It '設定ファイルを Import-PowerShellDataFile に頼らずに読み、BOM なし UTF-8 の日本語コメントでも崩れない・式は実行しない' {
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ('xray_cfg_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    try {
+        $cfg = Read-ToolDataFile -Path (Join-Root 'config.psd1')
+        Assert-Equal 'ap-northeast-1' $cfg['Region'] 'shipped config'
+        Assert-Equal $true $cfg['ClipboardSound'] 'shipped sound setting'
+        # Windows PowerShell 5.1 は BOM なしのスクリプトを ANSI で読むため、UTF-8 の日本語コメントが次の行を巻き込んで設定が消えることがある
+        $p = Join-Path $dir 'utf8.psd1'
+        [IO.File]::WriteAllText($p, "@{`r`n    # リージョンを東京にする`r`n    Region = 'us-west-2'`r`n    # 一覧の並び順`r`n    TraceListSortBy = 'ResponseTime'`r`n}`r`n", (New-Object Text.UTF8Encoding($false)))
+        $u = Read-ToolDataFile -Path $p
+        Assert-Equal 'us-west-2' $u['Region'] 'value after a Japanese comment'
+        Assert-Equal 'ResponseTime' $u['TraceListSortBy'] 'second value'
+        $bad = Join-Path $dir 'expr.psd1'
+        [IO.File]::WriteAllText($bad, "@{ Region = (Get-Date).ToString() }")
+        $threw = $false
+        try { [void](Read-ToolDataFile -Path $bad) } catch { $threw = $true }
+        Assert-True $threw 'expressions are not evaluated'
+    } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+It '設定の真偽値は文字列 (''false'' など) で書いても意図どおりに読む' {
+    Assert-Equal $false (ConvertTo-ToolBool -Value 'false' -Name 'OpenOutput') "'false'"
+    Assert-Equal $false (ConvertTo-ToolBool -Value '$false' -Name 'OpenOutput') "'`$false'"
+    Assert-Equal $false (ConvertTo-ToolBool -Value 0 -Name 'OpenOutput') '0'
+    Assert-Equal $true (ConvertTo-ToolBool -Value 'True' -Name 'OpenOutput') "'True'"
+    Assert-Equal $true (ConvertTo-ToolBool -Value $true -Name 'OpenOutput') '$true'
+    $threw = $false
+    try { [void](ConvertTo-ToolBool -Value 'maybe' -Name 'OpenOutput') } catch { $threw = $_.Exception.Message -like '*OpenOutput*' }
+    Assert-True $threw 'invalid value rejected with the setting name'
+}
+It 'トレース ID 名のファイルはシート名を ID の末尾 24 桁にする (コンソールの省略表示と同じ末尾)' {
+    Assert-Equal '3a1b2c3d4e5f60718293a4b5' (Get-XRaySheetBaseName '1-675714fb-3a1b2c3d4e5f60718293a4b5') 'saved by 1_'
+    Assert-Equal '3a1b2c3d4e5f60718293a4b5' (Get-XRaySheetBaseName '1-675714fb-3a1b2c3d4e5f60718293a4b5_0a1b2c3d') 'second version of the same trace'
+    Assert-Equal 'slow_case_A' (Get-XRaySheetBaseName 'slow_case_A') 'user file name kept'
+    Assert-Equal 'traces_20261212_101010' (Get-XRaySheetBaseName 'traces_20261212_101010') 'multi-trace file name kept'
+}
+It 'クリップボード自動取り込み: 更新番号があれば同じ内容のコピーし直しも取り込み、直後の重複通知は無視する' {
+    $t0 = [datetime]'2026-12-12T10:00:00'
+    Assert-True (Test-XRayClipboardImport -Text 'a' -LastText $null -LastAt ([datetime]::MinValue) -Now $t0) 'first copy'
+    Assert-True (Test-XRayClipboardImport -Text 'b' -LastText 'a' -LastAt $t0 -Now $t0.AddSeconds(0.5)) 'changed content'
+    Assert-True (-not (Test-XRayClipboardImport -Text 'a' -LastText 'a' -LastAt $t0 -Now $t0.AddSeconds(10))) 'same content without sequence numbers'
+    Assert-True (-not (Test-XRayClipboardImport -Text 'a' -LastText 'a' -LastAt $t0 -Now $t0.AddSeconds(1) -UseSequence)) 'second update of one copy'
+    Assert-True (Test-XRayClipboardImport -Text 'a' -LastText 'a' -LastAt $t0 -Now $t0.AddSeconds(3) -UseSequence) 'copied again'
+    Assert-True (Test-XRayClipboardImport -Text 'a' -LastText 'a' -LastAt $t0 -Now $t0 -Force) 'Enter'
+}
+It 'クリップボード監視の Windows API (更新番号) を使える' {
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return }
+    Assert-True (Initialize-XRayClipboardWatch) 'C# helper compiled'
+    Assert-True ([XRayTool.ClipboardWatch]::SequenceNumber() -is [uint32]) 'sequence number'
+}
 It 'クリップボードの内容を Raw data / トレース一覧 / その他 に判定する' {
     Assert-Equal 'json' (Get-ClipboardContentKind '  {"Id":"1-a","Segments":[]}')
     Assert-Equal 'json' (Get-ClipboardContentKind 'Raw data [JSON] [{"id":"a"}] Copied!')
@@ -465,6 +569,44 @@ It 'Write-Rows: 数値だけの列は数値のまま、混在列は文字列に�
     Assert-Equal '3.5' $ws.Cells.Item(3, 2).Value2 'mixed column as text'
     Assert-Equal '@' $ws.Cells.Item(1, 1).NumberFormat 'header text'
 }
+It 'Write-Rows: 先頭が '' の値を保ち、数式の列には数式と文字列を書き分ける' {
+    # Excel は文字列の先頭の ' を「文字列の印」として取り除く (模擬 Excel も同じ動作)
+    $xl = New-Object XRayMock.Application; $wb = $xl.Workbooks.Add(); $ws = $wb.Worksheets.Item(1)
+    $rows = New-Object System.Collections.Generic.List[object]
+    $rows.Add(@('値', 'リンク'))
+    $rows.Add(@("'quoted", (New-XRayLinkFormula 'https://example.com/?q="a"' 'id "1"')))
+    $rows.Add(@('=1+1', '2025-12-09'))
+    $rows.Add(@("''two", "'apos"))
+    [void](Write-Rows -Ws $ws -Row 1 -Col 1 -Rows $rows -AsText -HeaderRows 1 -FormulaColumns @(1))
+    Assert-Equal "'quoted" $ws.Cells.Item(2, 1).Value2 'leading apostrophe kept'
+    Assert-Equal '=1+1' $ws.Cells.Item(3, 1).Value2 'formula-like text stays text'
+    Assert-Equal '@' $ws.Cells.Item(3, 1).NumberFormat 'text column'
+    Assert-Equal "''two" $ws.Cells.Item(4, 1).Value2 'two apostrophes kept'
+    Assert-Equal '=HYPERLINK("https://example.com/?q=""a""","id ""1""")' $ws.Cells.Item(2, 2).Value2 'link formula with escaped quotes'
+    Assert-Equal 'General' $ws.Cells.Item(2, 2).NumberFormat 'formula column is General'
+    Assert-Equal '2025-12-09' $ws.Cells.Item(3, 2).Value2 'plain text in a formula column is written as text (not a date)'
+    Assert-Equal "'apos" $ws.Cells.Item(4, 2).Value2 'apostrophe kept in a formula column'
+    Assert-Equal '@' $ws.Cells.Item(1, 2).NumberFormat 'header stays text'
+    Assert-Equal $null (New-XRayLinkFormula ('https://example.com/' + ('x' * 300)) 'long') 'link longer than 255 characters'
+}
+It '離れた範囲を 255 文字以内の複数範囲の番地にまとめ、範囲ごとに書式を付ける' {
+    $xl = New-Object XRayMock.Application; $wb = $xl.Workbooks.Add(); $ws = $wb.Worksheets.Item(1)
+    $areas = New-Object System.Collections.Generic.List[object]
+    for ($i = 0; $i -lt 60; $i++) { $areas.Add([int[]]@((100000 + $i * 2), 1, (100000 + $i * 2), 215)) }
+    $ranges = Get-XRayAreaRanges $ws $areas
+    Assert-True ($ranges.Count -ge 2) 'split to stay within the address length limit'
+    $n = 0
+    foreach ($r in $ranges) {
+        if ($null -ne $r.Areas) { $n += $r.Areas.Count } else { $n++ }
+        $b = $r.Borders.Item(8); $b.LineStyle = 1
+    }
+    Assert-Equal 60 $n 'all areas'
+    Assert-True ($null -ne $ws.Cell(100000, 1).Sides[1]) 'first area'
+    Assert-True ($null -ne $ws.Cell(100118, 215).Sides[1]) 'last area'
+    Assert-True ($null -eq $ws.Cell(100001, 1).Sides[1]) 'rows between areas untouched'
+    Assert-Equal 'HG100000' (Get-XRayAddress 100000 215) 'A1 address'
+    Assert-Equal 'XFD1048576' (Get-XRayAddress 1048576 16384) 'last cell'
+}
 $outDir = Join-Path ([IO.Path]::GetTempPath()) ('xray_test_' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $outDir | Out-Null
 try {
@@ -481,11 +623,18 @@ try {
         $data = [IO.File]::ReadAllText((Join-Path $outDir 'pending.json')) | ConvertFrom-Json
         $detail = $data.sheets[1]
         $timeline = $detail.cells | Where-Object { $_.v -eq 'セグメント タイムライン' }
-        $link = $detail.links | Where-Object { $_.sub -eq ("'pending'!A{0}" -f $timeline.r) }
+        $links = @(Get-SheetLinks $detail)
+        $link = $links | Where-Object { $_.sub -eq ("'pending'!A{0}" -f $timeline.r) }
         Assert-Equal 4 $link.r 'timeline navigation at the top'
+        Assert-Equal 'タイムライン' $link.text 'link label'
         Assert-Equal 4 $detail.splitRow 'navigation stays visible'
         Assert-Equal 2 $detail.splitCol 'name and number stay visible'
-        Assert-Equal 1 @($detail.links | Where-Object { $_.sub -eq "'Index'!A1" }).Count 'back to Index'
+        Assert-Equal 1 @($links | Where-Object { $_.sub -eq "'Index'!A1" }).Count 'back to Index'
+        Assert-Equal 0 @($detail.links).Count 'no per-cell Hyperlinks.Add (COM calls)'
+        $indexLinks = @(Get-SheetLinks $data.sheets[0])
+        Assert-Equal 1 $indexLinks.Count 'index link to the trace sheet'
+        Assert-Equal "'pending'!A1" $indexLinks[0].sub 'index link target'
+        Assert-Equal 'pending' $indexLinks[0].text 'index link label'
     }
     It '長い詳細属性キーがあっても自己[ms]列(H列)が極端に広がらない' {
         $m = Get-Model (New-Doc @(@{ id = 's1'; name = 'svc'; start_time = 1000.1; end_time = 1000.2; metadata = @{ default = @{ ('very_long_metadata_key_' + ('x' * 60)) = 'val' } } }))
@@ -530,6 +679,10 @@ try {
                 if ($b[$i] -eq 10 -and ($i -eq 0 -or $b[$i - 1] -ne 13)) { throw ('{0}: LF without CR at byte {1}' -f $bat.Name, $i) }
             }
             Assert-True ($b.Length -gt 0 -and $b[$b.Length - 1] -eq 10) ('{0} ends with a newline' -f $bat.Name)
+            # PowerShell 7 のウィンドウから実行しても Windows PowerShell 5.1 のコマンドを読めるよう、PSModulePath を空にしてから起動する
+            $text = [IO.File]::ReadAllText($bat.FullName)
+            Assert-True ($text.Contains("`r`nsetlocal`r`n")) ('{0}: setlocal' -f $bat.Name)
+            Assert-True ($text.IndexOf('set "PSModulePath="') -ge 0 -and $text.IndexOf('set "PSModulePath="') -lt $text.IndexOf('powershell.exe')) ('{0}: PSModulePath cleared before powershell.exe' -f $bat.Name)
         }
     }
     It '取得直後 (input\json が無い) でも既定の入力フォルダを作って案内し、例外にしない' {
@@ -562,7 +715,7 @@ try {
             Assert-Equal 'OK' (@($sh.cells | Where-Object { $_.r -eq 2 -and $_.c -eq 3 })[0].v -replace '正常', 'OK') ($cs.Name + ' status')
             Assert-Equal 'ID表記' (@($sh.cells | Where-Object { $_.r -eq 1 -and $_.c -eq 14 })[0].v) ($cs.Name + ' note column')
             Assert-True ((@($sh.cells | Where-Object { $_.r -eq 2 -and $_.c -eq 14 })[0].v) -like '省略表記 (完全な ID は不明*') ($cs.Name + ' note')
-            Assert-Equal 0 @($sh.links).Count ($cs.Name + ' no console link for abbreviated id')
+            Assert-Equal 0 @(Get-SheetLinks $sh).Count ($cs.Name + ' no console link for abbreviated id')
         }
     }
     It '省略表記と完全な ID が混在しても両方出力し、リンクは完全な ID と一意に一致した省略表記にだけ付ける' {
@@ -577,7 +730,7 @@ try {
         ) -join "`r`n"))
         & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $in -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } *>&1 | Out-Null
         $sh = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0]
-        $ids = @($sh.cells | Where-Object { $_.r -gt 1 -and $_.c -eq 2 } | Sort-Object r | ForEach-Object { $_.v })
+        $ids = @($sh.cells | Where-Object { $_.r -gt 1 -and $_.c -eq 2 } | Sort-Object r | ForEach-Object { Get-CellText $_.v })
         Assert-Equal 4 $ids.Count 'rows'
         Assert-Equal '...4e5f60718293a4b5' $ids[1] 'abbreviated kept'
         Assert-Equal '1-675714ff-aabbcc...' $ids[3] 'trailing ellipsis kept'
@@ -585,7 +738,7 @@ try {
         Assert-Equal '' $notes[0] 'full id: no note'
         Assert-True ($notes[1] -like '*完全な ID: 1-675714fb-3a1b2c3d4e5f60718293a4b5*同じ一覧*') ('resolved from list: ' + $notes[1])
         Assert-True ($notes[2] -like '省略表記 (完全な ID は不明*') ('unknown: ' + $notes[2])
-        $links = @($sh.links | Sort-Object r)
+        $links = @(Get-SheetLinks $sh | Sort-Object r)
         Assert-Equal 2 $links.Count 'links: full + uniquely resolved'
         Assert-Equal 2 $links[0].r 'link row full'
         Assert-Equal 3 $links[1].r 'link row resolved abbreviated'
@@ -707,7 +860,7 @@ try {
             $out = Join-Path $outDir ($sort + '.json')
             & $outil -InputPath $p -OutputPath $out -SortBy $sort -ExcelFactory { New-Object XRayMock.Application }
             $j = Get-Content -Raw -LiteralPath $out -Encoding UTF8 | ConvertFrom-Json
-            $ids = @($j.sheets[0].cells | Where-Object { $_.r -gt 1 -and $_.c -eq 2 } | Sort-Object r | ForEach-Object { $_.v.Substring($_.v.Length - 1) })
+            $ids = @($j.sheets[0].cells | Where-Object { $_.r -gt 1 -and $_.c -eq 2 } | Sort-Object r | ForEach-Object { $t = Get-CellText $_.v; $t.Substring($t.Length - 1) })
             if ($sort -eq 'ResponseTime') { Assert-Equal '2413' ($ids -join '') }
             else { Assert-Equal '3142' ($ids -join '') }
             $stats = @($j.sheets[1].cells | Where-Object { $_.r -eq 2 -and $_.c -ge 2 } | Sort-Object c | ForEach-Object { $_.v })
@@ -772,15 +925,16 @@ try {
         $out = Join-Path $tool 'report.json'
         & (Join-Path $tool 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $out -ExcelFactory { New-Object XRayMock.Application }
         $sh = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0]
-        Assert-Equal 1 $sh.links.Count
-        Assert-True ($sh.links[0].address.EndsWith($id)) 'validated trace envelope'
+        $shLinks = @(Get-SheetLinks $sh)
+        Assert-Equal 1 $shLinks.Count
+        Assert-True ($shLinks[0].address.EndsWith($id)) 'validated trace envelope'
 
         $second = @{ Id = $otherId; Segments = @(@{ Document = @{ id = 't' } }) } | ConvertTo-Json -Depth 8
         [IO.File]::WriteAllText((Join-Path $raw 'notepad.txt'), $second)
         $ambiguousOut = Join-Path $tool 'ambiguous.json'
         & (Join-Path $tool 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $ambiguousOut -ExcelFactory { New-Object XRayMock.Application }
         $ambiguous = ([IO.File]::ReadAllText($ambiguousOut) | ConvertFrom-Json).sheets[0]
-        Assert-Equal 0 $ambiguous.links.Count 'the raw .txt adds a second matching ID'
+        Assert-Equal 0 @(Get-SheetLinks $ambiguous).Count 'the raw .txt adds a second matching ID'
         Assert-True (($ambiguous.cells | Where-Object { $_.r -eq 2 -and $_.c -eq 14 }).v -like '*一致する候補が 2 件*') 'ambiguity reported'
     }
     It 'クリップボードから同じトレースを再保存しても前回の JSON を残し、先頭の角括弧ラベルも除去できる' {
@@ -947,6 +1101,13 @@ try {
         Assert-Equal 2 $LASTEXITCODE
         Assert-True (@($log | Where-Object { $_ -like '*2_ConvertJsonToExcel.bat*' }).Count -ge 1) 'guidance for Raw data'
     }
+    It 'トレース一覧のテキストを Raw data として渡すと、JSON の解析エラーではなく 3_FormatTraceList.bat を案内する' {
+        $dir = (New-Item -ItemType Directory -Path (Join-Path $outDir 'list-as-raw')).FullName
+        Copy-Item -LiteralPath (Join-Root 'samples\sample_tracelist_tab.txt') -Destination $dir
+        $log = & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $dir -OutputPath (Join-Path $outDir 'list-as-raw.json') -ExcelFactory { New-Object XRayMock.Application } 6>&1 | ForEach-Object { "$_" }
+        Assert-Equal 2 $LASTEXITCODE 'nothing to convert'
+        Assert-True (@($log | Where-Object { $_ -like '*トレース一覧のようです*3_FormatTraceList.bat*' }).Count -eq 1) 'guidance for a trace list'
+    }
     It 'CSV をクリップボードから直接または保存経由で取り込み、引用符付き URL と数値列を保持する' {
         $id = '1-67571503-00112233445566778899aabe'
         $clip = "Response time [ms],Trace ID,URL,Duration [ms]" + [Environment]::NewLine + ('12,{0},"https://example.test/a,b",50' -f $id)
@@ -997,6 +1158,49 @@ try {
             Assert-Equal 3 $LASTEXITCODE 'list partial exit'
             Assert-True (Test-Path -LiteralPath $listOut) 'list partial workbook'
         }
+    }
+    It 'トレース ID 名で保存した Raw data は ID の末尾 24 桁のシートになり、同じ ID の別版は _2 になる' {
+        $dir = (New-Item -ItemType Directory -Path (Join-Path $outDir 'idnames')).FullName
+        Copy-Item -LiteralPath (Join-Root 'samples\sample_trace_fault.json') -Destination (Join-Path $dir '1-675714fb-3a1b2c3d4e5f60718293a4b5.json')
+        Copy-Item -LiteralPath (Join-Root 'samples\sample_trace_ok_object_doc.json') -Destination (Join-Path $dir '1-675714fb-3a1b2c3d4e5f60718293a4b5_0a1b2c3d.json')
+        $out = Join-Path $outDir 'idnames.json'
+        & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $dir -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } *>&1 | Out-Null
+        $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
+        Assert-Equal 'Index,3a1b2c3d4e5f60718293a4b5,3a1b2c3d4e5f60718293a4b5_2' (@($j.sheets | ForEach-Object { $_.name }) -join ',')
+        $links = @(Get-SheetLinks $j.sheets[0] | Sort-Object r)
+        Assert-Equal "'3a1b2c3d4e5f60718293a4b5_2'!A1" $links[1].sub 'index links to the renamed sheets'
+    }
+    It '一覧の上やページの間にコピーされたタイトル行があっても、見出しの列名で読む' {
+        $txt = Join-Path $outDir 'titled.txt'
+        $out = Join-Path $outDir 'titled.json'
+        # 見出しが無いと推測処理になり、先に出てくる時間 (この例では Duration) を応答時間と取り違える
+        [IO.File]::WriteAllText($txt, ("トレース (1,000+)`r`nフィルタ: http.method = ""POST""`r`n" +
+            "Trace ID`tDuration`tResponse time`tHTTP method`tURL address`r`n" +
+            "1-67571503-00112233445566778899aab1`t2.5 s`t12 ms`tPOST`thttps://example.com/a`r`n" +
+            "トレース (1,000+)`r`n" +
+            "1-67571503-00112233445566778899aab2`t3 s`t15 ms`tPOST`thttps://example.com/a`r`n"), (New-Object Text.UTF8Encoding($false)))
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $txt -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } *>&1 | Out-Null
+        Assert-Equal 0 $LASTEXITCODE 'title lines are not invalid rows'
+        $cells = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0].cells
+        Assert-Equal 12 ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 9 }).v 'response time by header'
+        Assert-Equal 2500 ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 10 }).v 'duration by header'
+        Assert-Equal 15 ($cells | Where-Object { $_.r -eq 3 -and $_.c -eq 9 }).v 'second page'
+    }
+    It '詳細属性のノードの区切り線は 400 ノードを超えても引く (複数範囲にまとめて COM 呼び出しを抑える)' {
+        $subs = New-Object System.Collections.Generic.List[object]
+        for ($i = 0; $i -lt 450; $i++) { $s = 1000.0 + $i * 0.001; $subs.Add(@{ id = "n$i"; name = "work$i"; start_time = $s; end_time = $s + 0.0005; annotations = @{ k = $i; tenant = 'acme' } }) }
+        $m = Get-Model (New-Doc $subs 1.0)
+        $models = New-Object System.Collections.Generic.List[object]
+        $models.Add([pscustomobject]@{ SheetBase = 'groups'; Model = $m })
+        $xl = New-Object XRayMock.Application
+        [XRayMock.Application]::ResetCallCount()
+        [void](Export-XRayTraceWorkbook -Excel $xl -Models $models -OutputPath (Join-Path $outDir 'groups.json') -Buckets 40 *>&1)
+        $sheet = ([IO.File]::ReadAllText((Join-Path $outDir 'groups.json')) | ConvertFrom-Json).sheets[1]
+        $keyHeader = @($sheet.cells | Where-Object { $_.c -eq 4 -and $_.v -eq 'キー' })[0].r
+        $groupRows = @($sheet.cells | Where-Object { $_.c -eq 1 -and $_.r -gt $keyHeader -and $null -ne $_.v } | ForEach-Object { $_.r } | Sort-Object)
+        Assert-Equal 450 $groupRows.Count 'one group per node with attributes'
+        $withTop = @($sheet.cells | Where-Object { $_.c -eq 1 -and $_.r -gt ($keyHeader + 1) -and $null -ne $_.bd -and $null -ne $_.bd[1] })
+        Assert-Equal 449 $withTop.Count 'separator above every group except the first'
     }
     It 'Excel が保存できない長さの出力パスは Excel を起動する前に分かりやすく拒否する' {
         $long = Join-Path $outDir (('d' * 120) + '\' + ('e' * 100) + '.xlsx')

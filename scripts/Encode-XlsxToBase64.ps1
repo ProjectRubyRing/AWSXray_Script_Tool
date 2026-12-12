@@ -42,4 +42,8 @@ try {
     } else { [IO.File]::Move($tmp, $OutputPath) }
 } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
 Write-Host ("作成しました: {0}" -f $OutputPath) -ForegroundColor Green
-Write-Host ("元ファイル SHA256: {0}" -f (Get-FileHash -LiteralPath $InputPath -Algorithm SHA256).Hash)
+# SHA256 は .NET で計算する (Get-FileHash は Windows PowerShell 5.1 ではスクリプト モジュールの関数で、PSModulePath が
+# PowerShell 7 のモジュールを指していると使えない)。$bytes は上で読み込んだ元ファイルの内容
+$sha = [System.Security.Cryptography.SHA256]::Create()
+try { $hex = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') } finally { $sha.Dispose() }
+Write-Host ("元ファイル SHA256: {0}" -f $hex)

@@ -8,6 +8,8 @@
     - 同じ内容は二重に保存しない (コピーし直しや Enter の押し直しで重複しない)。
     - Enter で現在のクリップボードを取り込み直す。q で終了。
   -Manual: 従来どおり Enter を押したときだけ取り込む。-Once: 1 回だけ取り込んで終了。
+  自動取り込み中は、保存したときと取り込めなかったとき (JSON が途中で切れている等) に Windows の通知音を鳴らし、
+  ウィンドウのタイトルに件数を表示する (ブラウザを見たまま結果が分かるように)。音は config.psd1 の ClipboardSound または -NoSound で止める。
   AWS への接続は行わない (クリップボードを読むだけ)。
 #>
 [CmdletBinding()]
@@ -17,6 +19,7 @@ param(
     [switch]$Once,
     [switch]$Manual,
     [ValidateRange(100, 10000)][int]$PollMs = 500,
+    [switch]$NoSound,
     # テスト用: クリップボードの代わりに文字列を返すスクリプトブロックと、自動取り込みの最大ポーリング回数 (通常は指定しない)
     [scriptblock]$ClipboardProvider,
     [int]$MaxPolls = 0
@@ -26,6 +29,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'XRayCommon.ps1')
 
 $root = Get-ToolRoot
+$cfg = Get-ToolConfig
 if (-not $OutputDir) { $OutputDir = Join-Path (Join-Path $root 'input') 'json' }
 if (-not $TraceListDir) { $TraceListDir = Join-Path (Join-Path $root 'input') 'tracelist' }
 $OutputDir = Resolve-ToolPath $OutputDir
@@ -165,6 +169,24 @@ $script:Counts = @{ json = 0; tracelist = 0 }
 function Add-Count { param([string]$Result) if ($script:Counts.ContainsKey($Result)) { $script:Counts[$Result]++ } }
 function Get-CountText { return ('Raw data {0} 件 / 一覧 {1} 件' -f $script:Counts['json'], $script:Counts['tracelist']) }
 
+# 自動取り込み用の Windows API (クリップボードの更新番号・簡易編集モードの無効化) は XRayCommon.ps1 の Initialize-XRayClipboardWatch
+$script:SoundOn = $false
+function Invoke-WatchSound {
+    # 保存できたとき / 取り込めなかったとき (JSON が途中で切れている等) に Windows の通知音を鳴らす
+    param([string]$Result)
+    if (-not $script:SoundOn) { return }
+    try {
+        if ($Result -eq 'json' -or $Result -eq 'tracelist') { [System.Media.SystemSounds]::Asterisk.Play() }
+        elseif ($Result -eq 'invalid') { [System.Media.SystemSounds]::Hand.Play() }
+    } catch { Write-Verbose $_.Exception.Message }
+}
+
+function Set-WatchTitle {
+    # ブラウザを見ながらでも件数が分かるよう、ウィンドウのタイトル (タスクバー) に表示する
+    param([string]$Title)
+    try { $Host.UI.RawUI.WindowTitle = $Title } catch { Write-Verbose $_.Exception.Message }
+}
+
 Write-Host '=== X-Ray Raw data / トレース一覧 をクリップボードから保存 ==='
 Write-Host ("保存先: {0}" -f $OutputDir)
 Write-Host ("        {0} (トレース一覧)" -f $TraceListDir)
@@ -192,41 +214,78 @@ if (-not $canWatch) {
     exit 0
 }
 
+$useSequence = $false
+if (-not $ClipboardProvider) {
+    $useSequence = Initialize-XRayClipboardWatch
+    $script:SoundOn = [bool]$cfg.ClipboardSound -and -not $NoSound
+}
+$quickEditMode = -1
+if ($useSequence) { try { $quickEditMode = [XRayTool.ClipboardWatch]::DisableQuickEdit() } catch { Write-Verbose $_.Exception.Message } }
+$originalTitle = $null
+try { $originalTitle = $Host.UI.RawUI.WindowTitle } catch { Write-Verbose $_.Exception.Message }
+
 Write-Host ''
 Write-Host '自動取り込み中: ブラウザで Raw data やトレース一覧をコピー(Ctrl+C)するだけで保存します。この画面に戻る必要はありません。' -ForegroundColor Cyan
 Write-Host '  Enter: 今のクリップボードを取り込み直す    q: 終了' -ForegroundColor Cyan
-$last = $null
+if ($script:SoundOn) { Write-Host '  保存すると通知音が鳴り、取り込めなかったときは警告音が鳴ります (止める: config.psd1 の ClipboardSound = $false)' -ForegroundColor DarkGray }
+$last = $null        # 最後に処理したクリップボードの文字列
+$lastAt = [datetime]::MinValue
+$lastSeq = $null     # 最後に読んだクリップボードの更新番号
 $polls = 0
 $force = $false
-while ($true) {
-    if (-not $ClipboardProvider) {
-        while ([Console]::KeyAvailable) {
-            $key = [Console]::ReadKey($true)
-            if ($key.KeyChar -eq 'q' -or $key.KeyChar -eq 'Q' -or $key.Key -eq [ConsoleKey]::Escape) {
-                Write-Host ("終了: {0} を保存しました。" -f (Get-CountText))
-                exit 0
+$quit = $false
+try {
+    Set-WatchTitle ('X-Ray 取り込み中 - {0} (q で終了)' -f (Get-CountText))
+    while (-not $quit) {
+        if (-not $ClipboardProvider) {
+            while ([Console]::KeyAvailable) {
+                $key = [Console]::ReadKey($true)
+                if ($key.KeyChar -eq 'q' -or $key.KeyChar -eq 'Q' -or $key.Key -eq [ConsoleKey]::Escape) { $quit = $true; break }
+                if ($key.Key -eq [ConsoleKey]::Enter) { $force = $true }
             }
-            if ($key.Key -eq [ConsoleKey]::Enter) { $force = $true }
+            if ($quit) { break }
         }
-    }
-    $text = $null
-    try { $text = Read-ClipboardText } catch { Write-Verbose $_.Exception.Message }
-    if ($null -ne $text -and ($force -or -not [string]::Equals($text, $last, [StringComparison]::Ordinal))) {
-        $last = $text
-        if ($force -or -not [string]::IsNullOrWhiteSpace($text)) {
-            Write-Host ('{0:HH:mm:ss} クリップボードが変わりました' -f (Get-Date))
-            try {
-                Add-Count (Import-ClipboardText $text -Quiet:(-not $force))
-                Write-Host ('  [{0}]' -f (Get-CountText)) -ForegroundColor DarkGray
-            } catch {
-                Write-Warning ('取り込みに失敗しました。原因を解消し、Enter で同じ内容を再試行できます。詳細: {0}' -f $_.Exception.Message)
+        # 更新番号を使えるときは、番号が変わったときだけクリップボードを読む
+        $seq = $null
+        $changed = $true
+        if ($useSequence -and -not $force) {
+            $seq = [XRayTool.ClipboardWatch]::SequenceNumber()
+            $changed = $seq -ne $lastSeq
+        }
+        if ($changed) {
+            $text = $null
+            # 他のアプリがクリップボードを開いている瞬間は失敗する。番号は更新せず、次の機会に読み直す
+            try { $text = Read-ClipboardText } catch { Write-Verbose $_.Exception.Message }
+            if ($null -ne $text) {
+                if ($null -ne $seq) { $lastSeq = $seq }
+                # 内容が同じでも、更新番号が変わった (コピーし直した) ときは取り込み直す (判定は Test-XRayClipboardImport)
+                if (Test-XRayClipboardImport -Text $text -LastText $last -LastAt $lastAt -Now (Get-Date) -UseSequence:$useSequence -Force:$force) {
+                    $last = $text
+                    $lastAt = Get-Date
+                    if ($force -or -not [string]::IsNullOrWhiteSpace($text)) {
+                        Write-Host ('{0:HH:mm:ss} クリップボードが変わりました' -f (Get-Date))
+                        try {
+                            $result = Import-ClipboardText $text -Quiet:(-not $force)
+                            Add-Count $result
+                            Invoke-WatchSound $result
+                            Write-Host ('  [{0}]' -f (Get-CountText)) -ForegroundColor DarkGray
+                            Set-WatchTitle ('X-Ray 取り込み中 - {0} (q で終了)' -f (Get-CountText))
+                        } catch {
+                            Invoke-WatchSound 'invalid'
+                            Write-Warning ('取り込みに失敗しました。原因を解消し、Enter で同じ内容を再試行できます。詳細: {0}' -f $_.Exception.Message)
+                        }
+                    }
+                }
+                $force = $false
             }
         }
-        $force = $false
+        $polls++
+        if ($MaxPolls -gt 0 -and $polls -ge $MaxPolls) { break }
+        Start-Sleep -Milliseconds $PollMs
     }
-    $polls++
-    if ($MaxPolls -gt 0 -and $polls -ge $MaxPolls) { break }
-    Start-Sleep -Milliseconds $PollMs
+} finally {
+    if ($quickEditMode -ge 0) { try { [XRayTool.ClipboardWatch]::RestoreConsoleMode($quickEditMode) } catch { Write-Verbose $_.Exception.Message } }
+    if ($null -ne $originalTitle) { Set-WatchTitle $originalTitle }
 }
 Write-Host ("終了: {0} を保存しました。" -f (Get-CountText))
 exit 0

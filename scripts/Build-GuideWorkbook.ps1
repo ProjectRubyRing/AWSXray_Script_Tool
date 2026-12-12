@@ -21,7 +21,7 @@ function New-Rows { return , ([System.Collections.Generic.List[object]]::new()) 
 $usage = New-Rows
 $usage.Add(@('手順', '操作', '詳細'))
 $usage.Add(@('0', '前提', 'AWS CLI/SDK は使わない。マネジメントコンソールの閲覧のみ。AWS側の設定変更なし。Windows11 + Excel + PowerShell 5.1。'))
-$usage.Add(@('準備', '自動取り込みを起動', '1_SaveRawJsonFromClipboard.bat を起動し、ウィンドウを開いたままにする。以降はブラウザで Ctrl+C するだけで、Raw data は input\json、トレース一覧は input\tracelist に保存される (同じ内容は二重に保存しない。q で終了)。'))
+$usage.Add(@('準備', '自動取り込みを起動', '1_SaveRawJsonFromClipboard.bat を起動し、ウィンドウを開いたままにする。以降はブラウザで Ctrl+C するだけで、Raw data は input\json、トレース一覧は input\tracelist に保存される (同じ内容は二重に保存しない。q で終了)。保存すると通知音、取り込めなかったとき (コピーが途中で切れている等) は警告音が鳴り、ウィンドウのタイトルに件数が出る。'))
 $usage.Add(@('1', 'トレースを検索', 'CloudWatch コンソール > X-Ray トレース > トレースで期間とフィルタ式を指定。完全なトレース ID が分かっていれば検索欄に入力し、該当する詳細を開いて手順 4 へ。'))
 $usage.Add(@('2', 'トレース一覧をコピー', '検索結果の一覧表をマウスで範囲選択して Ctrl+C (ページごとに保存される)。1_ を使わない場合はメモ帳で input\tracelist\ に .txt 保存するか、クリップボードのまま 3_FormatTraceList_Clipboard.bat。'))
 $usage.Add(@('3', '一覧を整形', '3_FormatTraceList.bat をダブルクリック (ファイルのドラッグ＆ドロップも可)。output\XRay_TraceList_*.xlsx が作られて Excel で開く。'))
@@ -99,6 +99,7 @@ $o.Add(@('タイムライン', '注記', '「借り受け中に初期接続が�
 $o.Add(@('エラー/例外', '例外タイプ / メッセージ / スタック', 'cause.exceptions の内容(ステータスOKでも例外が記録されていれば表示)。例外情報が無い異常行は HTTP ステータスのみ表示。'))
 $o.Add(@('詳細属性', 'キー / 値', 'http / aws / sql / annotations / metadata など全属性を キー.パス 形式に展開。No はタイムラインの No。'))
 $o.Add(@('Index', 'シート別一覧', '各トレースシートへのリンク付き。Java / DB クエリ / DB 借り受け / 外部 の自己時間と初期接続の件数で比較できる。'))
+$o.Add(@('Index', 'シート名', 'JSON のファイル名。1_ で保存した <トレースID>.json は、トレース ID の末尾 24 桁 (コンソールの一覧で ID が省略表示されるときに見える部分)。完全な ID は Index と各シートの 2 行目。'))
 
 $T = Get-XRayTheme
 $xl = $null; $wb = $null

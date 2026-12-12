@@ -68,8 +68,9 @@ def main():
             v = cell.get("v")
             if v is not None:
                 x.value = v
-                if isinstance(v, str):
+                if isinstance(v, str) and not (v.startswith("=") and cell.get("nf") != "@"):
                     # Match Write-Rows: trace content, including leading "=", is literal text.
+                    # Only cells written as formulas (HYPERLINK links in General-format columns) stay formulas.
                     x.data_type = "s"
             nf = cell.get("nf")
             if nf and nf != "General":

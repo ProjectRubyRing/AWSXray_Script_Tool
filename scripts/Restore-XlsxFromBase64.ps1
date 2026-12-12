@@ -19,6 +19,17 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+
+function Get-Sha256Hex {
+    # Get-FileHash と同じ SHA256 (大文字の 16 進)。Get-FileHash は Windows PowerShell 5.1 ではスクリプト モジュールの関数で、
+    # PowerShell 7 のウィンドウから実行した場合など PSModulePath が PowerShell 7 のモジュールを指していると使えないため、.NET で計算する。
+    param([string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $fs = [IO.File]::OpenRead($Path)
+        try { return [BitConverter]::ToString($sha.ComputeHash($fs)).Replace('-', '') } finally { $fs.Dispose() }
+    } finally { $sha.Dispose() }
+}
 if (-not $InputPath) { $InputPath = Join-Path $root 'XRay_Guide.xlsx.base64.txt' }
 if (-not $OutputPath) { $OutputPath = Join-Path $root 'XRay_Guide.xlsx' }
 $InputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InputPath)
@@ -60,9 +71,9 @@ if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $di
 $tmp = Join-Path $dir ('.xray-' + [guid]::NewGuid().ToString('N') + '.tmp')
 try {
     [IO.File]::WriteAllBytes($tmp, $bytes)
-    $hash = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash
+    $hash = Get-Sha256Hex $tmp
     if ([IO.File]::Exists($OutputPath)) {
-        if ((Get-FileHash -LiteralPath $OutputPath -Algorithm SHA256 -ErrorAction Stop).Hash -eq $hash) {
+        if ((Get-Sha256Hex $OutputPath) -eq $hash) {
             Write-Host ("復元済み: {0} (SHA256: {1})" -f $OutputPath, $hash)
             exit 0
         }
@@ -83,7 +94,7 @@ try {
     if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
 }
 
-$hash = (Get-FileHash -LiteralPath $OutputPath -Algorithm SHA256).Hash
+$hash = Get-Sha256Hex $OutputPath
 Write-Host ("復元しました: {0} ({1:N0} bytes)" -f $OutputPath, $bytes.Length) -ForegroundColor Green
 Write-Host ("SHA256: {0}" -f $hash)
 exit 0

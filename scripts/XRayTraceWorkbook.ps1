@@ -240,7 +240,7 @@ function Write-XRayTimelineTable {
 }
 
 function Write-TraceSheet {
-    param($Wb, $Ws, $Model, [int]$BucketCount, $Theme, [switch]$NoDetails, [switch]$NoIndex)
+    param($Wb, $Ws, $Model, [int]$BucketCount, $Theme, [switch]$NoDetails, [switch]$NoIndex, [string]$Region)
     $T = $Theme
     $NB = $BucketCount
     $nodes = $Model.Nodes.ToArray()
@@ -510,16 +510,18 @@ function Write-TraceSheet {
     Write-XRaySectionTitle -Ws $Ws -Row $row -Text 'エラー / 例外' -Note 'Fault・Error・Throttle のノードと、例外 (cause) が記録されたノード。No はタイムラインの No。' -LastCol $lastCol -Theme $T
     $row++
     $eh = [System.Collections.Generic.List[object]]::new()
-    $eh.Add(@('No', '名前', '分類', '状態', '例外タイプ : メッセージ  (次の行: スタック 上位8)'))
+    $eh.Add(@('No', '名前', '分類', '状態', '例外タイプ : メッセージ  (次の行: スタック 上位32。残りは詳細属性の cause)'))
     [void](Write-Rows -Ws $Ws -Row $row -Col 1 -Rows $eh -AsText -HeaderRows 1)
     Set-XRayHeaderRow (Get-XRayRange $Ws $row 1 $row $lastCol) $T
     $row++
     $errRows = [System.Collections.Generic.List[object]]::new()
     $IDict = [System.Collections.IDictionary]
+    $exIndex = Get-XRayExceptionIndex $nodes
     foreach ($n in $nodes) {
-        # Get-NodeErrorRows が行を返すのは、異常ステータスか cause (例外) のあるノードだけ。それ以外は関数を呼ばない (性能)
-        if (($n.Status -eq 'OK' -or $n.Status -eq 'Pending') -and $n.Doc['cause'] -isnot $IDict) { continue }
-        foreach ($e in @(Get-NodeErrorRows $n)) {
+        # Get-NodeErrorRows が行を返すのは、異常ステータスか cause (例外・例外 ID) のあるノードだけ。それ以外は関数を呼ばない (性能)
+        $nodeCause = $n.Doc['cause']
+        if (($n.Status -eq 'OK' -or $n.Status -eq 'Pending') -and $nodeCause -isnot $IDict -and $nodeCause -isnot [string]) { continue }
+        foreach ($e in @(Get-NodeErrorRows $n $exIndex)) {
             $msg = $e.Type
             if ($e.Message) { $msg = '{0} : {1}' -f $e.Type, $e.Message }
             $errRows.Add(@($n.Row, (ConvertTo-CellText $n.Name -SingleLine), $byKey[$n.Category].Label, $n.Status, (ConvertTo-CellText $msg -SingleLine)))
@@ -609,15 +611,19 @@ function Write-TraceSheet {
 
     # 上部のリンク (Index へ戻る・各セクションへ移動)。HYPERLINK 関数をまとめて書き込む (Hyperlinks.Add はリンクごとに COM 呼び出しが要る)
     $sheetRef = "#'" + $Ws.Name.Replace("'", "''") + "'!A"
-    $links = [object[]]::new(5)   # B4:F4
-    if (-not $NoIndex) { $links[0] = New-XRayLinkFormula "#'Index'!A1" 'Index に戻る' }
-    $links[1] = New-XRayLinkFormula ($sheetRef + $timelineSection) 'タイムライン'
-    $links[2] = New-XRayLinkFormula ($sheetRef + $dbSection) 'DB接続'
-    $links[3] = New-XRayLinkFormula ($sheetRef + $errorSection) '例外'
-    if (-not $NoDetails) { $links[4] = New-XRayLinkFormula ($sheetRef + $detailSection) '詳細属性' }
+    $links = [System.Collections.Generic.List[object]]::new()
+    if (-not $NoIndex) { $links.Add((New-XRayLinkFormula "#'Index'!A1" 'Index に戻る')) } else { $links.Add($null) }
+    $links.Add((New-XRayLinkFormula ($sheetRef + $timelineSection) 'タイムライン'))
+    $links.Add((New-XRayLinkFormula ($sheetRef + $dbSection) 'DB接続'))
+    $links.Add((New-XRayLinkFormula ($sheetRef + $errorSection) '例外'))
+    if (-not $NoDetails) { $links.Add((New-XRayLinkFormula ($sheetRef + $detailSection) '詳細属性')) } else { $links.Add($null) }
+    $consoleUrl = Get-XRayConsoleTraceUrl $Region $Model.TraceId
+    if ($consoleUrl) { $links.Add((New-XRayLinkFormula $consoleUrl 'コンソール')) }
+    $formulaCols = [int[]]::new($links.Count)
+    for ($li = 0; $li -lt $links.Count; $li++) { $formulaCols[$li] = $li }
     $linkRows = [System.Collections.Generic.List[object]]::new()
-    $linkRows.Add($links)
-    [void](Write-Rows -Ws $Ws -Row 4 -Col 2 -Rows $linkRows -AsText -FormulaColumns @(0, 1, 2, 3, 4))
+    $linkRows.Add($links.ToArray())
+    [void](Write-Rows -Ws $Ws -Row 4 -Col 2 -Rows $linkRows -AsText -FormulaColumns $formulaCols)
 
     if ($overall -ne 'OK' -and $T.StatusFill.ContainsKey($overall)) { try { $Ws.Tab.Color = $T.StatusFill[$overall] } catch { Write-Verbose $_.Exception.Message } }
     Set-XRaySheetView -Workbook $Wb -Ws $Ws -SplitRow 4 -SplitColumn 2
@@ -638,7 +644,7 @@ function Write-TraceSheet {
 }
 
 function Write-IndexSheet {
-    param($Wb, $Ws, $IndexRows, $Theme)
+    param($Wb, $Ws, $IndexRows, $Theme, [string]$Region)
     $T = $Theme
     $c = Get-XRayCell $Ws 1 1
     $c.Value2 = 'AWS X-RAY  トレース一覧'
@@ -670,13 +676,20 @@ function Write-IndexSheet {
         # シート名の列は各トレースのシートへのリンク (HYPERLINK 関数をまとめて書き込む。Hyperlinks.Add はリンクごとに COM 呼び出しが要る)
         $sheetLink = New-XRayLinkFormula ("#'" + ([string]$i.Sheet).Replace("'", "''") + "'!A1") ([string]$i.Sheet)
         if (-not $sheetLink) { $sheetLink = [string]$i.Sheet }
-        $rows.Add(@($n, $sheetLink, (ConvertTo-CellText $i.TraceId -SingleLine), $i.Start, $i.TotalMs, $i.Status,
+        $idText = ConvertTo-CellText $i.TraceId -SingleLine
+        $idCell = [string]$idText
+        $traceUrl = Get-XRayConsoleTraceUrl $Region $i.TraceId
+        if ($traceUrl) {
+            $idLink = New-XRayLinkFormula $traceUrl $idText
+            if ($idLink) { $idCell = $idLink }
+        }
+        $rows.Add(@($n, $sheetLink, $idCell, $i.Start, $i.TotalMs, $i.Status,
                 $i.AppMs, $i.DbQueryMs, $i.DbBorrowMs, $i.DbConnects, $i.RemoteMs,
                 $i.Segments, $i.Subsegments, $i.Faults, $i.Errors, $i.Throttles, (ConvertTo-CellText $i.RootUrl -SingleLine), (ConvertTo-CellText $i.Source -SingleLine)))
         $n++
     }
     $first = $hr + 1
-    [void](Write-Rows -Ws $Ws -Row $first -Col 1 -Rows $rows -AsText -FormulaColumns @(1))
+    [void](Write-Rows -Ws $Ws -Row $first -Col 1 -Rows $rows -AsText -FormulaColumns @(1, 2))
     $last = $first + $rows.Count - 1
     Set-XRayHairlines $Ws $first 1 $last $ncol $T
     (Get-XRayRange $Ws $first 2 $last 2).Font.Color = $T.Ink
@@ -706,7 +719,7 @@ function Write-IndexSheet {
 
 function Export-XRayTraceWorkbook {
     # Models: @{ SheetBase; Model } の一覧。Excel: Excel.Application (COM) またはテスト用の模擬。
-    param($Excel, $Models, [string]$OutputPath, [int]$Buckets, [switch]$NoIndex, [switch]$NoDetails)
+    param($Excel, $Models, [string]$OutputPath, [int]$Buckets, [switch]$NoIndex, [switch]$NoDetails, [string]$Region)
     $T = Get-XRayTheme
     $wb = New-XRayWorkbook $Excel 1
     Set-XRayWorkbookFont $wb $T
@@ -725,14 +738,14 @@ function Export-XRayTraceWorkbook {
         }
         $sheetName = ConvertTo-SafeSheetName -Name $item.SheetBase -Used $used
         $ws.Name = $sheetName
-        $info = Write-TraceSheet -Wb $wb -Ws $ws -Model $item.Model -BucketCount $Buckets -Theme $T -NoDetails:$NoDetails -NoIndex:$NoIndex
+        $info = Write-TraceSheet -Wb $wb -Ws $ws -Model $item.Model -BucketCount $Buckets -Theme $T -NoDetails:$NoDetails -NoIndex:$NoIndex -Region $Region
         $info | Add-Member -NotePropertyName Sheet -NotePropertyValue $sheetName
         $info | Add-Member -NotePropertyName Source -NotePropertyValue $item.Model.SourceName
         $indexRows.Add($info)
         Write-Host ("  [出力] シート '{0}' : {1}" -f $sheetName, $item.Model.TraceId)
         $k++
     }
-    if ($null -ne $indexSheet) { Write-IndexSheet -Wb $wb -Ws $indexSheet -IndexRows $indexRows -Theme $T }
+    if ($null -ne $indexSheet) { Write-IndexSheet -Wb $wb -Ws $indexSheet -IndexRows $indexRows -Theme $T -Region $Region }
     $wb.Worksheets.Item(1).Activate()
     $wb.SaveAs($OutputPath, 51)
     return , $wb

@@ -98,13 +98,14 @@ foreach ($f in $files) {
     try {
         # 同じ内容のファイル (同じ Raw data を二重に保存・コピーしたもの) は 1 回だけ変換する
         $bytes = [IO.File]::ReadAllBytes($f.FullName)
-        $hash = [BitConverter]::ToString($sha.ComputeHash($bytes))
+        $text = ConvertFrom-ToolTextBytes -Bytes $bytes -Path $f.FullName
+        # BOM の有無や UTF-16 / ANSI で保存し直しただけの同じ Raw data は 1 回だけ変換する
+        $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text)))
         if ($seenHashes.ContainsKey($hash)) {
             Write-Host ("  [スキップ] {0} : {1} と同じ内容" -f $f.Name, $seenHashes[$hash]) -ForegroundColor DarkGray
             continue
         }
         $seenHashes[$hash] = $f.Name
-        $text = ConvertFrom-ToolTextBytes -Bytes $bytes -Path $f.FullName
         # よくある取り違え: トレース一覧 (input\tracelist 用) を Raw data として渡した。JSON の解析エラーではなく正しい手順を案内する
         if (-not $text.Contains('{') -and (Get-ClipboardContentKind $text) -eq 'tracelist') {
             $failed.Add($f.Name)
@@ -147,7 +148,7 @@ if ($models.Count -eq 0) { Write-Host '出力可能なトレースがありま�
 
 $OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -ExcelFactory $ExcelFactory -WriteWorkbook {
     param($xl, $savePath)
-    Export-XRayTraceWorkbook -Excel $xl -Models $models -OutputPath $savePath -Buckets $Buckets -NoIndex:$NoIndex -NoDetails:$NoDetails
+    Export-XRayTraceWorkbook -Excel $xl -Models $models -OutputPath $savePath -Buckets $Buckets -NoIndex:$NoIndex -NoDetails:$NoDetails -Region ([string]$cfg.Region)
 }
 Write-Host ("完了: {0}" -f $OutputPath) -ForegroundColor Green
 if ($failed.Count -gt 0) { Write-Host ("処理できなかった入力: {0}" -f ($failed -join ', ')) -ForegroundColor Yellow }

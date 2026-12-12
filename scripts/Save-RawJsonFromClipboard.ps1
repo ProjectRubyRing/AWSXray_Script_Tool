@@ -92,8 +92,7 @@ function Save-RawJsonText {
         foreach ($trace in $traces) {
             if ($trace.Error) { throw $trace.Error }
             if ($trace.Docs.Count -eq 0) { throw 'セグメントが含まれていません。' }
-            $model = New-XRayTraceModel -TraceInfo $trace
-            $traceId = $model.TraceId
+            $traceId = Get-XRayTraceIdFast -TraceInfo $trace
         }
     } catch {
         Write-Host ("  X-RayのJSONとして解釈できません: {0}" -f $_.Exception.Message) -ForegroundColor Red

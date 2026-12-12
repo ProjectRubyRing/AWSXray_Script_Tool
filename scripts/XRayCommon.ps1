@@ -222,6 +222,16 @@ function Get-TraceIdKind {
     return $null
 }
 
+function Get-XRayConsoleTraceUrl {
+    # トレース詳細 (CloudWatch コンソールの X-Ray トレース) を開く URL。完全な X-Ray 形式の ID だけ。
+    # 省略表記や不正な ID から URL は作らない (開いた先が別トレースや検索エラーになる)。
+    param([string]$Region, [string]$TraceId)
+    if ([string]::IsNullOrWhiteSpace($Region) -or [string]::IsNullOrWhiteSpace($TraceId)) { return $null }
+    $id = $TraceId.Trim()
+    if (-not $script:IdFullRx.IsMatch($id)) { return $null }
+    return ('https://{0}.console.aws.amazon.com/cloudwatch/home?region={0}#xray:traces/{1}' -f $Region.Trim(), $id.ToLowerInvariant())
+}
+
 function Get-XRaySheetBaseName {
     # トレースのシート名の元にする文字列。1_SaveRawJsonFromClipboard が付けるファイル名 (<トレースID>.json) は 35 文字あり、
     # シート名の上限 (31 文字) で末尾が切れていた。コンソールの一覧は ID の先頭を省略して末尾を表示する (例: ...6065bc2f6c06c6684) ため、
@@ -567,6 +577,58 @@ function Test-IsAncestor {
     return $false
 }
 
+function Get-XRayTraceIdFast {
+    # トレース ID の取得と、ID 重複・trace_id 不整合の検査だけを行う。New-XRayTraceModel と同じ理由で拒否する。
+    # クリップボード保存と一覧の省略 ID 照合は、Excel 用のノード (HTTP・リソース・時刻) を作る必要がない。
+    param($TraceInfo)
+    if ($TraceInfo.Error) { throw $TraceInfo.Error }
+    $traceId = [string]$TraceInfo.TraceId
+    $seen = @{}
+    $IDict = [System.Collections.IDictionary]
+    $stack = [System.Collections.Generic.Stack[object]]::new()
+    foreach ($doc in $TraceInfo.Docs) { if ($doc -is $IDict) { $stack.Push($doc) } }
+    while ($stack.Count -gt 0) {
+        $src = $stack.Pop()
+        $id = [string]$src['id']
+        if ([string]::IsNullOrWhiteSpace($id)) { throw 'セグメント ID がありません。' }
+        if ($seen.ContainsKey($id)) { throw ('セグメント ID が重複しています (二重集計防止): {0}' -f $id) }
+        $seen[$id] = $true
+        $docTraceId = [string]$src['trace_id']
+        if ($docTraceId) {
+            if ($traceId -and $traceId -ne $docTraceId) { throw 'トレース ID とセグメントの trace_id が一致しません。' }
+            $traceId = $docTraceId
+        }
+        $subs = $src['subsegments']
+        if ($null -eq $subs) { continue }
+        $list = @($subs)
+        for ($k = 0; $k -lt $list.Count; $k++) {
+            $sub = $list[$k]
+            if ($sub -is $IDict) { $stack.Push($sub) }
+            elseif ($null -ne $sub) { throw 'subsegments に不正な要素があります。' }
+        }
+    }
+    return $traceId
+}
+
+function Get-XRayExceptionIndex {
+    # トレース内の cause.exceptions[].id → 例外オブジェクト。別セグメントの "cause": "<id>" 参照を解決する。
+    param($Nodes)
+    $map = @{}
+    $IDict = [System.Collections.IDictionary]
+    foreach ($n in $Nodes) {
+        $cause = $n.Doc['cause']
+        if ($cause -isnot $IDict) { continue }
+        $list = $cause['exceptions']
+        if ($null -eq $list) { continue }
+        foreach ($ex in @($list)) {
+            if ($ex -isnot $IDict) { continue }
+            $id = [string]$ex['id']
+            if ($id -and -not $map.ContainsKey($id)) { $map[$id] = $ex }
+        }
+    }
+    return $map
+}
+
 function New-XRayTraceModel {
     param($TraceInfo, [string]$SourceName)
 
@@ -661,8 +723,9 @@ function Get-XRaySortedKeys {
     return , $keys
 }
 
-# 詳細属性に出さないキー (タイムラインの列やエラー欄に出すもの)。大文字小文字は区別しない
-$script:XRayDetailSkipKeys = [System.Collections.Generic.HashSet[string]]::new([string[]]@('id', 'parent_id', 'name', 'start_time', 'end_time', 'subsegments', 'trace_id', 'type', 'cause'), [StringComparer]::OrdinalIgnoreCase)
+# 詳細属性に出さないキー (タイムラインの列に出すもの)。cause はエラー欄が要約だけなので、working_directory や
+# 9 フレーム目以降を失わないよう詳細属性に残す。大文字小文字は区別しない
+$script:XRayDetailSkipKeys = [System.Collections.Generic.HashSet[string]]::new([string[]]@('id', 'parent_id', 'name', 'start_time', 'end_time', 'subsegments', 'trace_id', 'type'), [StringComparer]::OrdinalIgnoreCase)
 
 function Get-NodeDetailRows {
     # ノードの属性 (http / aws / sql / annotations / metadata など) を「キー.パス, 値」の行に展開する。
@@ -733,29 +796,52 @@ function Get-NodeDetailRows {
 
 function Get-NodeErrorRows {
     # 戻り値: @{ Type; Message; Stack } の配列。異常ノードと、例外が記録されたノード (ステータスOKでも) が対象。
-    param($Node)
+    # ExceptionIndex: Get-XRayExceptionIndex の結果。cause が例外 ID の文字列なら、その例外の内容を出す。
+    param($Node, $ExceptionIndex)
     $out = [System.Collections.Generic.List[object]]::new()
-    $cause = Get-Val $Node.Doc 'cause'
-    $hasExceptions = ($cause -is [System.Collections.IDictionary]) -and (@(Get-Val $cause 'exceptions' | Where-Object { $_ -is [System.Collections.IDictionary] }).Count -gt 0)
-    if ($Node.Status -in @('OK', 'Pending') -and -not $hasExceptions) { return }
+    $cause = $Node.Doc['cause']
+    $referencedId = $null
+    if ($cause -is [string] -and $ExceptionIndex -is [System.Collections.IDictionary] -and $ExceptionIndex.ContainsKey($cause)) {
+        $referencedId = $cause
+        $cause = @{ exceptions = @($ExceptionIndex[$cause]) }
+    }
+    $hasExceptions = $false
+    if ($cause -is [System.Collections.IDictionary]) {
+        $exList = $cause['exceptions']
+        if ($null -ne $exList) {
+            foreach ($ex in @($exList)) { if ($ex -is [System.Collections.IDictionary]) { $hasExceptions = $true; break } }
+        }
+    }
+    $causeText = $Node.Doc['cause'] -is [string] -and -not [string]::IsNullOrWhiteSpace([string]$Node.Doc['cause'])
+    if ($Node.Status -in @('OK', 'Pending') -and -not $hasExceptions -and -not $causeText) { return }
     $found = $false
     if ($cause -is [System.Collections.IDictionary]) {
-        foreach ($ex in @(Get-Val $cause 'exceptions')) {
+        $exList = $cause['exceptions']
+        if ($null -eq $exList) { $exList = @() }
+        foreach ($ex in @($exList)) {
             if ($ex -isnot [System.Collections.IDictionary]) { continue }
             $found = $true
-            $frames = @()
-            foreach ($f in @(Get-Val $ex 'stack' | Select-Object -First 8)) {
-                if ($f -is [System.Collections.IDictionary]) {
-                    $loc = [string](Get-Val $f 'path')
-                    $ln = Get-Val $f 'line'
-                    if ($null -ne $ln) { $loc = '{0}:{1}' -f $loc, $ln }
-                    $label = [string](Get-Val $f 'label')
-                    if ($loc) { $frames += ('{0} ({1})' -f $label, $loc) } else { $frames += $label }
-                }
+            $frames = [System.Collections.Generic.List[string]]::new()
+            $stack = $ex['stack']
+            $stackItems = @()
+            if ($null -ne $stack) { $stackItems = @($stack) }
+            # エラー欄は読みやすさのため 32 フレームまで。残りは詳細属性の cause に残る
+            $limit = 32
+            if ($stackItems.Count -lt $limit) { $limit = $stackItems.Count }
+            for ($fi = 0; $fi -lt $limit; $fi++) {
+                $f = $stackItems[$fi]
+                if ($f -isnot [System.Collections.IDictionary]) { continue }
+                $loc = [string]$f['path']
+                $ln = $f['line']
+                if ($null -ne $ln -and $ln -isnot [bool]) { $loc = '{0}:{1}' -f $loc, $ln }
+                $label = [string]$f['label']
+                if ($loc) { $frames.Add(('{0} ({1})' -f $label, $loc)) } else { $frames.Add($label) }
             }
-            $type = [string](Get-Val $ex 'type')
+            if ($stackItems.Count -gt 32) { $frames.Add(('… 他 {0} フレーム (詳細属性の cause を参照)' -f ($stackItems.Count - 32))) }
+            $type = [string]$ex['type']
             if (-not $type) { $type = $Node.Status }
-            $message = [regex]::Replace([string](Get-Val $ex 'message'), '\s+', ' ').Trim()
+            $message = [regex]::Replace([string]$ex['message'], '\s+', ' ').Trim()
+            if ($referencedId) { $message = ('{0} (cause 参照: {1})' -f $message, $referencedId).Trim() }
             $out.Add([pscustomobject]@{
                     Type    = $type
                     Message = $message

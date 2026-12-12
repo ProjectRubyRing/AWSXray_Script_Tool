@@ -115,10 +115,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\ConvertTo-XRay
 ### 1. Raw data JSON → Excel 変換（`2_ConvertJsonToExcel.bat`）
 
 各トレースを別のワークシートに出力し、先頭に全体の `Index` シートを作成します。
-シート名は JSON のファイル名です。1_ で保存したファイル（`<トレースID>.json`）は、トレース ID の末尾 24 桁をシート名にします（シート名は 31 文字までのため、以前は ID の末尾が切れていました。コンソールの一覧で ID が省略表示されるときに見える末尾と同じ部分で探せます）。完全な ID は各シートの 2 行目と Index にあります。
+シート名は JSON のファイル名です。1_ で保存したファイル（`<トレースID>.json`）は、トレース ID の末尾 24 桁をシート名にします（シート名は 31 文字までのため、以前は ID の末尾が切れていました。コンソールの一覧で ID が省略表示されるときに見える末尾と同じ部分で探せます）。完全な ID は各シートの 2 行目と Index にあります。Index のトレース ID は、完全な ID のときコンソールの該当トレースへのリンクです。
 配色はモノトーン（黒・グレー・白）が基調で、色は「処理の分類」と「異常ステータス」にだけ使います。
 
-各トレースシートは次の 6 セクションです。上部のリンクでタイムライン・DB 接続・例外・詳細属性へ移動し、Index に戻れます。上部 4 行と左端 2 列はスクロールしても表示されます。
+各トレースシートは次の 6 セクションです。上部のリンクでタイムライン・DB 接続・例外・詳細属性へ移動し、Index に戻れます。トレース ID が完全な形式のときは「コンソール」リンクで CloudWatch の該当トレースを開きます（リージョンは `config.psd1`）。上部 4 行と左端 2 列はスクロールしても表示されます。
 
 1. **サマリ**  
    トレースID、開始時刻（ローカル / UTC）、所要時間（セグメントから算出・JSON の Duration）、ステータス（Fault / Throttle / Error / Pending / OK）、セグメント数/サブセグメント数、ルートの HTTP メソッド/URL/ステータス、関与サービス、**DB クエリ / DB プール借り受け / DB 初期接続の件数・合計・最大**、`LimitExceeded`。初期接続が 1 件以上あると紫の太字で表示します。同じ分類の入れ子（例: ラッパー DataSource の `getConnection` の内側の `HikariDataSource.getConnection`、`createPoolEntry` の内側の `Driver.connect`）は外側で 1 回と数え、内側の行には注記を付けます。
@@ -129,16 +129,16 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\ConvertTo-XRay
 4. **セグメント タイムライン**  
    親子階層順にインデント（`└`）表示し、分類・状態・HTTP・開始[ms]・所要[ms]・自己[ms]・ガントチャート風のバー・注記・Origin/Namespace・URL/SQL・ID/親ID を表示します。先頭の「全体」行は、各時点で最も時間を占めた処理の分類です。
 5. **エラー / 例外**  
-   Fault / Error / Throttle のノードと、例外（`cause`）が記録されたノードの例外タイプ・メッセージ・スタック（上位8フレーム）。
+   Fault / Error / Throttle のノードと、例外（`cause`）が記録されたノードの例外タイプ・メッセージ・スタック（上位32フレーム。それ以降は詳細属性）。`cause` が別セグメントの例外 ID だけのときは、同じトレース内の例外を参照して内容を出します。
 6. **詳細属性**  
-   `http` / `aws` / `sql` / `annotations` / `metadata` などの全フィールドを `キー.パス` 形式で展開します（No はタイムラインの No）。
+   `http` / `aws` / `sql` / `annotations` / `metadata` / `cause`（作業ディレクトリ、全スタック、remote など）を `キー.パス` 形式で展開します（No はタイムラインの No）。
 
 #### 分類と色
 
 | 分類 | 色 | 判定に使うトレースの情報 |
 |---|---|---|
 | Java処理 | グレー | セグメント本体（API Gateway など AWS マネージドの origin 以外）と、namespace の無いローカルのサブセグメント |
-| DBクエリ | 青 | `sql` 属性、`db.system` / `db.statement` などの属性（annotations / metadata）、DynamoDB 呼び出し |
+| DBクエリ | 青 | `sql` 属性、`db.system` / `db.statement` などの属性（annotations / metadata）、DynamoDB 呼び出し。`namespace` が `aws` でも、これらの記録があれば DB クエリです（RDS Data API など） |
 | DB借り受け | 黄土 | 名前（または `code.function`）が `getConnection` / `borrowConnection` / `acquireConnection` などで、DB 関連属性・クラス名・親ノードなどの根拠がある |
 | DB初期接続 | 紫 | DB の文脈（`sql`・`db.*` 属性、借り受けの内側、名前に jdbc / datasource / pool / Driver など）での `connect` / `createConnection` / `newConnection` など |
 | 外部/AWS | 淡いグレー | namespace が `remote` / `aws`、HTTP の URL、AWS SDK の operation、API Gateway・Lambda サービスなどのセグメント |

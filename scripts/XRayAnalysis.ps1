@@ -135,12 +135,14 @@ function Get-XRayNodeCategory {
         return 'App'
     }
 
-    # 明示的な HTTP/AWS 呼び出しは、親が DB でも DB 接続と誤認しない。
+    # DynamoDB は sql / db.* が無くても DB クエリ。HTTP リクエストが一緒に付いていても Remote にしない。
+    # 旧 SDK のサブセグメント名は AmazonDynamoDBv2。table_name があれば名前が違っても同じ。
+    $nm = $Node.Name
+    if ($ns -eq 'aws' -and ($awsTable -or $nm -eq 'DynamoDB' -or $nm -eq 'AmazonDynamoDB' -or $nm -eq 'AmazonDynamoDBv2')) { return 'DbQuery' }
+    # 明示的な HTTP 呼び出しは、親が DB でも DB 接続と誤認しない。sql / db.* がある呼び出しは下で DB クエリにする。
     if (-not $hasDbAttr -and ($httpUrl -or $httpMethod)) { return 'Remote' }
-    if ($ns -eq 'aws') {
-        if ($Node.Name -eq 'DynamoDB' -or $awsTable) { return 'DbQuery' }
-        return 'Remote'
-    }
+    # namespace=aws でも sql / db.* / getConnection / connect はここで Remote にせず、下の DB 判定へ進む。
+    # (RDS Data API や aws 名前空間付きの SQL 計装を外部呼び出しに落とさない)
     $parentCat = $null
     if ($null -ne $Node.Parent) { $parentCat = $Node.Parent.Category }
     $inDbContext = $hasDbAttr -or ($parentCat -in @('DbBorrow', 'DbConnect', 'DbQuery'))
@@ -156,8 +158,9 @@ function Get-XRayNodeCategory {
     }
 
     if ($inDbContext -and -not $hasStatement) {
+        # inDbContext は sql / db.* / 親の DB 分類 / JDBC らしい名前が無いと真にならない。namespace=aws だけでは借り受けにしない。
         foreach ($c in $cands) { if ($script:XRayConnectRx.IsMatch($c)) { return 'DbConnect' } }
-        if ($ns -ne 'aws') { foreach ($c in $cands) { if ($script:XRayBorrowRx.IsMatch($c)) { return 'DbBorrow' } } }
+        foreach ($c in $cands) { if ($script:XRayBorrowRx.IsMatch($c)) { return 'DbBorrow' } }
     }
     if ($hasDbAttr) { return 'DbQuery' }
     $inherit = -not $ns -and $parentCat -in @('Remote', 'DbQuery')

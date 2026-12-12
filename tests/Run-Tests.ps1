@@ -218,6 +218,57 @@ It '多数のノード (4,000) でも構築と解析の時間がノード数の 
     Assert-True ((Get-Node $m 'b700').Note -like '*借り受け中に初期接続*') 'connect below borrow'
     Assert-True ($sec -lt 30) ("model + analysis took {0:0.0} s" -f $sec)
 }
+It 'namespace=aws でも sql / db.* / JDBC の借り受けは DB に分類し、DynamoDB クライアント名と S3 は分けて扱う' {
+    $m = Get-Model (New-Doc @(
+            @{ id = 'q'; name = 'RDS'; namespace = 'aws'; start_time = 1000.1; end_time = 1000.2; sql = @{ sanitized_query = 'SELECT 1' } },
+            @{ id = 'd'; name = 'ExecuteStatement'; namespace = 'aws'; start_time = 1000.3; end_time = 1000.4; metadata = @{ default = @{ 'db.statement' = 'SELECT 1'; 'db.system' = 'postgresql' } } },
+            @{ id = 'b'; name = 'HikariDataSource.getConnection'; namespace = 'aws'; start_time = 1000.5; end_time = 1000.55; metadata = @{ default = @{ 'db.system' = 'postgresql' } } },
+            @{ id = 'dyn'; name = 'AmazonDynamoDBv2'; namespace = 'aws'; start_time = 1000.6; end_time = 1000.7 },
+            @{ id = 's3'; name = 'S3'; namespace = 'aws'; start_time = 1000.8; end_time = 1000.9; aws = @{ operation = 'GetObject' } }
+        ))
+    Assert-Equal 'DbQuery' (Get-Node $m 'q').Category 'aws sql'
+    Assert-Equal 'DbQuery' (Get-Node $m 'd').Category 'aws db.statement'
+    Assert-Equal 'DbBorrow' (Get-Node $m 'b').Category 'aws borrow with db.system'
+    Assert-Equal 'DbQuery' (Get-Node $m 'dyn').Category 'dynamo client name'
+    Assert-Equal 'Remote' (Get-Node $m 's3').Category 's3 stays remote'
+}
+It 'cause の作業ディレクトリと残りのスタックは詳細属性に残り、例外 ID の参照は解決する' {
+    $frames = (1..34 | ForEach-Object { '{"label":"f' + $_ + '","path":"App.java","line":' + $_ + '}' }) -join ','
+    $json = '{"id":"p","name":"parent","start_time":1,"end_time":2,"fault":true,"cause":"ex01","subsegments":[{"id":"c","name":"child","start_time":1.1,"end_time":1.2,"fault":true,"cause":{"working_directory":"/var/task","exceptions":[{"id":"ex01","type":"Ex","message":"boom\nline","remote":true,"stack":[' + $frames + ']}]}}]}'
+    $m = Get-Model $json
+    $idx = Get-XRayExceptionIndex $m.Nodes
+    $parentRows = @(Get-NodeErrorRows (Get-Node $m 'p') $idx)
+    Assert-Equal 1 $parentRows.Count 'resolved reference'
+    Assert-Equal 'Ex' $parentRows[0].Type
+    Assert-True ($parentRows[0].Message -like 'boom line*cause 参照: ex01*') $parentRows[0].Message
+    Assert-True ($parentRows[0].Stack -like 'f1 (App.java:1)*f32 (App.java:32)*他 2 フレーム*') 'first 32 frames and remainder'
+    $childRows = @(Get-NodeDetailRows (Get-Node $m 'c'))
+    Assert-True (@($childRows | Where-Object { $_[0] -eq 'cause.working_directory' -and $_[1] -eq '/var/task' }).Count -eq 1) 'working_directory kept'
+    Assert-True (@($childRows | Where-Object { $_[0] -eq 'cause.exceptions[0].stack[33].label' -and $_[1] -eq 'f34' }).Count -eq 1) 'frame 34 kept in details'
+    Assert-Equal 'true' (@($childRows | Where-Object { $_[0] -eq 'cause.exceptions[0].remote' })[0][1]) 'remote flag kept'
+    $fast = Get-XRayTraceIdFast -TraceInfo (Get-TraceObjects (ConvertFrom-JsonText '{"Id":"1-00000000-000000000000000000000000","Segments":[{"Document":{"id":"a","trace_id":"1-00000000-000000000000000000000000"}}]}'))[0]
+    Assert-Equal '1-00000000-000000000000000000000000' $fast 'fast id'
+    $dup = $false
+    try { Get-XRayTraceIdFast -TraceInfo (Get-TraceObjects (ConvertFrom-JsonText '{"id":"a","start_time":1,"subsegments":[{"id":"a"}]}'))[0] | Out-Null } catch { $dup = $_.Exception.Message -like '*重複*' }
+    Assert-True $dup 'fast path rejects duplicate ids'
+}
+It '詳細ブックのコンソールリンクは完全なトレース ID のときだけ付く' {
+    $m = Get-Model '{"Id":"1-675714fb-3a1b2c3d4e5f60718293a4b5","Segments":[{"Document":{"id":"a","name":"svc","trace_id":"1-675714fb-3a1b2c3d4e5f60718293a4b5","start_time":1,"end_time":2}}]}'
+    $models = New-Object System.Collections.Generic.List[object]
+    $models.Add([pscustomobject]@{ SheetBase = 'svc'; Model = $m })
+    $linkDir = Join-Path ([IO.Path]::GetTempPath()) ('xray_link_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $linkDir | Out-Null
+    try {
+        $linkPath = Join-Path $linkDir 'console-link.json'
+        $xl = New-Object XRayMock.Application
+        [void](Export-XRayTraceWorkbook -Excel $xl -Models $models -OutputPath $linkPath -Buckets 40 -Region 'ap-northeast-1')
+        $detail = ([IO.File]::ReadAllText($linkPath) | ConvertFrom-Json).sheets[1]
+        $console = @(Get-SheetLinks $detail | Where-Object { $_.text -eq 'コンソール' })
+        Assert-Equal 1 $console.Count 'detail console link'
+        Assert-Equal 'https://ap-northeast-1.console.aws.amazon.com/cloudwatch/home?region=ap-northeast-1#xray:traces/1-675714fb-3a1b2c3d4e5f60718293a4b5' $console[0].address 'console url'
+        Assert-Equal $null (Get-XRayConsoleTraceUrl 'ap-northeast-1' '1-pending') 'invalid id has no url'
+    } finally { Remove-Item -LiteralPath $linkDir -Recurse -Force -ErrorAction SilentlyContinue }
+}
 It 'DB の子でも明示的 HTTP 呼び出しは Remote として扱う' {
     $m = Get-Model (New-Doc @(@{ id = 'db'; name = 'query'; sql = @{ sanitized_query = 'SELECT 1' }; start_time = 1000.1; end_time = 1000.3; subsegments = @(@{ id = 'http'; name = 'connect'; start_time = 1000.1; end_time = 1000.2; http = @{ request = @{ method = 'GET'; url = 'https://example.com' } } }) }))
     Assert-Equal 'Remote' (Get-Node $m 'http').Category
@@ -1167,8 +1218,11 @@ try {
         & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $dir -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } *>&1 | Out-Null
         $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
         Assert-Equal 'Index,3a1b2c3d4e5f60718293a4b5,3a1b2c3d4e5f60718293a4b5_2' (@($j.sheets | ForEach-Object { $_.name }) -join ',')
-        $links = @(Get-SheetLinks $j.sheets[0] | Sort-Object r)
-        Assert-Equal "'3a1b2c3d4e5f60718293a4b5_2'!A1" $links[1].sub 'index links to the renamed sheets'
+        $links = @(Get-SheetLinks $j.sheets[0] | Sort-Object r, c)
+        $sheetLinks = @($links | Where-Object { $_.sub -like "'3a1b2c3d4e5f60718293a4b5*!A1" })
+        Assert-Equal "'3a1b2c3d4e5f60718293a4b5_2'!A1" $sheetLinks[1].sub 'index links to the renamed sheets'
+        $consoleLinks = @($links | Where-Object { $_.address -like 'https://*.console.aws.amazon.com/*#xray:traces/1-675714fb-3a1b2c3d4e5f60718293a4b5' })
+        Assert-Equal 1 $consoleLinks.Count 'index trace id opens the console'
     }
     It '一覧の上やページの間にコピーされたタイトル行があっても、見出しの列名で読む' {
         $txt = Join-Path $outDir 'titled.txt'

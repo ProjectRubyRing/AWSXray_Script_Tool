@@ -449,7 +449,7 @@ if ($abbrevCount -gt 0) {
             } catch { Write-Warning ("ID を読み取れません: {0}" -f $jf.Name); continue }
             foreach ($trace in $traces) {
                 if ($trace.Error -or $trace.Docs.Count -eq 0) { continue }
-                try { $id = (New-XRayTraceModel -TraceInfo $trace).TraceId }
+                try { $id = Get-XRayTraceIdFast -TraceInfo $trace }
                 catch { Write-Warning ("ID の整合性を確認できません: {0}" -f $jf.Name); continue }
                 if ($id -match ('^' + $IdRegex + '$') -and -not $known.ContainsKey($id)) {
                     $known[$id.ToLowerInvariant()] = 'input\json'
@@ -555,7 +555,7 @@ $OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -ExcelF
     # トレース ID の列はコンソールのトレース詳細へのリンク (HYPERLINK 関数)。行ごとの Hyperlinks.Add は COM 呼び出しが多く、
     # 3,000 行で 15 秒以上かかっていたため、数式としてまとめて書き込む。表示はコピーした ID の表記のまま。
     # 省略表記の ID では正しい詳細画面を開けない。完全な ID と一意に一致した場合だけ、その ID でリンクを付ける
-    $base = 'https://{0}.console.aws.amazon.com/cloudwatch/home?region={0}#xray:traces/' -f $Region
+    # リンク先は Get-XRayConsoleTraceUrl (詳細ブックの「コンソール」と同じ URL)
     # 列幅を決める文字列も同じ走査で集める (行数 x 列数の ForEach-Object を回さない)
     $urlTexts = [System.Collections.Generic.List[string]]::new(); $urlTexts.Add('URL')
     $ipTexts = [System.Collections.Generic.List[string]]::new(); $ipTexts.Add('クライアントIP')
@@ -569,8 +569,11 @@ $OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -ExcelF
         $linkId = $null
         if (-not $e.IdAbbreviated) { $linkId = $e.TraceId } elseif ($e.ResolvedId) { $linkId = $e.ResolvedId }
         if ($linkId) {
-            $formula = New-XRayLinkFormula ($base + $linkId) ([string]$e.TraceId)
-            if ($formula) { $idCell = $formula }
+            $traceUrl = Get-XRayConsoleTraceUrl $Region $linkId
+            if ($traceUrl) {
+                $formula = New-XRayLinkFormula $traceUrl ([string]$e.TraceId)
+                if ($formula) { $idCell = $formula }
+            }
         }
         # ConvertTo-CellText -SingleLine と同じ (性能: 整形が必要な値だけ関数を呼ぶ)
         $texts = @($e.Timestamp, $e.Age, $e.Url, $e.Other, $e.Source, $e.IdNote)

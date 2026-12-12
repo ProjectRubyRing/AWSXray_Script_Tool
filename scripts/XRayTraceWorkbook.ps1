@@ -338,7 +338,8 @@ function Write-TraceSheet {
     $Ws.Rows.Item(2).RowHeight = 30
     $rootText = ''
     if ($null -ne $rootNode) { $rootText = ('{0} {1}' -f $rootNode.Method, (ConvertTo-CellText $rootNode.Resource -SingleLine)).Trim() }
-    $subtitle = @((ConvertTo-LocalTimeText $Model.TraceStart), ('{0:#,##0.0} ms' -f $total), $overall, $rootText) | Where-Object { $_ }
+    # 文中の ms はセルと同じ丸め (Format-XRayMsText)。'{0:#,##0.0}' -f では Index・タイムラインのセルと 0.1 ms ずれることがある
+    $subtitle = @((ConvertTo-LocalTimeText $Model.TraceStart), ((Format-XRayMsText $total) + ' ms'), $overall, $rootText) | Where-Object { $_ }
     $c = Get-XRayCell $Ws 3 1
     $c.NumberFormat = '@'
     $c.Value2 = [string](ConvertTo-CellText ($subtitle -join '   ·   ') -SingleLine)
@@ -349,14 +350,14 @@ function Write-TraceSheet {
     Write-XRaySectionTitle -Ws $Ws -Row $row -Text 'サマリ' -LastCol $lastCol -Theme $T
     $row++
     $jsonDur = '(JSON に Duration なし)'
-    if ($null -ne $Model.JsonDuration) { $jsonDur = '{0:#,##0.0} ms' -f ($Model.JsonDuration * 1000.0) }
+    if ($null -ne $Model.JsonDuration) { $jsonDur = (Format-XRayMsText ($Model.JsonDuration * 1000.0)) + ' ms' }
     $st = $an.Stats
     $fmtStat = {
         param($s)
         # 件数・合計は同じ分類の入れ子を除いた回数 (例: ラッパーの getConnection の内側の getConnection は 1 回と数える)
         if ($s.Events -eq 0) { return '検出なし' }
         if ($s.TimedEvents -eq 0) { return ('{0} 件   所要時間の記録なし' -f $s.Events) }
-        $text = '{0} 件   合計 {1:#,##0.0} ms   最大 {2:#,##0.0} ms' -f $s.Events, $s.DurationMs, $s.MaxMs
+        $text = '{0} 件   合計 {1} ms   最大 {2} ms' -f $s.Events, (Format-XRayMsText $s.DurationMs), (Format-XRayMsText $s.MaxMs)
         if ($s.TimedEvents -lt $s.Events) { $text += ('   (時間を集計できたのは {0} 件)' -f $s.TimedEvents) }
         return $text
     }
@@ -367,7 +368,7 @@ function Write-TraceSheet {
     $summary.Add(@($null, 'ソースファイル', (ConvertTo-CellText $Model.SourceName -SingleLine)))
     $summary.Add(@($null, '開始時刻 (ローカル)', (ConvertTo-LocalTimeText $Model.TraceStart)))
     $summary.Add(@($null, '開始時刻 (UTC)', (ConvertTo-LocalTimeText $Model.TraceStart -Utc)))
-    $summary.Add(@($null, '所要時間 (セグメントから算出)', ('{0:#,##0.0} ms' -f $total)))
+    $summary.Add(@($null, '所要時間 (セグメントから算出)', ((Format-XRayMsText $total) + ' ms')))
     $summary.Add(@($null, '所要時間 (JSON の Duration)', $jsonDur))
     $statusRowOffset = $summary.Count
     $summary.Add(@($null, 'ステータス', $overall))
@@ -405,7 +406,7 @@ function Write-TraceSheet {
     $row = $sLast + 2
 
     # ---- 処理時間の内訳 (自己時間)
-    Write-XRaySectionTitle -Ws $Ws -Row $row -Text '処理時間の内訳 (自己時間)' -Note '自己時間 = 所要時間から子ノードの区間を除いた時間 (並行処理時は合計が全体所要を超えることがあります)。件数 = ノード数。バーは割合。' -LastCol $lastCol -Theme $T
+    Write-XRaySectionTitle -Ws $Ws -Row $row -Text '処理時間の内訳 (自己時間)' -Note '自己時間 = 所要時間から子ノードの区間を除いた時間 (並行処理時は合計が全体所要を超えることがあります)。件数 = ノード数。最大 = 1 回の所要時間 (自己時間ではない) の最大。バーは割合。' -LastCol $lastCol -Theme $T
     $row++
     $bh = [System.Collections.Generic.List[object]]::new()
     $bline = @($null, '内容', '分類', $null, '件数', '自己[ms]', '割合', '最大[ms]', '自己時間の割合')
@@ -425,10 +426,13 @@ function Write-TraceSheet {
             $selfMs = [math]::Round($s.SelfMs, 3)
             if ($selfTotal -gt 0) { $pct = $s.SelfMs / $selfTotal }
         }
+        # 最大 (1 回の所要時間の最大) もタイムラインの所要[ms] と同じく 3 桁に丸める。丸めないと同じノードの所要と表示が 0.1 ms ずれることがある
+        $maxMs = $null
+        if ($null -ne $s.MaxMs) { $maxMs = [math]::Round($s.MaxMs, 3) }
         $line = [System.Collections.Generic.List[object]]::new()
         $line.Add($null); $line.Add($d.Description); $line.Add($d.Label); $line.Add($null)
         $line.Add($s.Count)
-        $line.Add($selfMs); $line.Add($pct); $line.Add($s.MaxMs)
+        $line.Add($selfMs); $line.Add($pct); $line.Add($maxMs)
         $n = 0
         if ($null -ne $pct) { $n = [int][math]::Round($pct * $NB) }
         if ($n -eq 0 -and $s.SelfMs -gt 0) { $n = 1 }

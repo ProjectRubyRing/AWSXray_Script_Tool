@@ -493,7 +493,7 @@ foreach ($e in $entries) {
         $groups[$key] = [pscustomobject]@{
             Count = 0; Fault = 0; Error = 0; Throttle = 0
             Times = [System.Collections.Generic.List[double]]::new()
-            Average = 0.0
+            Sum = 0.0
         }
     }
     $g = $groups[$key]
@@ -505,8 +505,7 @@ foreach ($e in $entries) {
     }
     if ($null -ne $e.ResponseMs) {
         $g.Times.Add($e.ResponseMs)
-        # ストリーミング平均: 大きな値でも、単純な総和のオーバーフローを避ける。
-        $g.Average += ($e.ResponseMs - $g.Average) / $g.Times.Count
+        $g.Sum += $e.ResponseMs
     }
 }
 $summaryRows = [System.Collections.Generic.List[object]]::new()
@@ -516,8 +515,18 @@ foreach ($k in ($groups.Keys | Sort-Object { - $groups[$_].Count }, { $_ })) {
     $rt = $g.Times
     $avg = $null; $min = $null; $max = $null; $p95 = $null
     if ($rt.Count -gt 0) {
+        # 平均 = 総和 / 件数 (Excel の AVERAGE と同じ計算。一覧の応答時間は整数 ms が多く、総和は誤差なく求まる)。
+        # 逐次平均 (avg += (x - avg) / n) は 1 件ごとに丸め誤差が入る (13.5 → 13.500000000000002)。総和があふれる場合だけ逐次平均にする。
+        $avg = $g.Sum / $rt.Count
+        if ([double]::IsInfinity($avg)) {
+            # ($k は外側のループのキーなので使わない)
+            $avg = 0.0; $n = 0
+            foreach ($x in $rt) { $n++; $avg += ($x - $avg) / $n }
+        }
+        # 平均は丸めずに書き込み、表示形式 (#,##0.0) で Excel に四捨五入させる。
+        # [math]::Round(x, 1) は偶数丸めで 10.25 → 10.2 (Excel の AVERAGE の表示は 10.3) になり、
+        # さらに Windows PowerShell 5.1 と 7 で結果が異なる (12.35 → 12.4 / 12.3) ため使わない。
         $rt.Sort()
-        $avg = [math]::Round($g.Average, 1)
         $min = $rt[0]; $max = $rt[$rt.Count - 1]
         $p95 = $rt[[int][math]::Ceiling(0.95 * $rt.Count) - 1]
     }

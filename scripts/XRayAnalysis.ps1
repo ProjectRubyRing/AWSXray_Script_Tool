@@ -308,8 +308,13 @@ function Invoke-XRayTraceAnalysis {
         if ($n.Category -eq 'DbQuery') { $sigs[$i] = Get-XRayQuerySignature $n.Doc $attrs[$i] }
         if ($n.Kind -eq 'Segment') {
             # X-Ray が下流に補った推論セグメントは呼び出し元と同じ操作を表す。
+            # 呼び出し元自体が入れ子の内側なら、その一番外側を指す (注記の No. が内側のノードを指さないように。件数は従来どおり)
             $inferred = $n.Doc['inferred']
-            if ($inferred -is [bool] -and $inferred -and $n.Parent -and $n.Parent.Category -eq $n.Category) { $outer[$i] = $n.Parent }
+            if ($inferred -is [bool] -and $inferred -and $n.Parent -and $n.Parent.Category -eq $n.Category) {
+                $o = $n.Parent
+                if ($null -ne $outer[$o.Row - 1]) { $o = $outer[$o.Row - 1] }
+                $outer[$i] = $o
+            }
             continue
         }
         $p = $n.Parent

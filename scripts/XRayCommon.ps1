@@ -165,10 +165,20 @@ function Test-Truthy {
     return $false
 }
 
+$script:DecimalTwo53 = [decimal]9007199254740992   # 2^53: これ未満の整数は double で正確に表せる
 function ConvertTo-Double {
     param($Value)
     if ($null -eq $Value) { return $null }
     if ($Value -is [bool]) { return $null }
+    if ($Value -is [decimal]) {
+        # JSON の小数は decimal で読まれる (5.1 の JavaScriptSerializer / 7 の System.Text.Json)。Windows PowerShell 5.1 (.NET Framework) の
+        # decimal → double 変換は最も近い double にならないことがある (エポック秒の時刻で約 4% が 1 ulp = 約 0.24 µs ずれ、
+        # PowerShell 7 と所要・割合などの計算結果が変わっていた)。文字列を経由する double.Parse もまれに 1 ulp ずれる。
+        # 整数部 (2^53 未満なら double で正確) と小数部に分けて変換し、和で 1 回だけ丸める (どちらのエディションでも最も近い double になる)。
+        $int = [decimal]::Truncate($Value)
+        if ($int -ne $Value -and [math]::Abs($int) -lt $script:DecimalTwo53) { return [double]$int + [double]($Value - $int) }
+        return [double]$Value
+    }
     if ($Value -is [string]) {
         if ([string]::IsNullOrWhiteSpace($Value)) { return $null }
         $parsed = 0.0
@@ -1188,8 +1198,28 @@ function Format-XRayMs {
     # ミリ秒を短い表記にする (ロケールに依存しないよう InvariantCulture で整形)
     param([double]$Ms)
     $ci = [System.Globalization.CultureInfo]::InvariantCulture
-    if ($Ms -ge 1000) { return ($Ms / 1000.0).ToString('0.###', $ci) + 's' }
-    return $Ms.ToString('0.#', $ci) + 'ms'
+    if ($Ms -lt 1000) {
+        $t = $Ms.ToString('0.#', $ci)
+        # 999.95 以上は '0.#' の丸めで "1000" になる。目盛りに "1000ms" と "1.25s" が混在しないよう秒の表記にする
+        if ([double]::Parse($t, $ci) -lt 1000) { return $t + 'ms' }
+    }
+    return ($Ms / 1000.0).ToString('0.###', $ci) + 's'
+}
+
+function Format-XRayMsText {
+    # ミリ秒の値を、セル (表示形式 #,##0.0) と同じ表示の文字列にする (サマリなど文中に書く値に使う)。
+    # セルには [math]::Round(値, 3) を書き込み、Excel は 15 桁の 10 進数として四捨五入して表示する (151.25 → 151.3)。
+    # '{0:#,##0.0}' -f 値 は丸め前の値 (エポック秒の差による 1e-4 ms 程度の誤差を含む。例: 151.2499) を 2 進数のまま丸めるため、
+    # サマリの文字列 (151.2) とタイムライン・Index のセル (151.3) が 0.1 ms 食い違うことがあった。
+    # [decimal] へのキャストは PowerShell 7 では 2 進数の値をそのまま (12.3499999...) 変換するため、15 桁の文字列を経由する。
+    param($Ms)
+    if ($null -eq $Ms) { return '' }
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $r = [math]::Round([double]$Ms, 3)
+    try { $d = [decimal]::Parse($r.ToString('G15', $inv), [System.Globalization.NumberStyles]::Float, $inv) }
+    catch { return $r.ToString('#,##0.0', [System.Globalization.CultureInfo]::CurrentCulture) }
+    # decimal の書式は中間値を 0 から遠い方へ丸める (Excel の表示と同じ)。区切り文字は従来の -f と同じく現在のカルチャ
+    return $d.ToString('#,##0.0', [System.Globalization.CultureInfo]::CurrentCulture)
 }
 
 # ---------------------------------------------------------------- 出力 Excel 共通のモノトーン テーマ

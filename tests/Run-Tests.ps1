@@ -127,6 +127,25 @@ It '子セグメントの HTTP 503 と処理中のノードを OK としない' 
     Assert-Equal 'Fault' (Get-OverallStatus $m.Nodes)
     Assert-Equal 0 @(Get-NodeErrorRows (Get-Node $m 'pending')).Count
 }
+It 'JSON の小数 (decimal) を最も近い double に変換する (Windows PowerShell 5.1 でも PowerShell 7 と同じ値)' {
+    # .NET Framework の decimal → double 変換はエポック秒の約 4% で 1 ulp ずれる。期待値は正しく丸めた double のビット列
+    $cases = @(
+        @('1799059647.5900419', 4745332611069887295), @('1756914450.4423789', 4745155841300910064),
+        @('1831200597.6625827', 4745467419985340353), @('1789236944.3233815', 4745291411666285128),
+        @('1765281035.3999999', 4745190933301664153), @('1765281035.24', 4745190933300993065)
+    )
+    foreach ($c in $cases) {
+        $v = ConvertTo-Double ([decimal]::Parse($c[0], [Globalization.CultureInfo]::InvariantCulture))
+        Assert-Equal ([long]$c[1]) ([BitConverter]::DoubleToInt64Bits($v)) $c[0]
+    }
+    Assert-Equal 1765281035.0 (ConvertTo-Double ([decimal]1765281035)) 'integral decimal'
+    Assert-Equal -1.5 (ConvertTo-Double ([decimal]-1.5)) 'negative'
+    Assert-Equal 1e20 (ConvertTo-Double ([decimal]::Parse('100000000000000000000.5', [Globalization.CultureInfo]::InvariantCulture))) 'beyond 2^53'
+    # サンプルの Initialization (0.24 → 0.3999999) の所要はエディションによらず同じ double
+    $m = Get-Model ([IO.File]::ReadAllText((Join-Root 'samples\sample_trace_fault.json')))
+    $expected = ([BitConverter]::Int64BitsToDouble(4745190933301664153) - [BitConverter]::Int64BitsToDouble(4745190933300993065)) * 1000.0
+    Assert-Equal ([BitConverter]::DoubleToInt64Bits($expected)) ([BitConverter]::DoubleToInt64Bits((Get-Node $m 'b000000000000011').DurationMs)) 'Initialization duration bits'
+}
 It '逆転した時刻と非有限値を時間集計に含めない' {
     $m = Get-Model '{"id":"a","start_time":10,"end_time":11,"subsegments":[{"id":"bad","start_time":999,"end_time":9}]}'
     Assert-Equal 1000.0 $m.TotalMs
@@ -287,6 +306,14 @@ It '入れ子でも SQL が異なる場合は別の操作として数える' {
     Assert-Equal 900.0 $m.Analysis.Stats.DbQuery.DurationMs
     Assert-True ((Get-Node $m 'same').Note -like '*外側*') 'same SQL wrapper'
     Assert-True ((Get-Node $m 'other').Note -notlike '*外側*') 'different SQL not suppressed'
+}
+It '入れ子の内側にある呼び出し元の推論セグメントは、注記に一番外側のノードを示す' {
+    # A (SELECT 1) > B (同じ SQL。A の内側) > C (B を呼び出し元とする推論セグメント)。C は B ではなく A の内側と書く
+    $m = Get-Model '{"Segments":[{"Document":{"id":"app","start_time":0,"end_time":1,"subsegments":[{"id":"A","name":"db","namespace":"remote","start_time":0.1,"end_time":0.9,"sql":{"sanitized_query":"SELECT 1"},"subsegments":[{"id":"B","name":"db","namespace":"remote","start_time":0.2,"end_time":0.8,"sql":{"sanitized_query":"SELECT 1"}}]}]}},{"Document":{"id":"C","parent_id":"B","inferred":true,"name":"db","start_time":0.2,"end_time":0.8}}]}'
+    Assert-Equal 1 $m.Analysis.Stats.DbQuery.Events 'one operation'
+    $a = (Get-Node $m 'A').Row
+    Assert-True ((Get-Node $m 'B').Note -like ('*(No.{0})*' -f $a)) ('nested note: ' + (Get-Node $m 'B').Note)
+    Assert-True ((Get-Node $m 'C').Note -like ('*(No.{0})*' -f $a)) ('inferred note: ' + (Get-Node $m 'C').Note)
 }
 It 'Apache Commons DBCP の借り受けと Lambda サービスの初期化を識別する' {
     $m = Get-Model '{"id":"s","origin":"AWS::Lambda","start_time":1,"subsegments":[{"id":"init","name":"Initialization"},{"id":"pool","name":"org.apache.commons.dbcp2.BasicDataSource.getConnection"}]}'
@@ -490,6 +517,9 @@ It 'ミリ秒表記はロケールに依存しない' {
         [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]'de-DE'
         Assert-Equal '1.25s' (Format-XRayMs 1250) 'sec'
         Assert-Equal '12.5ms' (Format-XRayMs 12.5) 'ms'
+        # '0.#' の丸めで 1000 になる値は "1000ms" ではなく秒で書く
+        Assert-Equal '999.9ms' (Format-XRayMs 999.94) 'just below 1 s'
+        Assert-Equal '1s' (Format-XRayMs 999.96) 'rounds up to 1 s'
     } finally { [Threading.Thread]::CurrentThread.CurrentCulture = $old }
 }
 It 'テキスト読み込み: UTF-8 (BOM 有無)・UTF-16 はそのまま、Shift_JIS は文字化けさせずに読む' {
@@ -710,6 +740,56 @@ try {
         Assert-True ($values -contains '1 件   所要時間の記録なし') 'missing borrow duration'
         Assert-True ($values -contains '2 件   合計 100.0 ms   最大 100.0 ms   (時間を集計できたのは 1 件)') 'partial connection durations'
     }
+    It 'サマリの ms の文字列と内訳の最大は、タイムライン・Index のセル (3 桁に丸めた値) と同じ表示になる' {
+        # エポック秒の差で 151.25 ms が 151.2498... になる。'{0:#,##0.0}' -f では 151.2 だが、セル (151.25) を Excel は 151.3 と表示する
+        $m = Get-Model '{"Id":"1-00000000-000000000000000000000000","Duration":0.15125,"Segments":[{"Document":{"id":"a","name":"svc","start_time":1765281035.24,"end_time":1765281035.39125,"subsegments":[{"id":"b","name":"HikariDataSource.getConnection","start_time":1765281035.24,"end_time":1765281035.39125}]}}]}'
+        Assert-True ($m.TotalMs -lt 151.25) ('raw total carries epoch noise: {0:R}' -f $m.TotalMs)
+        Assert-Equal '151.3' (Format-XRayMsText $m.TotalMs) 'text rounded like the cell'
+        Assert-Equal '' (Format-XRayMsText $null) 'missing value'
+        Assert-Equal 151.25 (Get-XRayTimelineRow (Get-Node $m 'b') $m 10)[6] 'timeline cell'
+        $xl = New-Object XRayMock.Application
+        $wb = $xl.Workbooks.Add()
+        $ws = $wb.Worksheets.Item(1)
+        [void](Write-TraceSheet $wb $ws $m 10 (Get-XRayTheme))
+        $values = @($ws.Data.Values | ForEach-Object { $_.Value })
+        Assert-True ($values -contains '151.3 ms') 'summary total'
+        Assert-Equal 0 @($values | Where-Object { $_ -is [string] -and $_ -like '*151.2 ms*' }).Count 'no text shown as 151.2'
+        Assert-True ($values -contains '1 件   合計 151.3 ms   最大 151.3 ms   (うち 50ms 以上: 1 件)') 'borrow summary'
+        # 内訳の「最大」もタイムラインの所要と同じ値 (丸め前の 151.2498... ではない)
+        $borrowKey = @($ws.Data.GetEnumerator() | Where-Object { $_.Value.Value -eq (Get-XRayCategoryDef 'DbBorrow').Description })[0].Key
+        Assert-Equal 151.25 $ws.Cell(([long]$borrowKey -shr 20), 8).Value 'breakdown max'
+    }
+    It '集計の平均応答は丸めずに書き込む (偶数丸めで 10.25 を 10.2 にしない・エディションで結果を変えない)' {
+        $p = Join-Path $outDir 'avg-midpoint.csv'
+        [IO.File]::WriteAllLines($p, @(
+            'Trace ID,HTTP method,URL,Response time',
+            '1-67571503-00112233445566778899aac1,GET,/avg,10 ms',
+            '1-67571503-00112233445566778899aac2,GET,/avg,10.5 ms'
+        ))
+        $out = Join-Path $outDir 'avg-midpoint.json'
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $p -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } | Out-Null
+        Assert-Equal 0 $LASTEXITCODE
+        $avgCell = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[1].cells | Where-Object { $_.r -eq 2 -and $_.c -eq 6 }
+        Assert-Equal 10.25 ([double]$avgCell.v) 'average kept (Excel shows 10.3, as AVERAGE of the list does)'
+        Assert-Equal '#,##0.0_)' $avgCell.nf 'one decimal by the number format'
+        # 平均は総和 / 件数 = Excel の AVERAGE (逐次平均では 10,6,34,8 が 14.499999999999998)。総和があふれる値でも平均を出し、キーは崩れない
+        # (数値の列 Response time [ms] には上限が無いので、1e308 が 2 件で総和があふれる)
+        $big = '1' + ('0' * 308)
+        [IO.File]::WriteAllLines($p, @(
+            'Trace ID,HTTP method,URL,Response time [ms]',
+            '1-67571503-00112233445566778899aac1,GET,/exact,10', '1-67571503-00112233445566778899aac2,GET,/exact,6',
+            '1-67571503-00112233445566778899aac3,GET,/exact,34', '1-67571503-00112233445566778899aac4,GET,/exact,8',
+            "1-67571503-00112233445566778899aac7,GET,/huge,$big", "1-67571503-00112233445566778899aac8,GET,/huge,$big"
+        ))
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $p -OutputPath $out -Force -ExcelFactory { New-Object XRayMock.Application } | Out-Null
+        $rows = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[1].cells
+        $exact = $rows | Where-Object { $_.r -eq 2 -and $_.c -eq 6 }
+        Assert-Equal 'GET /exact' ($rows | Where-Object { $_.r -eq 2 -and $_.c -eq 1 }).v 'first key'
+        Assert-Equal '14.5' ([string]$exact.v) 'exact average'
+        Assert-Equal 'GET /huge' ($rows | Where-Object { $_.r -eq 3 -and $_.c -eq 1 }).v 'key of the overflow fallback row'
+        $huge = [double]($rows | Where-Object { $_.r -eq 3 -and $_.c -eq 6 }).v
+        Assert-True ($huge -gt 9.9e307 -and $huge -lt 1.1e308) ('overflow fallback average: {0}' -f $huge)
+    }
     It 'ConvertTo-XRayExcel.ps1 をサンプルで最後まで実行できる' {
         $inDir = Join-Root 'samples'
         $out = Join-Path $outDir 'trace.json'
@@ -915,7 +995,10 @@ try {
             if ($sort -eq 'ResponseTime') { Assert-Equal '2413' ($ids -join '') }
             else { Assert-Equal '3142' ($ids -join '') }
             $stats = @($j.sheets[1].cells | Where-Object { $_.r -eq 2 -and $_.c -ge 2 } | Sort-Object c | ForEach-Object { $_.v })
-            Assert-Equal '4,1,1,1,63.3,10,90,90,3' ($stats -join ',') 'count/status/average/min/p95/max/valid'
+            Assert-Equal '4,1,1,1' ($stats[0..3] -join ',') 'count/status'
+            # 平均は丸めずに書き込む (表示は表示形式で 63.3)
+            Assert-Equal (190.0 / 3) ([double]$stats[4]) 'average'
+            Assert-Equal '10,90,90,3' ($stats[5..8] -join ',') 'min/p95/max/valid'
         }
     }
     It 'Force でも SaveAs が失敗すれば既存レポートを保持する' {

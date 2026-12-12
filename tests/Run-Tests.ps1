@@ -1220,6 +1220,72 @@ try {
         Assert-Equal $outDir (Split-Path -Parent $alternate)
         Assert-True ($alternate -match '_\d{6}_\d{3}\.xlsx$') 'retains timestamp and extension'
     }
+    It 'コンソールの空欄表記「-」は値なしとして扱い、不正値の警告・終了コード 3・「その他」への混入にしない (見出しあり/なし)' {
+        $tsv = Join-Path $outDir 'dash-header.txt'
+        $dash2 = [string][char]0x2014   # 全角ダッシュ類も同じ扱い
+        [IO.File]::WriteAllLines($tsv, @(
+            "Trace ID`tTrace status`tTimestamp`tResponse code`tResponse time`tDuration`tHTTP method`tURL address`tClient IP",
+            "1-67571503-00112233445566778899aab1`tOK`t2026-12-10 20:50:35`t-`t-`t12 ms`t-`t-`t-",
+            "1-67571503-00112233445566778899aab2`tOK`t2026-12-10 20:50:36`t200`t5 ms`t6 ms`tGET`t/a`t$dash2",
+            "1-67571503-00112233445566778899aab3`tFault`t2026-12-10 20:50:37`tabc`t7 ms`t8 ms`tGET`t/a`t10.0.0.1"
+        ), (New-Object System.Text.UTF8Encoding $false))
+        $out = Join-Path $outDir 'dash-header.json'
+        $log = & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $tsv -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } 3>&1 6>&1 | ForEach-Object { "$_" }
+        # 本当に不正な値 (abc) だけが警告され、終了コード 3 になる
+        Assert-Equal 3 $LASTEXITCODE 'only the real invalid code makes exit code 3'
+        Assert-Equal 1 @($log | Where-Object { $_ -like '*不正な Response code*' }).Count ('one invalid warning: ' + ($log -join ' | '))
+        Assert-Equal 0 @($log | Where-Object { $_ -like '*不正な Response time*' }).Count 'dash response time is not invalid'
+        $cells = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0].cells
+        Assert-Equal $null ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 8 }).v 'code blank'
+        Assert-Equal $null ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 9 }).v 'response blank'
+        Assert-Equal 12 ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 10 }).v 'duration kept'
+        Assert-True ([string]::IsNullOrEmpty([string]($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 7 }).v)) 'URL blank'
+        Assert-True ([string]::IsNullOrEmpty([string]($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 12 }).v)) 'nothing in other'
+        Assert-True ([string]::IsNullOrEmpty([string]($cells | Where-Object { $_.r -eq 3 -and $_.c -eq 11 }).v)) 'em dash client IP blank'
+        $summary = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[1].cells
+        Assert-True (@($summary | Where-Object { $_.c -eq 1 -and $_.v -eq '(URLなし)' }).Count -eq 1) 'row without URL grouped as (URLなし)'
+        # 見出しなし: 「-」は「その他」に入れない
+        $nh = Join-Path $outDir 'dash-noheader.txt'
+        [IO.File]::WriteAllLines($nh, @("1-67571503-00112233445566778899aab1`tOK`t2026-12-10 20:50:35`t200`t5 ms`t6 ms`tGET`t/a`t-"), (New-Object System.Text.UTF8Encoding $false))
+        $out2 = Join-Path $outDir 'dash-noheader.json'
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $nh -OutputPath $out2 -ExcelFactory { New-Object XRayMock.Application } | Out-Null
+        Assert-Equal 0 $LASTEXITCODE
+        $c2 = ([IO.File]::ReadAllText($out2) | ConvertFrom-Json).sheets[0].cells
+        Assert-True ([string]::IsNullOrEmpty([string]($c2 | Where-Object { $_.r -eq 2 -and $_.c -eq 12 }).v)) 'no dash in other (no header)'
+        Assert-Equal 6 ($c2 | Where-Object { $_.r -eq 2 -and $_.c -eq 10 }).v 'duration (no header)'
+    }
+    It '終了時の Excel 化: この実行で保存したファイルだけを変換し、No / テスト時の Ask では作らない' {
+        $sj = Join-Path $outDir 'sess-json'; $sl = Join-Path $outDir 'sess-list'; $rep = Join-Path $outDir 'sess-out'
+        New-Item -ItemType Directory -Path $sj -Force | Out-Null
+        # 以前から input\json にある別のトレースは対象にしない
+        Copy-Item -LiteralPath (Join-Root 'samples\sample_trace_ok_object_doc.json') -Destination (Join-Path $sj 'old.json')
+        $raw = [IO.File]::ReadAllText((Join-Root 'samples\sample_trace_fault.json'))
+        $list = [IO.File]::ReadAllText((Join-Root 'samples\sample_tracelist_tab.txt'))
+        $clip = @{ Seq = @($raw, $list); Pos = 0 }
+        $provider = { $v = $clip.Seq[[math]::Min($clip.Pos, $clip.Seq.Count - 1)]; $clip.Pos++; $v }
+        $null = & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -OutputDir $sj -TraceListDir $sl -PollMs 100 -MaxPolls 3 -ConvertOnExit Yes -ReportDir $rep -ExcelFactory { New-Object XRayMock.Application } -ClipboardProvider $provider 6>&1
+        Assert-Equal 0 $LASTEXITCODE 'exit code'
+        $traceBooks = @(Get-ChildItem -LiteralPath $rep -Filter 'XRay_Trace_*.xlsx')
+        $listBooks = @(Get-ChildItem -LiteralPath $rep -Filter 'XRay_TraceList_*.xlsx')
+        Assert-Equal 1 $traceBooks.Count 'one trace workbook'
+        Assert-Equal 1 $listBooks.Count 'one list workbook'
+        $tj = [IO.File]::ReadAllText($traceBooks[0].FullName) | ConvertFrom-Json
+        Assert-Equal 2 $tj.sheets.Count 'index + the trace saved in this session only (old.json excluded)'
+        Assert-Equal 'Index' $tj.sheets[0].name
+        Assert-Equal '3a1b2c3d4e5f60718293a4b5' $tj.sheets[1].name 'saved trace sheet (last 24 digits of the trace ID)'
+        $lj = [IO.File]::ReadAllText($listBooks[0].FullName) | ConvertFrom-Json
+        Assert-Equal 'トレース一覧' $lj.sheets[0].name
+        # No: 何も作らない。Ask でもテスト (ClipboardProvider) ではキー入力を待たずに作らない
+        foreach ($mode in @('No', 'Ask')) {
+            $rep2 = Join-Path $outDir ('sess-out-' + $mode)
+            $clip.Pos = 0
+            $sj2 = Join-Path $outDir ('sess-json-' + $mode)
+            $log = & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -OutputDir $sj2 -TraceListDir (Join-Path $outDir ('sess-list-' + $mode)) -PollMs 100 -MaxPolls 3 -ConvertOnExit $mode -ReportDir $rep2 -ExcelFactory { New-Object XRayMock.Application } -ClipboardProvider $provider 6>&1 | ForEach-Object { "$_" }
+            Assert-Equal 0 $LASTEXITCODE "exit code ($mode)"
+            Assert-True (-not (Test-Path -LiteralPath $rep2)) "no workbook ($mode)"
+            Assert-True (@($log | Where-Object { $_ -like '*2_ConvertJsonToExcel.bat*' }).Count -ge 1) "hint shown ($mode)"
+        }
+    }
 } finally {
     Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue
 }

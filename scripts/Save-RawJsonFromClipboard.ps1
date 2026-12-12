@@ -7,10 +7,12 @@
     - トレース一覧の表 (行を選択してコピー) → input\tracelist\tracelist_<日時>.txt
     - 同じ内容は二重に保存しない (コピーし直しや Enter の押し直しで重複しない)。
     - Enter で現在のクリップボードを取り込み直す。q で終了。
-  -Manual: 従来どおり Enter を押したときだけ取り込む。-Once: 1 回だけ取り込んで終了。
+  終了時、この実行で保存したファイルがあれば、それだけを Excel にするか尋ねる (-ConvertOnExit。Enter / Y で作成)。
+  input フォルダに残っている以前のファイルは含めない。2_ / 3_ の .bat を別に起動する必要がない。
+  -Manual: 従来どおり Enter を押したときだけ取り込む (終了時の Excel 化は同じ)。-Once: 1 回だけ取り込んで終了 (Excel 化は尋ねない)。
   自動取り込み中は、保存したときと取り込めなかったとき (JSON が途中で切れている等) に Windows の通知音を鳴らし、
   ウィンドウのタイトルに件数を表示する (ブラウザを見たまま結果が分かるように)。音は config.psd1 の ClipboardSound または -NoSound で止める。
-  AWS への接続は行わない (クリップボードを読むだけ)。
+  AWS への接続は行わない (クリップボードを読むだけ)。Excel 化はローカルの ConvertTo-XRayExcel.ps1 / Format-TraceList.ps1 を呼ぶ。
 #>
 [CmdletBinding()]
 param(
@@ -20,9 +22,15 @@ param(
     [switch]$Manual,
     [ValidateRange(100, 10000)][int]$PollMs = 500,
     [switch]$NoSound,
+    # 終了時に、この実行で保存したファイルだけを Excel にするか: Ask (尋ねる。既定) / Yes (尋ねずに作る) / No (作らない)
+    [ValidateSet('Ask', 'Yes', 'No')][string]$ConvertOnExit = 'Ask',
+    # 終了時に作る Excel の出力先フォルダ (既定: ツールの output フォルダ)
+    [string]$ReportDir,
     # テスト用: クリップボードの代わりに文字列を返すスクリプトブロックと、自動取り込みの最大ポーリング回数 (通常は指定しない)
     [scriptblock]$ClipboardProvider,
-    [int]$MaxPolls = 0
+    [int]$MaxPolls = 0,
+    # テスト用: 終了時の Excel 化で Excel.Application の代わりに使うオブジェクトを返すスクリプトブロック (通常は指定しない)
+    [scriptblock]$ExcelFactory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -112,6 +120,7 @@ function Save-RawJsonText {
     $safe = ($traceId -replace '[^0-9A-Za-z\-_]', '_')
     $existsSameId = Test-Path -LiteralPath (Join-Path $OutputDir ($safe + '.json'))
     $path = Save-NewFile -Dir $OutputDir -Stem $safe -Ext '.json' -Bytes $bytes
+    $script:SessionJson.Add($path)
     Write-Host ("  [Raw data] 保存しました: {0}" -f $path) -ForegroundColor Green
     if ($existsSameId) {
         Write-Host '  同じトレース ID で内容の異なるファイルがあります (処理中だったトレースの更新版など)。不要な方は削除してください。' -ForegroundColor Yellow
@@ -134,6 +143,7 @@ function Save-TraceListText {
         return 'duplicate'
     }
     $path = Save-NewFile -Dir $TraceListDir -Stem ('tracelist_{0:yyyyMMdd_HHmmss_fff}' -f (Get-Date)) -Ext '.txt' -Bytes $bytes
+    $script:SessionLists.Add($path)
     Write-Host ("  [トレース一覧] 保存しました: {0}" -f $path) -ForegroundColor Green
     Write-Host '  一覧の Excel 化: 3_FormatTraceList.bat (input\tracelist のファイルをまとめて整形)' -ForegroundColor DarkGray
     return 'saved'
@@ -168,6 +178,72 @@ function Import-ClipboardText {
 $script:Counts = @{ json = 0; tracelist = 0 }
 function Add-Count { param([string]$Result) if ($script:Counts.ContainsKey($Result)) { $script:Counts[$Result]++ } }
 function Get-CountText { return ('Raw data {0} 件 / 一覧 {1} 件' -f $script:Counts['json'], $script:Counts['tracelist']) }
+
+# この実行で保存したファイル (終了時の Excel 化の対象。input フォルダの以前のファイルは含めない)
+$script:SessionJson = [System.Collections.Generic.List[string]]::new()
+$script:SessionLists = [System.Collections.Generic.List[string]]::new()
+
+function Read-YesNo {
+    # Enter / Y で $true。キー入力を読めない環境では $false (作らない)
+    param([string]$Message, [switch]$UseKey)
+    Write-Host $Message -ForegroundColor Cyan -NoNewline
+    if ($UseKey) {
+        try {
+            while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) }   # 取り込み中に押されたキーは捨てる
+            $k = [Console]::ReadKey($true)
+            Write-Host ''
+            return ($k.Key -eq [ConsoleKey]::Enter -or $k.KeyChar -eq 'y' -or $k.KeyChar -eq 'Y')
+        } catch {
+            Write-Host ''
+            return $false
+        }
+    }
+    $a = Read-Host
+    return ([string]::IsNullOrWhiteSpace($a) -or $a.Trim() -match '^[yY]')
+}
+
+function Invoke-SessionConversion {
+    # この実行で保存した一覧・Raw data だけを Excel にする。戻り値: 終了コード (0 = 成功または作らなかった)
+    param([switch]$UseKey)
+    $lists = @($script:SessionLists | Where-Object { [IO.File]::Exists($_) })
+    $json = @($script:SessionJson | Where-Object { [IO.File]::Exists($_) })
+    if ($lists.Count + $json.Count -eq 0) { return 0 }
+    $hint = '  Excel にするときは 3_FormatTraceList.bat (一覧) / 2_ConvertJsonToExcel.bat (Raw data) を実行してください。'
+    $mode = $ConvertOnExit
+    # テスト (ClipboardProvider 指定) ではキー入力を待たない
+    if ($mode -eq 'Ask' -and $ClipboardProvider) { $mode = 'No' }
+    if ($mode -eq 'No') { Write-Host $hint -ForegroundColor DarkGray; return 0 }
+    if ($mode -eq 'Ask') {
+        $q = '今回保存した 一覧 {0} 件 / Raw data {1} 件 だけを Excel にしますか? [Enter / Y: する   N: しない] ' -f $lists.Count, $json.Count
+        if (-not (Read-YesNo $q -UseKey:$UseKey)) { Write-Host $hint -ForegroundColor DarkGray; return 0 }
+    }
+    $common = @{}
+    if ($ExcelFactory) { $common['ExcelFactory'] = $ExcelFactory }
+    $outDir = $null
+    if ($ReportDir) { $outDir = Resolve-ToolPath $ReportDir }
+    $rc = 0
+    # 一覧を先に作る (一覧のリンクから続けて Raw data を開けるように)
+    $jobs = @(
+        @{ Files = $lists; Script = 'Format-TraceList.ps1'; PathParam = 'InputPath'; Prefix = 'XRay_TraceList' },
+        @{ Files = $json; Script = 'ConvertTo-XRayExcel.ps1'; PathParam = 'Path'; Prefix = 'XRay_Trace' }
+    )
+    foreach ($job in $jobs) {
+        if ($job.Files.Count -eq 0) { continue }
+        $p = @{} + $common
+        $p[$job.PathParam] = [string[]]$job.Files
+        if ($outDir) { $p['OutputPath'] = Join-Path $outDir ('{0}_{1:yyyyMMdd_HHmmss_fff}.xlsx' -f $job.Prefix, (Get-Date)) }
+        try {
+            $global:LASTEXITCODE = 0
+            # 呼び出し先の出力は画面に出し、この関数の戻り値 (終了コード) に混ぜない
+            & (Join-Path $PSScriptRoot $job.Script) @p | Out-Host
+            if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
+        } catch {
+            Write-Host ("  Excel にできませんでした: {0}" -f $_.Exception.Message) -ForegroundColor Red
+            $rc = 1
+        }
+    }
+    return $rc
+}
 
 # 自動取り込み用の Windows API (クリップボードの更新番号・簡易編集モードの無効化) は XRayCommon.ps1 の Initialize-XRayClipboardWatch
 $script:SoundOn = $false
@@ -211,7 +287,7 @@ if (-not $canWatch) {
         catch { Write-Warning ('取り込みに失敗しました: {0}' -f $_.Exception.Message) }
     }
     Write-Host ("終了: {0} を保存しました。" -f (Get-CountText))
-    exit 0
+    exit (Invoke-SessionConversion)
 }
 
 $useSequence = $false
@@ -226,7 +302,7 @@ try { $originalTitle = $Host.UI.RawUI.WindowTitle } catch { Write-Verbose $_.Exc
 
 Write-Host ''
 Write-Host '自動取り込み中: ブラウザで Raw data やトレース一覧をコピー(Ctrl+C)するだけで保存します。この画面に戻る必要はありません。' -ForegroundColor Cyan
-Write-Host '  Enter: 今のクリップボードを取り込み直す    q: 終了' -ForegroundColor Cyan
+Write-Host '  Enter: 今のクリップボードを取り込み直す    q: 終了 (今回保存した分だけを続けて Excel にできます)' -ForegroundColor Cyan
 if ($script:SoundOn) { Write-Host '  保存すると通知音が鳴り、取り込めなかったときは警告音が鳴ります (止める: config.psd1 の ClipboardSound = $false)' -ForegroundColor DarkGray }
 $last = $null        # 最後に処理したクリップボードの文字列
 $lastAt = [datetime]::MinValue
@@ -288,4 +364,4 @@ try {
     if ($null -ne $originalTitle) { Set-WatchTitle $originalTitle }
 }
 Write-Host ("終了: {0} を保存しました。" -f (Get-CountText))
-exit 0
+exit (Invoke-SessionConversion -UseKey)

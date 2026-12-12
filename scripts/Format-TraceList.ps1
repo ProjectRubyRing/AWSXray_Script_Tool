@@ -49,6 +49,9 @@ $TimestampRegex = '\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}(:\d{2})?(\.\d+)?'
 $AgeRegex = '^\d+(\.\d+)?\s*(sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days|秒|分|時間|日)(\s*ago|前)?$'
 $TimeRegex = '^(?:<\s*)?(\d{1,3}(?:,\d{3})*|\d+)(\.\d+)?\s*(ms|µs|μs|us|s|sec|secs|min|mins)$'
 $MethodRegex = '^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|TRACE|CONNECT)$'
+# 値の無いセルをコンソールが「-」(ダッシュ類 1 文字) で表示してコピーに入る場合に備え、空欄として扱う。
+# (扱わないと見出し付き列の Response code / Response time などが「不正な値」の警告・終了コード 3 になり、「その他」列にも残る)
+$EmptyCellRegex = '^[\-' + [string][char]0x2010 + [char]0x2012 + [char]0x2013 + [char]0x2014 + [char]0x2015 + [char]0x2212 + [char]0xFF0D + ']$'
 
 function Test-IpAddress {
     # IPv4 / IPv6 を厳密に判定する。時刻表記 (20:50:35) や単一整数を IP と誤認しないようにする。
@@ -102,7 +105,7 @@ function Read-TraceListRecords {
         if ($null -eq $cur) { continue }   # ヘッダ行などID出現前は読み飛ばす
         foreach ($c in $cells) {
             $t = $c.Trim()
-            if ($t) { $cur.Cells.Add($t) }
+            if ($t -and $t -notmatch $EmptyCellRegex) { $cur.Cells.Add($t) }
         }
     }
     return $records
@@ -260,7 +263,7 @@ function Read-TabularTraceEntries {
             $other = [System.Collections.Generic.List[string]]::new()
             for ($i = 0; $i -lt $values.Count; $i++) {
                 $v = $values[$i].Trim()
-                if (-not $v) { continue }
+                if (-not $v -or $v -match $EmptyCellRegex) { continue }
                 switch ($fields[$i]) {
                     'TraceId' {
                         $kind = Get-TraceIdKind $v

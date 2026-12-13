@@ -8,8 +8,9 @@ AWS CLI / AWS SDK が使えず、**AWSマネジメントコンソールの閲覧
 - **AWS マネジメントコンソール（閲覧のみ）** からコピーしたデータを使用します
 - **CloudWatch Logs へのトレース出力・Transaction Search は不要**です
 - **AWS 側の設定変更は一切行いません**
-- **動作環境**: Windows 11 / Windows PowerShell 5.1（標準搭載）/ Microsoft Excel（デスクトップ版）
+- **動作環境**: Windows 11 / Windows PowerShell 5.1（標準搭載）/ Microsoft Excel（出力した `.xlsx` の閲覧・分析に使用）
   - PowerShell 7 でも動作します（JSON の読み込みは System.Text.Json に自動で切り替わり、日時らしい文字列も書かれたまま読みます）
+  - Excel ファイル（`.xlsx`）は Excel COM（`Excel.Application`）を使わず、.NET 標準の ZIP/XML 機能だけで OpenXML 形式の `.xlsx` を直接生成します（Windows PowerShell 5.1 / PowerShell 7 のどちらでも高速かつ安定して動作し、生成されたファイルは通常どおり Windows 上の Excel で開きます）
 - **実行ポリシーの考慮不要**: 各 `.bat` ファイルが `-ExecutionPolicy Bypass` をそのプロセス限りで指定して PowerShell を起動するため、PC のシステム設定変更や署名対応は不要です
 - Excel 変換用の 2 番・3 番の BAT は、インストール済みの PowerShell 7（Program Files 配下の標準パス、次に Microsoft Store 版の実行エイリアス）を優先します。見つからない場合と、1 番・4 番の BAT では Windows PowerShell 5.1 を使います。どの BAT も親ウィンドウのモジュールパスを引き継ぎません。
 
@@ -43,7 +44,8 @@ AWSXray_Script_Tool/
 │   ├── Implementation_Review.md       # 処理の流れ・修正理由・検証結果
 │   └── XRay_Filter_Expressions.md     # X-Ray コンソール用 フィルタ式リファレンス
 └── scripts/                           # PowerShell スクリプト本体（直接起動せず .bat から使用）
-    ├── XRayCommon.ps1                 # 共通関数（JSON 読み込み・トレースのモデル化・Excel 共通・テーマ）
+    ├── XRayXlsx.ps1                   # OpenXML (.xlsx) 直接生成ライブラリ（Excel COM 不要・.NET 標準機能のみ）
+    ├── XRayCommon.ps1                 # 共通関数（JSON 読み込み・トレースのモデル化・ファイル保存・テーマ）
     ├── XRayAnalysis.ps1               # 処理の分類（Java / DB クエリ / DB 借り受け / DB 初期接続 など）と自己時間
     ├── XRayTraceWorkbook.ps1          # トレース Excel のシート作成
     ├── Save-RawJsonFromClipboard.ps1
@@ -53,10 +55,8 @@ AWSXray_Script_Tool/
     ├── Replace-XRayFile.ps1           # 作業ファイルと既存ファイルの置換
     ├── Encode-XlsxToBase64.ps1
     └── Restore-XlsxFromBase64.ps1
-tests/                                 # 自動テスト（Excel 不要。模擬 Excel で出力内容を検証）
-    ├── Run-Tests.ps1
-    ├── MockExcel.cs / MockExcel.ps1   # テスト・プレビュー用の Excel COM 模擬（本番では使わない）
-    └── render_mock_xlsx.py            # 模擬 Excel の記録から .xlsx を作るプレビュー用スクリプト（任意）
+tests/                                 # 自動テスト（生成した本物の .xlsx を直接検証。Excel 起動不要）
+    └── Run-Tests.ps1
 ```
 
 ---
@@ -108,7 +108,7 @@ PowerShell からは `pwsh -NoProfile -File .\scripts\ConvertTo-XRayExcel.ps1 -C
 ## 入力形式と失敗時の動作
 
 - 入力ファイル（JSON / トレース一覧）の文字コードは UTF-8 を推奨します。UTF-8 として読めないファイル（メモ帳の「ANSI」= Shift_JIS 保存など）は警告を出して ANSI として読み直します。
-- CSV はカンマ区切り、`Trace ID`（または `トレース ID`）見出し付きです。CSV をクリップボードから直接使う場合も、1 番の BAT で `.txt` として保存した場合も、見出しがあれば CSV として読みます。引用符で囲まれた値にカンマがあっても処理できます。見出し付き TSV も列名で読み、`Response time` と `Duration` を区別します。
+- CSV はカンマ区切り、`Trace ID`（または `トレース ID`）見出し付きです。CSV をクリップボードから直接使う場合も、1 番の BAT で `.txt` として保存した場合も、見出しがあれば CSV として読みます。引用符で囲まれた値にカンマがあっても処理できます。見出し付き TSV も列名で読み、`Response time` / `Response time (ms)` と `Duration` / `Duration (ms)` を区別し、URL 等に生の `"` が含まれていても行を落としません。コンソールで空欄を表す `-` / `--` / `–` / `—` は欠測として扱います。
 - **省略表記のトレース ID**: コンソールの一覧で列幅が狭いと、トレース ID の先頭が `...`（または `…`）で省略されて表示されることがあります（例: `...cfifcaa6065bc2f6c06c6684`）。この表記もトレース ID として読み込み、表示された文字列をそのまま「トレースID」列に出力します。省略表記の ID がある場合だけ、末尾に「ID表記」列を追加します。この列には「省略表記 (完全な ID は不明。リンクなし)」と書くか、同じ一覧や `input\json` に保存済みの Raw data の中に一致する完全な ID が **1 件だけ** ある場合は、その ID を書きます。コンソールへのリンクは、完全な ID か、一意に一致した完全な ID がある場合にだけ付けます。省略された部分を推測して完全な ID を作り出すことはしません。見出しが `ID` だけの場合もトレース ID 列として扱います。
 - 見出しなしのコピー形式は従来の推測処理です。応答時間・所要時間の順序や欠落を厳密に区別したい場合は、見出し付きで入力してください。
 - Raw data の JSON に複数トレースがある場合、トレースごとに別シートにします。正常分だけの出力時は終了コード 3、出力できるトレースがない場合は 2 を返します。
@@ -237,15 +237,13 @@ X-Ray コンソールのトレース一覧画面を表ごとコピーしたテ�
 
 ## 自動テスト（開発者向け）
 
-Excel が無くても、模擬 Excel（`tests\MockExcel.cs`）を使って解析ロジックと Excel 出力の内容を検証できます。
+生成された本物の OpenXML（`.xlsx`）の ZIP / XML 構造・セル値・数式・書式・テーブル・条件付き書式・枠固定・列幅と解析ロジックを自動検証します（Excel の起動は不要です）。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
 ```
 
-`ConvertTo-XRayExcel.ps1` / `Format-TraceList.ps1` の `-ExcelFactory` はテスト用の引数です（通常は指定しません）。
-
-> ガイドの内容を変えたときは、Windows 上で `scripts\Build-GuideWorkbook.ps1` を実行し、続いて `scripts\Encode-XlsxToBase64.ps1 -Force` で配布用テキストを更新します。
+> ガイドの内容を変えたときは、`scripts\Build-GuideWorkbook.ps1` を実行し、続いて `scripts\Encode-XlsxToBase64.ps1 -Force` で配布用テキストを更新します。
 
 ---
 
@@ -261,9 +259,8 @@ powershell -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
 
 ## よくある質問・トラブルシューティング
 
-- **「Excelを起動できませんでした」と表示される**  
-  本ツールは Excel の COM オートメーション（`Excel.Application`）を使用します。Windows 版のデスクトップ Microsoft Excel がインストールされている必要があります（Web 版 Excel のみの環境では動作しません）。
-  まず Excel を手動で開けるか確認してください。2 番・3 番の BAT は標準の場所に PowerShell 7 があれば自動で使います。別の場所にインストールしていて `pwsh` が使える場合は、ツールのフォルダで `pwsh -NoProfile -File .\scripts\ConvertTo-XRayExcel.ps1 -Clipboard` を実行すると、コピーした Raw data を直接変換できます。一覧のコピーには `pwsh -NoProfile -File .\scripts\Format-TraceList.ps1 -Clipboard` を使います。
+- **生成した `.xlsx` が自動で Excel で開かない**  
+  本ツールは Excel COM を使わずに `.xlsx` を直接生成し、最後に Windows の関連付け（`Invoke-Item`）でファイルを開きます。自動で開かない場合は `output\` フォルダに生成された `.xlsx` を直接 Excel から開いてください。自動で開きたくない場合は `config.psd1` の `OpenOutput` を `$false` にします。
 - **ドラッグ＆ドロップしたファイルが見つからないと表示される**  
   フォルダ名やファイル名に `&` `^` `%` などの記号が入っていると、Windows のコマンドプロンプトが引数を正しく渡せない場合があります。名前を変えるか、`input\json\` / `input\tracelist\` に置いてダブルクリックで実行してください。
 - **1_SaveRawJsonFromClipboard.bat がコピーを取り込まない**  
@@ -286,4 +283,4 @@ powershell -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
 - 一覧の CSV/見出し付き TSV の不正な数値・列数・ID は警告し、無効値を欠測または行除外とした部分出力は終了コード 3 を返します。集計の `応答時間有効件数` は平均・P95・最大の母数です。`< 1 ms` などは上限値で近似し、その他列に元の表記を残します。見出しなしの入力は推定であり、曖昧な値には見出し付き TSV/CSV を推奨します。
 - Base64 エンコードで既存ファイルを置換するときは `-Force` が必要です。入力と出力の同一パスは禁止します。
 - `input/` と `output/` は Git の管理対象から除外しています。URL・SQL・IP・例外情報等の機密性を確認し、実データをリポジトリへコミットしないでください。除外設定は既に追跡されているファイルには適用されません。
-- 回帰テスト: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\Run-Tests.ps1` または `pwsh -NoProfile -File tests/Run-Tests.ps1`。GitHub Actions は Windows PowerShell と PowerShell 7 で模擬 Excel を使って実行します。実 Excel COM の動作確認は別途必要です。
+- 回帰テスト: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\Run-Tests.ps1` または `pwsh -NoProfile -File tests/Run-Tests.ps1`。GitHub Actions は Windows PowerShell 5.1 と PowerShell 7 の両方で、実際に生成した `.xlsx` の内容まで検証します。

@@ -19,19 +19,23 @@ try {
     $retry = $false
     try {
         if ($env:OS -eq 'Windows_NT' -and
-            [IO.Path]::GetDirectoryName($TempPath) -ceq [IO.Path]::GetDirectoryName($OutputPath) -and
+            [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($TempPath)) -ieq [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($OutputPath)) -and
             (-not $BackupPath -or -not [IO.File]::Exists($BackupPath))) {
             $acl = (Get-Acl -LiteralPath $OutputPath).Sddl
             $retry = $acl -and $acl -ceq (Get-Acl -LiteralPath $TempPath).Sddl
-            foreach ($path in @($OutputPath, $TempPath)) {
-                if ([IO.File]::GetAttributes($path) -notin @([IO.FileAttributes]::Normal, [IO.FileAttributes]::Archive)) {
-                    $retry = $false
-                    break
-                }
-                $streams = @(Get-Item -LiteralPath $path -Stream '*')
-                if ($streams.Count -ne 1 -or $streams[0].Stream -cne ':$DATA') {
-                    $retry = $false
-                    break
+            $allowedAttrMask = [int]([IO.FileAttributes]::Normal -bor [IO.FileAttributes]::Archive -bor [IO.FileAttributes]::NotContentIndexed)
+            $outAttr = [IO.File]::GetAttributes($OutputPath)
+            $tmpAttr = [IO.File]::GetAttributes($TempPath)
+            if ($outAttr -ne $tmpAttr -or (([int]$outAttr) -band (-bnot $allowedAttrMask)) -ne 0) {
+                $retry = $false
+            }
+            if ($retry) {
+                foreach ($path in @($OutputPath, $TempPath)) {
+                    $streams = @(Get-Item -LiteralPath $path -Stream '*')
+                    if ($streams.Count -ne 1 -or $streams[0].Stream -cne ':$DATA') {
+                        $retry = $false
+                        break
+                    }
                 }
             }
         }

@@ -9,7 +9,7 @@
   シート構成: サマリ / 処理時間の内訳 (自己時間) / DB 接続イベント / セグメント タイムライン / エラー・例外 / 詳細属性
   タイムラインは処理の分類 (Java処理 / DBクエリ / DB借り受け / DB初期接続 / 外部・AWS / 初期化) で色分けする。
   先頭に一覧用 Index シートを付ける (-NoIndex で省略可)。
-  AWS への接続は一切行わない。ローカルの JSON と Excel(COM) のみ使用。
+  AWS への接続は一切行わない。ローカルの JSON から直接 .xlsx を生成し、Windows の Excel で開く。
 #>
 # 位置指定の引数はすべて -Path (ドラッグ＆ドロップしたファイル) として受け取る
 [CmdletBinding(PositionalBinding = $false)]
@@ -23,8 +23,6 @@ param(
     [double]$SlowBorrowMs = -1,
     [switch]$NoIndex,
     [switch]$Visible,
-    # テスト用: Excel.Application の代わりに使うオブジェクトを返すスクリプトブロック (通常は指定しない)
-    [scriptblock]$ExcelFactory,
     [switch]$Force,
     [switch]$NoDetails,
     [switch]$NoOpen
@@ -44,7 +42,7 @@ if (-not $script:RegionRx.IsMatch(([string]$cfg.Region).Trim())) { throw 'config
 if (-not $InputDir) { $InputDir = Join-Path (Join-Path $root 'input') 'json' }
 if (-not $OutputPath) { $OutputPath = Join-Path (Join-Path $root 'output') ('XRay_Trace_{0:yyyyMMdd_HHmmss_fff}.xlsx' -f (Get-Date)) }
 $OutputPath = Resolve-ToolPath $OutputPath
-if (-not $ExcelFactory -and [IO.Path]::GetExtension($OutputPath) -ne '.xlsx') { throw '出力には .xlsx ファイルを指定してください。' }
+if ([IO.Path]::GetExtension($OutputPath) -ne '.xlsx') { throw '出力には .xlsx ファイルを指定してください。' }
 if (-not $Force -and (Test-Path -LiteralPath $OutputPath)) { throw "既存の出力を上書きしません。別名を指定するか -Force を使ってください: $OutputPath" }
 if ($Buckets -le 0) { $Buckets = [int]$cfg.TimelineBuckets }
 if ($Buckets -lt 10) { $Buckets = 10 }
@@ -61,15 +59,19 @@ if ($Clipboard) {
     $inputLabel = 'クリップボード'
     $files.Add([pscustomobject]@{ Name = '(clipboard)' })
 } elseif ($Path) {
-    # ドラッグ＆ドロップ / 明示指定: ファイルはそのまま、フォルダは直下の *.json / *.txt
+    # ドラッグ＆ドロップ / 明示指定: ファイルはそのまま、フォルダは直下の *.json / *.txt (同一パスは重複除外)
     $inputLabel = ($Path -join ', ')
+    $seenPaths = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($p in $Path) {
         if ([string]::IsNullOrWhiteSpace($p)) { continue }
         $full = Resolve-ToolPath $p.Trim().Trim('"')
         if (Test-Path -LiteralPath $full -PathType Container) {
-            foreach ($f in @(Get-ChildItem -LiteralPath $full -File | Where-Object { & $isJsonLike $_ } | Sort-Object Name)) { $files.Add($f) }
+            foreach ($f in @(Get-ChildItem -LiteralPath $full -File | Where-Object { & $isJsonLike $_ } | Sort-Object Name)) {
+                if ($seenPaths.Add($f.FullName)) { $files.Add($f) }
+            }
         } elseif (Test-Path -LiteralPath $full -PathType Leaf) {
-            $files.Add((Get-Item -LiteralPath $full))
+            $item = Get-Item -LiteralPath $full
+            if ($seenPaths.Add($item.FullName)) { $files.Add($item) }
         } else {
             $failed.Add($full)
             Write-Warning "見つかりません: $full"
@@ -98,82 +100,85 @@ if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path 
 
 Write-Host ("対象JSON: {0} 件  (入力: {1})" -f $files.Count, $inputLabel)
 
-# 先にJSONを解析 (Excelは解析成功分があるときだけ起動)
+# 先にJSONを解析 (解析成功分があるときだけブックを書き出す)
 $models = [System.Collections.Generic.List[object]]::new()
 $seenHashes = @{}
 $seenTraceIds = @{}
 $sha = [System.Security.Cryptography.SHA256]::Create()
-foreach ($f in $files) {
-    try {
-        if ($Clipboard) {
-            $clip = Get-Clipboard -Raw
-            if ((Get-ClipboardContentKind $clip) -eq 'tracelist') {
-                throw 'トレース一覧のようです。3_FormatTraceList_Clipboard.bat で整形してください。'
-            }
-            $text = Get-XRayClipboardJsonText $clip
-        } else {
-            $bytes = [IO.File]::ReadAllBytes($f.FullName)
-            $text = ConvertFrom-ToolTextBytes -Bytes $bytes -Path $f.FullName
-            # BOM の有無や UTF-16 / ANSI で保存し直しただけの同じ Raw data は 1 回だけ変換する
-            if ($files.Count -gt 1) {
-                $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text)))
-                if ($seenHashes.ContainsKey($hash)) {
-                    Write-Host ("  [スキップ] {0} : {1} と同じ内容" -f $f.Name, $seenHashes[$hash]) -ForegroundColor DarkGray
-                    continue
+try {
+    foreach ($f in $files) {
+        try {
+            if ($Clipboard) {
+                $clip = Get-Clipboard -Raw
+                if ((Get-ClipboardContentKind $clip) -eq 'tracelist') {
+                    throw 'トレース一覧のようです。3_FormatTraceList_Clipboard.bat で整形してください。'
                 }
-                $seenHashes[$hash] = $f.Name
+                $text = Get-XRayClipboardJsonText $clip
+            } else {
+                $bytes = [IO.File]::ReadAllBytes($f.FullName)
+                $text = ConvertFrom-ToolTextBytes -Bytes $bytes -Path $f.FullName
+                # BOM の有無や UTF-16 / ANSI で保存し直しただけの同じ Raw data は 1 回だけ変換する
+                if ($files.Count -gt 1) {
+                    $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text)))
+                    if ($seenHashes.ContainsKey($hash)) {
+                        Write-Host ("  [スキップ] {0} : {1} と同じ内容" -f $f.Name, $seenHashes[$hash]) -ForegroundColor DarkGray
+                        continue
+                    }
+                    $seenHashes[$hash] = $f.Name
+                }
             }
-        }
-        # よくある取り違え: トレース一覧 (input\tracelist 用) を Raw data として渡した。JSON の解析エラーではなく正しい手順を案内する
-        if (-not $text.Contains('{') -and (Get-ClipboardContentKind $text) -eq 'tracelist') {
+            # よくある取り違え: トレース一覧 (input\tracelist 用) を Raw data として渡した。JSON の解析エラーではなく正しい手順を案内する
+            if (-not $Clipboard -and (Get-ClipboardContentKind $text) -eq 'tracelist') {
+                $failed.Add($f.Name)
+                Write-Host ("  [解析NG] {0} : トレース一覧のようです。input\tracelist に置いて 3_FormatTraceList.bat で整形してください。" -f $f.Name) -ForegroundColor Red
+                continue
+            }
+            $parsed = ConvertFrom-JsonText $text
+            $traces = Get-TraceObjects $parsed
+            $idx = 1
+            $okCount = 0
+            foreach ($t in $traces) {
+                # <トレースID>.json (1_ の保存名) は ID の末尾 24 桁をシート名にする (コンソールの一覧の省略表示と同じ末尾で探せる)
+                $name = Get-XRaySheetBaseName ([System.IO.Path]::GetFileNameWithoutExtension($f.Name))
+                if ($traces.Count -gt 1) { $name = "${name}_$idx" }
+                $idx++
+                try {
+                    if ($t.Error) { throw $t.Error }
+                    $m = New-XRayTraceModel -TraceInfo $t -SourceName $f.Name
+                    if ($m.Nodes.Count -eq 0) { throw 'セグメントが含まれていません。' }
+                    if ($Clipboard -and $script:IdFullRx.IsMatch([string]$m.TraceId)) {
+                        $name = Get-XRaySheetBaseName $m.TraceId
+                    }
+                    [void](Invoke-XRayTraceAnalysis -Model $m -SlowBorrowMs $SlowBorrowMs)
+                    if ($m.TraceId -and $seenTraceIds.ContainsKey($m.TraceId)) {
+                        # 内容が異なる同一トレース (処理中に取得した版と完了後の版など)。どちらも出力し、取り違えないよう知らせる
+                        Write-Warning ('{0} : トレース {1} は {2} にもあります (内容が異なるため両方出力します)。' -f $f.Name, $m.TraceId, $seenTraceIds[$m.TraceId])
+                    } elseif ($m.TraceId) { $seenTraceIds[$m.TraceId] = $f.Name }
+                    $models.Add([pscustomobject]@{ SheetBase = $name; Model = $m })
+                    $okCount++
+                } catch {
+                    $failed.Add(('{0} ({1})' -f $f.Name, $t.TraceId))
+                    Write-Warning ('{0} : トレース {1} : {2}' -f $f.Name, $t.TraceId, $_.Exception.Message)
+                }
+            }
+            if ($okCount -gt 0) { Write-Host ("  [解析OK] {0} ({1}/{2} トレース)" -f $f.Name, $okCount, $traces.Count) }
+        } catch {
             $failed.Add($f.Name)
-            Write-Host ("  [解析NG] {0} : トレース一覧のようです。input\tracelist に置いて 3_FormatTraceList.bat で整形してください。" -f $f.Name) -ForegroundColor Red
-            continue
+            Write-Host ("  [解析NG] {0} : {1}" -f $f.Name, $_.Exception.Message) -ForegroundColor Red
         }
-        $parsed = ConvertFrom-JsonText $text
-        $traces = Get-TraceObjects $parsed
-        $idx = 1
-        $okCount = 0
-        foreach ($t in $traces) {
-            # <トレースID>.json (1_ の保存名) は ID の末尾 24 桁をシート名にする (コンソールの一覧の省略表示と同じ末尾で探せる)
-            $name = Get-XRaySheetBaseName ([System.IO.Path]::GetFileNameWithoutExtension($f.Name))
-            if ($traces.Count -gt 1) { $name = "${name}_$idx" }
-            $idx++
-            try {
-                if ($t.Error) { throw $t.Error }
-                $m = New-XRayTraceModel -TraceInfo $t -SourceName $f.Name
-                if ($m.Nodes.Count -eq 0) { throw 'セグメントが含まれていません。' }
-                if ($Clipboard -and $script:IdFullRx.IsMatch([string]$m.TraceId)) {
-                    $name = Get-XRaySheetBaseName $m.TraceId
-                }
-                [void](Invoke-XRayTraceAnalysis -Model $m -SlowBorrowMs $SlowBorrowMs)
-                if ($m.TraceId -and $seenTraceIds.ContainsKey($m.TraceId)) {
-                    # 内容が異なる同一トレース (処理中に取得した版と完了後の版など)。どちらも出力し、取り違えないよう知らせる
-                    Write-Warning ('{0} : トレース {1} は {2} にもあります (内容が異なるため両方出力します)。' -f $f.Name, $m.TraceId, $seenTraceIds[$m.TraceId])
-                } elseif ($m.TraceId) { $seenTraceIds[$m.TraceId] = $f.Name }
-                $models.Add([pscustomobject]@{ SheetBase = $name; Model = $m })
-                $okCount++
-            } catch {
-                $failed.Add(('{0} ({1})' -f $f.Name, $t.TraceId))
-                Write-Warning ('{0} : トレース {1} : {2}' -f $f.Name, $t.TraceId, $_.Exception.Message)
-            }
-        }
-        if ($okCount -gt 0) { Write-Host ("  [解析OK] {0} ({1}/{2} トレース)" -f $f.Name, $okCount, $traces.Count) }
-    } catch {
-        $failed.Add($f.Name)
-        Write-Host ("  [解析NG] {0} : {1}" -f $f.Name, $_.Exception.Message) -ForegroundColor Red
     }
+} finally {
+    $sha.Dispose()
 }
-$sha.Dispose()
 if ($models.Count -eq 0) { Write-Host '出力可能なトレースがありません。' -ForegroundColor Red; exit 2 }
 
-$OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -ExcelFactory $ExcelFactory -WriteWorkbook {
-    param($xl, $savePath)
-    Export-XRayTraceWorkbook -Excel $xl -Models $models -OutputPath $savePath -Buckets $Buckets -NoIndex:$NoIndex -NoDetails:$NoDetails -Region ([string]$cfg.Region)
+$OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -WriteWorkbook {
+    param($savePath)
+    [void](Export-XRayTraceWorkbook -Models $models -OutputPath $savePath -Buckets $Buckets -NoIndex:$NoIndex -NoDetails:$NoDetails -Region ([string]$cfg.Region))
 }
 Write-Host ("完了: {0}" -f $OutputPath) -ForegroundColor Green
 if ($failed.Count -gt 0) { Write-Host ("処理できなかった入力: {0}" -f ($failed -join ', ')) -ForegroundColor Yellow }
-# -Visible は従来の引数 (常に開く)。テスト (ExcelFactory 指定) では開かない
-if ($Visible -or (-not $NoOpen -and -not $ExcelFactory -and [bool]$cfg.OpenOutput)) { Open-XRayOutput $OutputPath }
+# -Visible は従来の引数 (常に開く)
+if ($Visible -or (-not $NoOpen -and [bool]$cfg.OpenOutput)) { Open-XRayOutput $OutputPath }
 if ($failed.Count -gt 0) { exit 3 }
 exit 0

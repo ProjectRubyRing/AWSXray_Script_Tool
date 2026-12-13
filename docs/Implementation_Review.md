@@ -2,6 +2,41 @@
 
 手元の入力ファイルを読む Windows 向けツールです。AWS コンソールの「トレース」一覧と詳細の「Raw data」を入力に使い、レポートのリンクを利用者がクリックしたときにブラウザーで対応する詳細を開きます。[AWS 公式のトレース表示手順](https://docs.aws.amazon.com/xray/latest/devguide/xray-console-traces.html)
 
+## 7 回目のレビュー（OpenXML 直接生成への刷新と全体監査）
+
+### 方式の刷新：Excel COM 廃止 → OpenXML（`.xlsx`）直接生成（`scripts/XRayXlsx.ps1`）
+
+- 従来の Excel COM オートメーション（`New-Object -ComObject Excel.Application`）は、Windows PowerShell 5.1 環境での `0x80080005` 起動失敗、プロセス間通信のオーバーヘッド、残留 `EXCEL.EXE`、日本語ロケール依存（`'G/標準'`）、先頭アポストロフィ除去など、構造的な不安定要因を抱えていた。
+- `scripts/XRayXlsx.ps1` を新設し、.NET 標準の `System.IO.Compression.ZipArchive` のみで ECMA-376 OpenXML 形式の `.xlsx` を直接生成する方式へ刷新した（外部モジュール・Excel COM 不要、生成物は Windows 版 Excel でそのまま閲覧可能）。
+  - 既定では `Add-Type` によるインメモリ C# シリアライザ（`XRayTool.XlsxSheetWriter` / `XRayTool.XlsxStyleRegistry`）で高速に書き出し、AppLocker 等で C# コンパイルが制限される環境では同等の Pure PowerShell 実装へ自動フォールバックする（両パスの生成 XML は 100% バイト一致を自動テストで検証）。
+  - セル文字列は共有文字列テーブル（`sharedStrings.xml`）へ直接格納するため、先頭の `'`・`=` 始まり・日付風文字列が Excel に誤解釈されず、`_xHHHH_` エスケープや XML 1.0 不正制御文字・単独サロゲート除去も保証する。
+  - 詳細属性のノード区切り線の 2,000 ノード上限撤廃、ガイドブックのテーブル名修正（`Tbl1..4` は A1 セル参照と衝突するため `GuideUsage` / `GuideFilter` / `GuideView` / `GuideOutput` に改名）、`tests/MockExcel.*`・`tests/render_mock_xlsx.py` の廃止（本物の `.xlsx` を自動テストで直接検証）も併せて実施した。
+
+### 全体監査で修正した主な不具合
+
+| 経路 | 事象・原因 | 修正 |
+|---|---|---|
+| JSON 読み込み（PS 5.1） | `JavaScriptSerializer` が `\/Date(1234567890)\/` を含む文字列を `System.DateTime` へ変換してしまい、URL やメッセージが破壊される。 | 奇数個のバックスラッシュが先行する `\/Date(` を RFC 8259 等価の `\u002fDate(` へ変換してから解析。 |
+| 文字コード判定 | UTF-32 LE BOM（`FF FE 00 00`）が UTF-16 LE BOM（`FF FE`）と誤認される。 | `ConvertFrom-ToolTextBytes` で UTF-32 LE/BE を UTF-16 より先に判定。 |
+| クリップボード判定・抽出 | 先頭 BOM、画面ラベル付き整形済み JSON（`Raw data\r\n{\r\n  "trace_id": ...`）、`UnprocessedTraceIds` 配列が `'tracelist'` と誤認されたり、`[Copied]` / `[Copy]` の角括弧を配列と誤認していた。 | BOM 除去、JSON 開始行・キー行の判定追加、非 JSON ラベル角括弧のスキップを追加（壊れた配列の拒否は維持）。 |
+| モデル構築・解析 | `http.response.status` が空文字 `""` のとき `[int]""` が `0` になる / `"Traces": null` が不正トレース 1 件を追加 / `Segment.Id = 0` の不一致見落とし / 親区間外の時刻逆転子ノードが `SelfIncomplete` を立てない / `cause = "   "` で空の `"cause="` 行が出る / `[decimal]` 乗算のオーバーフロー未捕捉 / OpenTelemetry `db.statement` や S3・SNS・Step Functions の対象情報が `Resource` に出ない。 | 厳密な整数範囲チェック（100〜599）、`Traces: null` ガード、`Id = 0` 比較修正、時刻逆転チェックの先行実行、空白 `cause` 除外、`try/catch` ガード、`Resource` 抽出拡張。 |
+| タイムライン・サマリ | 時刻のないトレースで全体行 `開始[ms]` に `0` が入る / `TotalMs = 0` で `0ms` 目盛りが 8 列重複 / `Set-XlsxStyle`・`Set-XlsxBorder` の既定 `$C2 = 1` により単一列指定（`C1 > 1`）の書式が抜ける。 | 開始時刻欠測時は `$null`、`TotalMs = 0` は先頭列のみ `0ms`、`$C2 = 0` 既定化と `$Rows` 経路の `$C2` 補完。 |
+| 一覧整形（`Format-TraceList.ps1`） | AWS コンソールの空欄ハイフン（`-` / `--` / `–` / `—`）が不正行（終了コード 3）や `"- -"` グループになる / ブラウザコピー TSV の生の `"` で `TextFieldParser` が例外を投げて行落ち / 新しいコンソール見出し（`Method`・`Status code`・`Start time`・`Duration (ms)`・`Response time (ms)`・`URLアドレス` 等）や日本語ステータス（`スロットリング`・`保留中`・`部分的`）未対応 / タイムスタンプ先頭表記（`2025-12-09 20:50:35 (1.5 min ago)`）の括弧抽出ずれ / 集計 10 列目の書式・ヘッダ寄せ漏れ / URL 名 `"Keys"` 等と Hashtable プロパティ衝突。 | ダッシュ欠測扱い（負数 `-10` は引き続き不正扱い）、TSV 専用分割関数 `Split-TsvLineFields`、見出し・日本語ステータス拡充、非キャプチャ正規表現修正、10 列目書式追加、`.psbase` 参照・`Array.Sort` 化。 |
+| 入力・ファイル操作・コンソール | 正規表現 `$` が末尾改行を許容 / 角括弧 `[...]` を含むパスがワイルドカード展開で失敗 / URL に `{id}` を含む一覧を `2_` に渡すと案内が出ない / 同一パスの重複指定 / `Restore-XlsxFromBase64.ps1` で Excel 開きっぱなし時のエラーが英語例外 / `Replace-XRayFile.ps1` で `NotContentIndexed` 属性が再試行を阻害 / `ClipboardWatch.RestoreConsoleMode` の `ENABLE_EXTENDED_FLAGS` 漏れ。 | `\z` 化、`Resolve-ToolPath` のリテラル化、一覧判定の見直し、正規化パス重複排除、日本語 `IOException` 案内、安全属性マスク拡張、`0x80u` 付与。 |
+
+### 検証結果（7 回目）
+
+- **自動回帰テスト（`tests/Run-Tests.ps1`）**: Windows PowerShell 5.1.26100.10248 および PowerShell 7.7.1 の両方で **130 件成功 / 0 件失敗**（本物の `.xlsx` の ZIP/XML・数式・書式・テーブル・条件付き書式・C#/PurePS XML 一致・ガイドブック一致を直接検証）。
+- **実機 Microsoft Excel 16.0 検証**: Windows PowerShell 5.1 で生成した詳細ブック（サンプル 3 トレース）、PowerShell 7 で生成した一覧ブック（サンプル＋ダッシュ・生引用符 TSV）、および Base64 から復元した `XRay_Guide.xlsx` を実機 Excel 16.0 で開き、修復警告ゼロ、ハイパーリンク数式・青字下線（`#0563C1`）、サマリ異常バッジ色（`Fault` `#9E2A2B` 白太字）、DB 初期接続の紫太字（`#7A4E8C`）、枠固定（4 行 2 列）、目盛り線非表示、条件付き書式、テーブル名（`TraceList` / `TraceSummary` / `GuideUsage` 等）を確認。
+- **エディション間出力一致**: 同じサンプル 3 トレースを PS 5.1 と PS 7.7.1 で出力した `.xlsx` は、作成日時と `.NET` の浮動小数文字列表記（同一 IEEE-754 値）を除き全 XML が一致。
+- **別プロセス実行時間の計測（Windows 11、各プロセス起動〜 `.xlsx` 保存完了、`-NoOpen`）**:
+
+| データ | Windows PowerShell 5.1（4 回目 COM → 今回 OpenXML） | PowerShell 7.7.1（4 回目 COM → 今回 OpenXML） |
+|---|---:|---:|
+| サンプル 3 トレース | 13.0 秒 → **3.75 秒**（6 回目では COM 起動不可） | — → **3.02 秒** |
+| 詳細：4,001 ノード、半数に 12 属性 | 19.1 秒 → **10.05 秒** | 21.4 秒 → **12.48 秒** |
+| 一覧：3,000 行、見出し付き TSV | 11.9 秒 → **5.64 秒** | 9.7 秒 → **6.48 秒** |
+
 ## 6 回目のレビュー（基点 `bbf41e9`）
 
 ### コピーからレポートまで

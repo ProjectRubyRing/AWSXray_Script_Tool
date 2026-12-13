@@ -24,7 +24,7 @@ function Get-ToolConfig {
     $path = Join-Path (Get-ToolRoot) 'config.psd1'
     if (Test-Path -LiteralPath $path) {
         $user = Read-ToolDataFile -Path $path
-        foreach ($k in $user.Keys) { $cfg[$k] = $user[$k] }
+        foreach ($k in $user.psbase.Keys) { $cfg[$k] = $user[$k] }
     }
     # 真偽の設定を 'false' のような文字列で書いても意図どおりにする ([bool]'false' は空でない文字列なので $true になる)
     foreach ($k in @('OpenOutput', 'ClipboardSound')) { $cfg[$k] = ConvertTo-ToolBool -Value $cfg[$k] -Name $k }
@@ -36,17 +36,24 @@ function ConvertTo-ToolBool {
     if ($Value -is [bool]) { return $Value }
     if ($null -eq $Value) { return $false }
     $s = ([string]$Value).Trim()
-    if ($s -match '^(?:true|\$true|1|yes|on)$') { return $true }
-    if ($s -match '^(?:false|\$false|0|no|off|)$') { return $false }
+    if ($s -match '^(?:true|\$true|1|yes|on)\z') { return $true }
+    if ($s -match '^(?:false|\$false|0|no|off|)\z') { return $false }
     throw ('config.psd1 の {0} には $true または $false を指定してください (指定値: {1})' -f $Name, $s)
 }
 
 # ---------------------------------------------------------------- JSON
 function Resolve-ToolPath {
     # 相対パスを PowerShell のカレントフォルダ基準の絶対パスにする。
-    # Excel の SaveAs や .NET の [IO.File] は PowerShell のカレントと異なるディレクトリを基準にするため、必ず絶対パスで渡す。
+    # .NET の [IO.File] は PowerShell のカレントと異なるディレクトリを基準にするため、必ず絶対パスで渡す。
+    # ワイルドカード文字 ([ ] や `) を含むファイル名をそのまま扱うため GetUnresolvedProviderPathFromPSPath は使わない。
     param([Parameter(Mandatory)][string]$Path)
-    return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    if ([IO.Path]::IsPathRooted($Path)) {
+        if ($Path -match '^[A-Za-z]:[^\\/]') {
+            return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+        }
+        return [IO.Path]::GetFullPath($Path)
+    }
+    return [IO.Path]::GetFullPath([IO.Path]::Combine($ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath, $Path))
 }
 
 function Get-ToolAnsiEncoding {
@@ -67,6 +74,8 @@ function Read-ToolTextFile {
 function ConvertFrom-ToolTextBytes {
     param([byte[]]$Bytes, [string]$Path, [System.Text.Encoding]$Fallback)
     $n = $Bytes.Length
+    if ($n -ge 4 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE -and $bytes[2] -eq 0x00 -and $bytes[3] -eq 0x00) { return [System.Text.Encoding]::UTF32.GetString($bytes, 4, $n - 4) }
+    if ($n -ge 4 -and $bytes[0] -eq 0x00 -and $bytes[1] -eq 0x00 -and $bytes[2] -eq 0xFE -and $bytes[3] -eq 0xFF) { return ([System.Text.UTF32Encoding]::new($true, $true)).GetString($bytes, 4, $n - 4) }
     if ($n -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { return [System.Text.Encoding]::UTF8.GetString($bytes, 3, $n - 3) }
     if ($n -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) { return [System.Text.Encoding]::Unicode.GetString($bytes, 2, $n - 2) }
     if ($n -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) { return [System.Text.Encoding]::BigEndianUnicode.GetString($bytes, 2, $n - 2) }
@@ -140,7 +149,13 @@ function ConvertFrom-JsonText {
         $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
         $ser.MaxJsonLength = [int]::MaxValue
         $ser.RecursionLimit = 1000
-        try { return , $ser.DeserializeObject($Text) }
+        # JavaScriptSerializer は "\/Date(12345)\/" を文字列ではなく DateTime に変換してしまう。
+        # RFC 8259 上で同一文字を表す "\u002fDate(" に置き換えて PowerShell 7 (System.Text.Json) と結果を揃える。
+        $inputJson = $Text
+        if ($inputJson.IndexOf('\/Date(', [StringComparison]::Ordinal) -ge 0) {
+            $inputJson = [regex]::Replace($inputJson, '(?<!\\)((?:\\\\)*)\\/Date\(', '$1\u002fDate(')
+        }
+        try { return , $ser.DeserializeObject($inputJson) }
         catch {
             # JavaScriptSerializer の例外には入力の全文が含まれることがある。
             throw 'JSON を解析できません。括弧や引用符、コピーした範囲を確認してください。'
@@ -213,13 +228,13 @@ $script:IdRegex = '1-[0-9a-fA-F]{8}-[0-9a-fA-F]{24}'
 # 省略記号の位置は先頭・末尾・途中のいずれも許す。表示されている部分は 16 進数とは限らない (コンソールの描画・書体による) ので
 # 英数字とハイフンを許し、省略記号を除いた長さが 8 文字以上のものだけを対象にする。
 $script:EllipsisChars = '(?:\.{3}|' + [string][char]0x2026 + '|' + [string][char]0x22EF + ')'
-$script:AbbrevIdRegex = '^(?:(?:' + $EllipsisChars + ')[0-9A-Za-z\-]+|[0-9A-Za-z\-]+(?:' + $EllipsisChars + ')|[0-9A-Za-z\-]+(?:' + $EllipsisChars + ')[0-9A-Za-z\-]+)$'
+$script:AbbrevIdRegex = '^(?:(?:' + $EllipsisChars + ')[0-9A-Za-z\-]+|[0-9A-Za-z\-]+(?:' + $EllipsisChars + ')|[0-9A-Za-z\-]+(?:' + $EllipsisChars + ')[0-9A-Za-z\-]+)\z'
 # 性能: 一覧の行・セルごとに使うため、正規表現は一度だけ作る (-match と同じく大文字小文字を区別しない)
-$script:IdFullRx = [regex]::new('^' + $script:IdRegex + '$', 'IgnoreCase, CultureInvariant')
+$script:IdFullRx = [regex]::new('^' + $script:IdRegex + '\z', 'IgnoreCase, CultureInvariant')
 $script:RegionRx = [regex]::new('^[a-z]{2}(?:-[a-z]+)+-[0-9]+\z', 'IgnoreCase, CultureInvariant')
 $script:AbbrevIdRx = [regex]::new($script:AbbrevIdRegex, 'IgnoreCase, CultureInvariant')
 $script:EllipsisRx = [regex]::new($script:EllipsisChars)
-$script:HexBodyRx = [regex]::new('^[a-f-]+$', 'IgnoreCase, CultureInvariant')
+$script:HexBodyRx = [regex]::new('^[a-f-]+\z', 'IgnoreCase, CultureInvariant')
 function Get-TraceIdKind {
     # 戻り値: 'full' (完全な ID) / 'abbreviated' (コンソールで省略表示された ID) / $null (トレース ID ではない)
     param([string]$Text)
@@ -248,7 +263,7 @@ function Get-XRaySheetBaseName {
     # シート名の上限 (31 文字) で末尾が切れていた。コンソールの一覧は ID の先頭を省略して末尾を表示する (例: ...6065bc2f6c06c6684) ため、
     # ファイル名がトレース ID で始まるときは ID の末尾 24 桁 (乱数部) をシート名にする。それ以外のファイル名はそのまま使う。
     param([string]$Stem)
-    $m = [regex]::Match($Stem, '^1-[0-9A-Fa-f]{8}-([0-9A-Fa-f]{24})(?:_|$)')
+    $m = [regex]::Match($Stem, '^1-[0-9A-Fa-f]{8}-([0-9A-Fa-f]{24})(?:_|\z)')
     if ($m.Success) { return $m.Groups[1].Value }
     return $Stem
 }
@@ -260,14 +275,49 @@ function Split-LineCells {
     return $cells
 }
 
+$script:JsonArrayValueStartRx = [regex]::new('^\s*(?:[\{\["\-0-9\]]|true\b|false\b|null\b)', 'CultureInvariant')
+$script:JsonKeyLineRx = [regex]::new('^\s*"[^"]+"\s*:', 'CultureInvariant')
+
 function Get-XRayClipboardJsonText {
     # 外側の括弧を維持する。切れた配列の中のオブジェクトだけを正常な入力として採用しない。
+    # 画面ラベル (例: "Raw data [JSON] {...} [Copy]" / "Raw data [Copied] {...}") の角括弧はスキップする。
     param([string]$Text)
-    $trim = $Text.Trim() -replace '^[^\[\]{}]*\[JSON\]\s*', ''
-    $brackets = [char[]]'{}[]'
-    $start = $trim.IndexOfAny($brackets)
+    $trim = $Text.Trim([char[]]@(' ', "`t", "`r", "`n", [char]0xFEFF))
+    $trim = $trim -replace '^[^\[\]{}]*\[JSON\]\s*', ''
+    $len = $trim.Length
+    $start = -1
+    $pos = 0
+    while ($pos -lt $len) {
+        $idx = $trim.IndexOfAny([char[]]@('{', '['), $pos)
+        if ($idx -lt 0) { break }
+        if ($trim[$idx] -eq '{') { $start = $idx; break }
+        $after = if ($idx + 1 -lt $len) { $trim.Substring($idx + 1, [math]::Min(16, $len - $idx - 1)) } else { '' }
+        if ($script:JsonArrayValueStartRx.IsMatch($after)) { $start = $idx; break }
+        $pos = $idx + 1
+    }
     if ($start -lt 0) { throw 'JSON が見つかりません。Raw data 全体をコピーしてください。' }
-    return $trim.Substring($start, $trim.LastIndexOfAny($brackets) - $start + 1)
+    $openCh = $trim[$start]
+    $closeCh = if ($openCh -eq '{') { '}' } else { ']' }
+    $end = $trim.LastIndexOf($closeCh)
+    if ($closeCh -eq ']') {
+        while ($end -gt $start) {
+            $openBefore = $trim.LastIndexOf('[', $end)
+            if ($openBefore -gt $start) {
+                $segAfter = $trim.Substring($openBefore + 1, $end - $openBefore - 1)
+                if ($segAfter -match '^[A-Za-z0-9 _\-]+\z' -and $segAfter -notmatch '^\s*(?:true|false|null|\-?\d+(?:\.\d+)?)\s*\z') {
+                    $end = $trim.LastIndexOf(']', $openBefore - 1)
+                    continue
+                }
+            }
+            break
+        }
+    }
+    if ($end -le $start) {
+        $anyEnd = $trim.LastIndexOfAny([char[]]@('}', ']'))
+        if ($anyEnd -gt $start) { return $trim.Substring($start, $anyEnd - $start + 1) }
+        return $trim.Substring($start)
+    }
+    return $trim.Substring($start, $end - $start + 1)
 }
 
 function Get-ClipboardContentKind {
@@ -275,14 +325,22 @@ function Get-ClipboardContentKind {
     # 判定だけを行い、JSON の妥当性の検査は保存処理で行う。
     param([string]$Text)
     if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
-    $t = $Text.Trim() -replace '^[^\[\]{}]*\[JSON\]\s*', ''
+    $t = $Text.Trim([char[]]@(' ', "`t", "`r", "`n", [char]0xFEFF)) -replace '^[^\[\]{}]*\[JSON\]\s*', ''
     if ($t.StartsWith('{') -or $t.StartsWith('[')) { return 'json' }
-    # 一覧: いずれかの行のセルがトレース ID (完全 / 省略表記) そのもの。URL や本文中の ID だけでは一覧とみなさない
+    # 一覧: いずれかの行のセルがトレース ID (完全 / 省略表記) そのもの。URL や本文中の ID だけでは一覧とみなさない。
+    # 見出し ("Raw data" 等) の後に JSON 本体が続く場合、JSON 内の整形済みキーや UnprocessedTraceIds 配列を一覧と誤認しない。
     $n = 0
+    $sawJsonLine = $false
     foreach ($line in ($t -split "\r?\n")) {
         if ($n -ge 2000) { break }
         $n++
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $lt = $line.Trim()
+        if ($lt.StartsWith('{') -or ($lt.StartsWith('[') -and $script:JsonArrayValueStartRx.IsMatch($lt.Substring(1)))) {
+            $sawJsonLine = $true
+            break
+        }
+        if ($script:JsonKeyLineRx.IsMatch($lt)) { continue }
         $cells = @(Split-LineCells $line)
         if ($cells.Count -eq 1 -and $line.Contains(',')) { $cells = $line -split ',' }   # CSV
         foreach ($cell in $cells) {
@@ -290,6 +348,7 @@ function Get-ClipboardContentKind {
             if ($null -ne $kind) { return 'tracelist' }
         }
     }
+    if ($sawJsonLine) { return 'json' }
     if ($t.Contains('{') -and $t.Contains('"')) { return 'json' }
     return $null
 }
@@ -321,7 +380,9 @@ namespace XRayTool {
         }
         public static void RestoreConsoleMode(long mode) {
             if (mode < 0) return;
-            SetConsoleMode(GetStdHandle(-10), (uint)mode);
+            uint m = (uint)mode;
+            if ((m & 0x40u) != 0) m |= 0x80u;
+            SetConsoleMode(GetStdHandle(-10), m);
         }
     }
 }
@@ -349,8 +410,9 @@ function Initialize-XRayClipboardWatch {
     }
 }
 
-# ---------------------------------------------------------------- X-Ray モデル
+# ---------------------------------------------------------------- X-Ray モデル & OpenXML
 . (Join-Path $PSScriptRoot 'XRayAnalysis.ps1')
+. (Join-Path $PSScriptRoot 'XRayXlsx.ps1')
 
 function Get-TraceObjects {
     # 入力JSON(ルート)から トレース単位の情報を取り出す
@@ -383,7 +445,7 @@ function Get-TraceObjects {
                 if ($d -is [string]) { $d = ConvertFrom-JsonText $d }
                 if ($d -isnot [System.Collections.IDictionary]) { throw 'Segment.Document が JSON オブジェクトではありません。' }
                 if ([string]::IsNullOrWhiteSpace([string](Get-Val $d 'id'))) { throw 'Segment.Document に id がありません。' }
-                if ($seg.ContainsKey('Document') -and $seg['Id'] -and $seg['Id'] -ne $d['id']) {
+                if ($seg.ContainsKey('Document') -and $null -ne $seg['Id'] -and '' -ne [string]$seg['Id'] -and [string]$seg['Id'] -ne [string]$d['id']) {
                     throw 'Segment.Id と Document.id が不一致です。'
                 }
                 $docs.Add($d)
@@ -410,10 +472,15 @@ function Get-TraceObjects {
     foreach ($item in $items) {
         if ($item -isnot [System.Collections.IDictionary]) { & $addTrace $item; continue }
         if ($item.ContainsKey('Traces')) {
-            foreach ($t in @($item['Traces'])) { & $addTrace $t }
-            foreach ($tid in @(Get-Val $item 'UnprocessedTraceIds')) {
-                if ($null -ne $tid) {
-                    $result.Add([pscustomobject]@{ TraceId = [string]$tid; Duration = $null; LimitExceeded = $null; Docs = @(); Error = 'UnprocessedTraceIds: トレース未取得' })
+            $tracesVal = $item['Traces']
+            if ($null -eq $tracesVal) { $tracesVal = @() }
+            foreach ($t in @($tracesVal)) { & $addTrace $t }
+            $unproc = Get-Val $item 'UnprocessedTraceIds'
+            if ($null -ne $unproc) {
+                foreach ($tid in @($unproc)) {
+                    if ($null -ne $tid) {
+                        $result.Add([pscustomobject]@{ TraceId = [string]$tid; Duration = $null; LimitExceeded = $null; Docs = @(); Error = 'UnprocessedTraceIds: トレース未取得' })
+                    }
                 }
             }
         } elseif ($item.ContainsKey('Segments')) {
@@ -458,7 +525,15 @@ function New-XRayNode {
         $httpStatus = $null
         $rawStatus = $null; if ($null -ne $resp) { $rawStatus = $resp['status'] }
         if ($null -ne $rawStatus -and $rawStatus -isnot [bool]) {
-            try { $httpStatus = [int]$rawStatus } catch { $httpStatus = $null }
+            if ($rawStatus -is [string]) {
+                $rs = $rawStatus.Trim()
+                if ($rs -match '^[1-5]\d{2}\z') { $httpStatus = [int]$rs }
+            } elseif (($rawStatus -is [int]) -or ($rawStatus -is [long]) -or ($rawStatus -is [decimal]) -or ($rawStatus -is [double]) -or ($rawStatus -is [single])) {
+                $d = [double]$rawStatus
+                if (-not [double]::IsNaN($d) -and -not [double]::IsInfinity($d) -and $d -eq [math]::Truncate($d) -and $d -ge 100 -and $d -le 599) {
+                    $httpStatus = [int]$d
+                }
+            }
         }
 
         $fault = $src['fault'] -is [bool] -and $src['fault']
@@ -484,14 +559,44 @@ function New-XRayNode {
             if ($op) {
                 $target = $aws['table_name']
                 if (-not $target) { $target = $aws['queue_url'] }
-                if (-not $target) { $target = $aws['bucket_name'] }
+                if (-not $target) {
+                    $bucket = $aws['bucket_name']
+                    if ($bucket) {
+                        $objKey = $aws['key']
+                        $target = if ($objKey) { "$bucket/$objKey" } else { [string]$bucket }
+                    }
+                }
                 if (-not $target) { $target = $aws['function_name'] }
+                if (-not $target) { $target = $aws['topic_arn'] }
+                if (-not $target) { $target = $aws['stream_name'] }
+                if (-not $target) { $target = $aws['state_machine_arn'] }
                 $resource = [string]$op
                 if ($target) { $resource = "$op ($target)" }
             }
         }
         if (-not $resource -and $null -ne $sql) { $resource = $sql['sanitized_query'] }
         if (-not $resource -and $null -ne $sql) { $resource = $sql['url'] }
+        if (-not $resource) {
+            # OpenTelemetry 形式の DB クエリ文字列 (metadata / annotations の db.query.text / db.statement) も表示する
+            $meta = $src['metadata']
+            if ($meta -is $IDict) {
+                foreach ($mns in $meta.psbase.Keys) {
+                    $md = $meta[$mns]
+                    if ($md -isnot $IDict) { continue }
+                    $q = $md['db.query.text']
+                    if (-not $q) { $q = $md['db.statement'] }
+                    if ($q -and $q -isnot $IDict) { $resource = [string]$q; break }
+                }
+            }
+            if (-not $resource) {
+                $ann = $src['annotations']
+                if ($ann -is $IDict) {
+                    $q = $ann['db_query_text']
+                    if (-not $q) { $q = $ann['db_statement'] }
+                    if ($q -and $q -isnot $IDict) { $resource = [string]$q }
+                }
+            }
+        }
         if (-not $resource) { $resource = $src['resource_arn'] }
 
         $parentId = [string]$src['parent_id']
@@ -727,8 +832,8 @@ function New-XRayTraceModel {
 function ConvertTo-LocalTimeText {
     param($Epoch, [switch]$Utc)
     if ($null -eq $Epoch) { return '' }
-    $ms = [math]::Round($Epoch * 1000)
-    if ($ms -lt -62135596800000 -or $ms -gt 253402300799999) { return '' }
+    $ms = [math]::Round([double]$Epoch * 1000)
+    if ([double]::IsNaN($ms) -or [double]::IsInfinity($ms) -or $ms -lt -62135596800000 -or $ms -gt 253402300799999) { return '' }
     $dt = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$ms).UtcDateTime
     if (-not $Utc) { $dt = $dt.ToLocalTime() }
     return $dt.ToString('yyyy-MM-dd HH:mm:ss.fff', [System.Globalization.CultureInfo]::InvariantCulture)
@@ -876,39 +981,13 @@ function Get-NodeErrorRows {
     if (-not $found) {
         $msg = ''
         if ($null -ne $Node.HttpStatus) { $msg = "HTTP $($Node.HttpStatus)" }
-        if ($cause -is [string]) { $msg = ("$msg cause=$cause").Trim() }
+        if ($cause -is [string] -and -not [string]::IsNullOrWhiteSpace($cause)) { $msg = ("$msg cause=$cause").Trim() }
         $out.Add([pscustomobject]@{ Type = $Node.Status; Message = $msg; Stack = '' })
     }
     return $out.ToArray()
 }
 
-# ---------------------------------------------------------------- Excel 共通
-function New-ExcelApplication {
-    try {
-        $xl = New-Object -ComObject Excel.Application
-    } catch {
-        throw "Excelを起動できませんでした。Windows版Excelがインストールされているか確認してください。 詳細: $($_.Exception.Message)"
-    }
-    $xl.Visible = $false
-    $xl.DisplayAlerts = $false
-    $xl.ScreenUpdating = $false
-    return $xl
-}
-
-function Close-ExcelApplication {
-    param($Excel, $Workbook)
-    try { if ($null -ne $Workbook) { $Workbook.Close($false) } } catch { Write-Verbose $_.Exception.Message }
-    try { if ($null -ne $Excel) { $Excel.Quit() } } catch { Write-Verbose $_.Exception.Message }
-    foreach ($o in @($Workbook, $Excel)) {
-        if ($null -ne $o -and [System.Runtime.InteropServices.Marshal]::IsComObject($o)) { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
-    }
-    [GC]::Collect()
-    [GC]::WaitForPendingFinalizers()
-}
-
-# ---------------------------------------------------------------- セル番地 (A1 形式)
-# COM 呼び出しはプロセス間通信のため 1 回ごとに約 1 ms かかる。Range(Cells.Item(), Cells.Item()) は 1 つの範囲に 5 回の呼び出しになるので、
-# 番地の文字列 (例: "B4:H20") で Range を 1 回で取得する (実測で約 9 倍速い)。番地の文字列は R1C1 参照形式の設定やロケールに関係なく A1 形式で解釈される。
+# ---------------------------------------------------------------- セル番地 (A1 形式) & Excel 出力共通
 $script:XRayColumnNames = & {
     $names = [string[]]::new(1025)
     for ($c = 1; $c -le 1024; $c++) {
@@ -939,50 +1018,25 @@ function Get-XRayAddress {
     return $a + $R1 + ':' + $b + $R2
 }
 
-function Get-XRayCell { param($Ws, [int]$R, [int]$C) return , $Ws.Range((Get-XRayAddress $R $C)) }
-function Get-XRayRange { param($Ws, [int]$R1, [int]$C1, [int]$R2, [int]$C2) return , $Ws.Range((Get-XRayAddress $R1 $C1 $R2 $C2)) }
-
-function Get-XRayAreaRanges {
-    # 離れた複数の範囲 (@(行1, 列1, 行2, 列2) の一覧) を「,」区切りの番地にまとめた Range の一覧にする。
-    # 同じ書式 (条件付き書式・塗り・罫線) を範囲ごとに設定するより COM 呼び出しが少ない。番地の文字列は 255 文字までなので分けて返す。
-    param($Ws, $Areas)
-    $out = [System.Collections.Generic.List[object]]::new()
-    $sb = [System.Text.StringBuilder]::new()
-    foreach ($a in $Areas) {
-        $addr = Get-XRayAddress $a[0] $a[1] $a[2] $a[3]
-        if ($sb.Length -gt 0 -and ($sb.Length + 1 + $addr.Length) -gt 250) { $out.Add($Ws.Range($sb.ToString())); [void]$sb.Clear() }
-        if ($sb.Length -gt 0) { [void]$sb.Append(',') }
-        [void]$sb.Append($addr)
-    }
-    if ($sb.Length -gt 0) { $out.Add($Ws.Range($sb.ToString())) }
-    return , $out
-}
-
 function New-XRayLinkFormula {
     # HYPERLINK 関数の数式を作る。リンク先は URL、またはブック内の "#'シート名'!A1"。
-    # Hyperlinks.Add はリンク 1 件ごとに COM を 3 回以上呼び (実測 1 件 4 ms 前後)、数千行の一覧で十数秒かかっていたため、
-    # 数式を Write-Rows -FormulaColumns でまとめて書き込む。リンクの書式 (青・下線) は Excel が自動で付ける。
+    # テーブルの並べ替え・フィルタ後も各行のリンクがずれないよう HYPERLINK 関数を使う。
     # 数式中の文字列は 255 文字までなので、超える場合は $null (リンクなし) を返す。
     param([string]$Location, [string]$Text)
-    if ([string]::IsNullOrEmpty($Location) -or $Location.Length -gt 255 -or $Text.Length -gt 255) { return $null }
+    if ([string]::IsNullOrEmpty($Location)) { return $null }
+    $loc = $script:XRayAnyCtrlRegex.Replace($Location, '')
+    $txt = $script:XRayAnyCtrlRegex.Replace(([string]$Text), ' ')
+    if ([string]::IsNullOrEmpty($loc) -or $loc.Length -gt 255 -or $txt.Length -gt 255) { return $null }
     # 入力に同じ数式文字列があっても区別できるよう、生成したリンクだけに型名を持たせる。
     return [pscustomobject]@{
         PSTypeName = 'XRay.LinkFormula'
-        Formula = '=HYPERLINK("' + $Location.Replace('"', '""') + '","' + $Text.Replace('"', '""') + '")'
+        Location   = $loc
+        Text       = $txt
+        Formula    = '=HYPERLINK("' + $loc.Replace('"', '""') + '","' + $txt.Replace('"', '""') + '")'
     }
 }
 
-function New-XRayWorkbook {
-    param($Excel, [int]$SheetCount)
-    # SheetsInNewWorkbook は Excel のユーザー設定。対象ブックを作った時点で元に戻す。
-    $original = $Excel.SheetsInNewWorkbook
-    try {
-        $Excel.SheetsInNewWorkbook = $SheetCount
-        return , $Excel.Workbooks.Add()
-    } finally { $Excel.SheetsInNewWorkbook = $original }
-}
-
-$script:ExcelMaxPathLength = 218   # Excel がブックを保存・開けるパスの最大長 (フォルダ + ファイル名)
+$script:ExcelMaxPathLength = 218   # Excel がブックを開けるパスの最大長 (フォルダ + ファイル名)
 
 function Get-AlternateOutputPath {
     # 出力先が使えない (Excel で開いている等) ときの代わりのファイル名: <名前>_<時刻>.xlsx
@@ -993,15 +1047,23 @@ function Get-AlternateOutputPath {
     $suffix = '_{0:HHmmss_fff}{1}' -f (Get-Date), $ext
     $maxStem = $script:ExcelMaxPathLength - (Join-Path $dir $suffix).Length
     if ($maxStem -lt 0) { throw '別名で保存できるパスの長さを超えています。-OutputPath で短いパスを指定してください。' }
-    if ($stem.Length -gt $maxStem) { $stem = Get-XRayTextPrefix $stem $maxStem }
-    return (Join-Path $dir ($stem + $suffix))
+    $baseStem = if ($stem.Length -gt $maxStem) { Get-XRayTextPrefix $stem $maxStem } else { $stem }
+    $cand = Join-Path $dir ($baseStem + $suffix)
+    if ([IO.File]::Exists($cand)) {
+        $suffix = '_{0:HHmmss_fff}_{1}{2}' -f (Get-Date), [guid]::NewGuid().ToString('N').Substring(0, 4), $ext
+        $maxStem = $script:ExcelMaxPathLength - (Join-Path $dir $suffix).Length
+        if ($maxStem -lt 0) { throw '別名で保存できるパスの長さを超えています。-OutputPath で短いパスを指定してください。' }
+        $baseStem = if ($stem.Length -gt $maxStem) { Get-XRayTextPrefix $stem $maxStem } else { $stem }
+        $cand = Join-Path $dir ($baseStem + $suffix)
+    }
+    return $cand
 }
 
 function Write-XRayReportFile {
     # 戻り値: 実際に書き出したパス (通常は OutputPath。置換できなかったときは別名)
-    param([string]$OutputPath, [switch]$Force, [scriptblock]$ExcelFactory, [scriptblock]$WriteWorkbook)
-    # SaveAs が失敗しても既存レポートを残す。ブックを閉じてから同一フォルダ内で公開する。
-    # 作業ファイル名は短くする (Excel はフォルダを含めて 218 文字を超えるパスに保存できない)。
+    param([string]$OutputPath, [switch]$Force, [scriptblock]$WriteWorkbook)
+    # 書き込みが失敗しても既存レポートを残す。同一フォルダの作業ファイルへ書き終えてから公開する。
+    # Excel はフォルダを含めて 218 文字を超えるパスを開けないため事前に検証する。
     $savePath = Join-Path (Split-Path -Parent $OutputPath) ('.xray-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.xlsx')
     $longest = [math]::Max($savePath.Length, $OutputPath.Length)
     if ($longest -gt $script:ExcelMaxPathLength) {
@@ -1009,11 +1071,7 @@ function Write-XRayReportFile {
     }
     $final = $OutputPath
     try {
-        $xl = $null; $wb = $null
-        try {
-            if ($ExcelFactory) { $xl = & $ExcelFactory } else { $xl = New-ExcelApplication }
-            $wb = & $WriteWorkbook $xl $savePath
-        } finally { Close-ExcelApplication -Excel $xl -Workbook $wb }
+        & $WriteWorkbook $savePath
         try {
             if ($Force -and [IO.File]::Exists($OutputPath)) {
                 & (Join-Path $PSScriptRoot 'Replace-XRayFile.ps1') -TempPath $savePath -OutputPath $OutputPath
@@ -1053,7 +1111,7 @@ function Get-XRayTextPrefix {
 }
 
 function ConvertTo-CellText {
-    # 長すぎないよう / 制御文字を除去してセル用文字列にする (数式化は Write-Rows -AsText で防止)
+    # 長すぎないよう / 制御文字を除去してセル用文字列にする (数式化は Write-XlsxRows -AsText で防止)
     # -SingleLine: 改行やタブを単一スペースに置換し、1行表示のセルで2行目以降が隠れるのを防ぐ
     param($Value, [switch]$SingleLine)
     if ($null -eq $Value) { return '' }
@@ -1103,113 +1161,6 @@ function Get-XRayFitWidth {
     if ($w -lt $Min) { $w = $Min }
     if ($w -gt $Max) { $w = $Max }
     return [double]$w
-}
-
-$script:GeneralFormat = $null
-function Set-XRayGeneralFormat {
-    # 「標準」書式にする。日本語版 Excel では NumberFormat = 'General' が COM エラーになる環境があるため、
-    # 'General' → 'G/標準' (日本語ロケールの標準書式) の順に試し、成功した書式を覚えて以後はそれを使う。
-    param($Range)
-    if ($null -ne $script:GeneralFormat) { $Range.NumberFormat = $script:GeneralFormat; return }
-    $jaGeneral = 'G/' + [string][char]0x6A19 + [char]0x6E96   # G/標準
-    $lastErr = $null
-    foreach ($f in @('General', $jaGeneral)) {
-        try { $Range.NumberFormat = $f; $script:GeneralFormat = $f; return } catch { $lastErr = $_ }
-    }
-    throw $lastErr
-}
-
-function Write-Rows {
-    # object[] の配列を (Row,Col) 起点で一括書き込みし、書き込んだ Range を返す
-    # -AsText: 数式・日付・TRUE/FALSE への自動変換を防ぐため文字列書式 ('@') にする。
-    #   ただし数値だけの列は数値のまま残す (文字列書式のセルに数値を入れると文字列として格納され、
-    #   後から数値書式を当てても効かず、並べ替えも文字列順になるため)。
-    #   文字列と数値が混在する列は、数値も文字列にして '@' で書き込む。
-    # -HeaderRows: 先頭 n 行を見出しとして扱い、列の判定から除外する (見出しは常に文字列)。
-    # -FormulaColumns: 数式を書き込む列 (Col から数えた 0 始まりの位置。-AsText と使う)。データ行は「標準」書式にし、
-    #   New-XRayLinkFormula で生成したリンクだけ数式として書き込む。入力由来の文字列は必ず先頭に ' を付けて
-    #   文字列として書き込む (日付や数値に自動変換させない)。
-    # 文字列の先頭の ' は Excel が「文字列として扱う印」として取り除く (文字列書式のセルでも同じ)。先頭が ' の値は ' をもう 1 つ付けて元の値を保つ。
-    param($Ws, [int]$Row, [int]$Col, $Rows, [switch]$AsText, [int]$HeaderRows = 0, [int[]]$FormulaColumns)
-    # 注意: この環境では @(List[object]) が失敗するため ToArray() を使う
-    if ($Rows -is [System.Collections.Generic.List[object]]) { $list = $Rows.ToArray() } else { $list = @($Rows) }
-    $rowCount = $list.Count
-    if ($rowCount -eq 0) { return $null }
-    $maxC = 0
-    foreach ($r in $list) { if ($r.Count -gt $maxC) { $maxC = $r.Count } }
-    if ($maxC -eq 0) { return $null }
-    if ($Row -lt 1 -or $Col -lt 1 -or ([long]$Row + $rowCount - 1) -gt 1048576 -or ([long]$Col + $maxC - 1) -gt 16384) { throw 'Excel の行数・列数上限を超えています。入力を分割してください。' }
-    $isFormula = [bool[]]::new($maxC)
-    if ($null -ne $FormulaColumns) { foreach ($fc in $FormulaColumns) { if ($fc -ge 0 -and $fc -lt $maxC) { $isFormula[$fc] = $true } } }
-    # 列の種類の判定用 (データ行のみ): 数値 / 文字列 / その他 (真偽値など) があるか
-    $hasNum = [bool[]]::new($maxC); $hasStr = [bool[]]::new($maxC); $hasObj = [bool[]]::new($maxC)
-    $arr = [object[,]]::new($rowCount, $maxC)
-    $ctrl = $script:XRayCtrlRegex
-    $quote = [char]39
-    # 性能: 数十万セルを回すため、最も多い文字列を最初に判定し、整形が必要な値だけ関数を呼ぶ
-    for ($i = 0; $i -lt $rowCount; $i++) {
-        $r = $list[$i]
-        $isData = $i -ge $HeaderRows
-        $n = $r.Count
-        for ($j = 0; $j -lt $n; $j++) {
-            $v = $r[$j]
-            if ($null -eq $v) { continue }
-            if ($isData -and $isFormula[$j] -and $v.PSObject.TypeNames[0] -eq 'XRay.LinkFormula') {
-                $arr[$i, $j] = $v.Formula
-                continue
-            }
-            if ($v -is [System.Management.Automation.PSObject]) { $v = $v.PSObject.BaseObject }
-            if ($v -is [string]) {
-                if ($v.Length -gt 32000 -or $ctrl.IsMatch($v)) { $v = ConvertTo-CellText $v }
-                if ($isData -and $isFormula[$j]) {
-                    $v = "'" + $v
-                } else {
-                    if ($v.Length -gt 0 -and $v[0] -eq $quote) { $v = "'" + $v }
-                    if ($isData) { $hasStr[$j] = $true }
-                }
-            } elseif (($v -is [double]) -or ($v -is [int]) -or ($v -is [long]) -or ($v -is [decimal]) -or ($v -is [single])) {
-                $v = [double]$v
-                if ($isData) { $hasNum[$j] = $true }
-            } elseif ($isData) { $hasObj[$j] = $true }
-            $arr[$i, $j] = $v
-        }
-    }
-    $lastRow = $Row + $rowCount - 1
-    $rng = $Ws.Range((Get-XRayAddress $Row $Col $lastRow ($Col + $maxC - 1)))
-    if ($AsText) {
-        $kinds = [string[]]::new($maxC)
-        for ($j = 0; $j -lt $maxC; $j++) {
-            if ($isFormula[$j]) { $kinds[$j] = 'formula' }
-            elseif ($hasNum[$j] -and -not $hasStr[$j] -and -not $hasObj[$j]) { $kinds[$j] = 'num' }
-            else { $kinds[$j] = 'text' }
-            # 見出し行は常に文字列。文字列の列にある数値・真偽値などは文字列にする (変換の要らない列はデータ行を回らない)
-            $upto = $HeaderRows
-            if ($kinds[$j] -eq 'text' -and ($hasNum[$j] -or $hasObj[$j])) { $upto = $rowCount }
-            if ($upto -gt $rowCount) { $upto = $rowCount }
-            for ($i = 0; $i -lt $upto; $i++) {
-                $v = $arr[$i, $j]
-                if ($null -eq $v -or $v -is [string]) { continue }
-                $arr[$i, $j] = ConvertTo-ScalarText $v
-            }
-        }
-        $dataRow = $Row + $HeaderRows
-        if ($HeaderRows -gt 0) {
-            (Get-XRayRange $Ws $Row $Col ($dataRow - 1) ($Col + $maxC - 1)).NumberFormat = '@'
-        }
-        if ($dataRow -le $lastRow) {
-            # 同じ種類の連続した列はまとめて 1 回で書式設定する (COM 呼び出しを減らす)。数式の列は「標準」
-            $j = 0
-            while ($j -lt $maxC) {
-                $k = $j
-                while ($k + 1 -lt $maxC -and $kinds[$k + 1] -eq $kinds[$j]) { $k++ }
-                $fmtRng = Get-XRayRange $Ws $dataRow ($Col + $j) $lastRow ($Col + $k)
-                if ($kinds[$j] -eq 'text') { $fmtRng.NumberFormat = '@' } else { Set-XRayGeneralFormat $fmtRng }
-                $j = $k + 1
-            }
-        }
-    }
-    $rng.Value2 = $arr
-    return , $rng
 }
 
 function ConvertTo-ExcelColor {
@@ -1271,63 +1222,16 @@ function Get-XRayTheme {
     }
 }
 
-function Set-XRayWorkbookFont {
-    # ブックの既定フォント (標準スタイル) を揃える。失敗しても出力は続ける。
-    param($Workbook, $Theme)
-    # 組み込みスタイル名は日本語版 Excel では「標準」の場合があるため両方試す
-    foreach ($styleName in @('Normal', '標準')) {
-        try {
-            $f = $Workbook.Styles.Item($styleName).Font
-            $f.Name = $Theme.Font
-            $f.Size = $Theme.FontSize
-            return
-        } catch { Write-Verbose $_.Exception.Message }
-    }
-}
-
-function Set-XRaySheetView {
-    # 目盛線を消し、必要なら行・列を固定する (ウィンドウ操作が使えない環境では無視)
-    param($Workbook, $Ws, [int]$SplitRow = 0, [int]$SplitColumn = 0, [int]$Zoom = 0)
-    try {
-        $Ws.Activate()
-        $win = $Workbook.Windows.Item(1)
-        $win.DisplayGridlines = $false
-        if ($Zoom -gt 0) { $win.Zoom = $Zoom }
-        if ($SplitRow -gt 0 -or $SplitColumn -gt 0) {
-            $win.FreezePanes = $false
-            $win.SplitRow = $SplitRow
-            $win.SplitColumn = $SplitColumn
-            $win.FreezePanes = $true
-        }
-    } catch { Write-Verbose $_.Exception.Message }
-}
-
-function Add-XRayValueFormat {
-    # 範囲に「セルの値 = Value」の条件付き書式 (塗り + 文字色) を追加する。
-    # 行ごとに書式を当てるより COM 呼び出しが桁違いに少なく、大きなトレースでも速い。
-    param($Range, $Value, $Fill, $FontColor, [switch]$Bold, [int]$Operator = 3)
-    $formula = $null
-    if ($Value -is [string]) { $formula = '="' + $Value.Replace('"', '""') + '"' } else { $formula = '=' + [string]$Value }
-    $fc = $Range.FormatConditions.Add(1, $Operator, $formula)   # 1 = xlCellValue
-    if ($null -ne $Fill) { $fc.Interior.Color = $Fill }
-    if ($null -ne $FontColor -or $Bold) {
-        $font = $fc.Font   # Font の取得も COM 呼び出しなので 1 回にする
-        if ($null -ne $FontColor) { $font.Color = $FontColor }
-        if ($Bold) { $font.Bold = $true }
-    }
-    return $fc
-}
-
 function ConvertTo-SafeSheetName {
     param([string]$Name, $Used)
-    $n = ($Name -replace '[\x00-\x1F\\/\?\*\[\]:'']', '_').Trim()
-    $n = $n.Trim("'")
+    $n = ($Name -replace '[\x00-\x1F\x7F\\/\?\*\[\]:'']', '_').Trim()
     if (-not $n) { $n = 'Sheet' }
     # "History" は Excel の予約名でシート名に使えない
     if ($n -ieq 'History') { $n = 'History_' }
     if ($n.Length -gt 31) { $n = Get-XRayTextPrefix $n 31 }
     $base = $n; $i = 2
-    while ($Used -contains $n.ToLowerInvariant()) {
+    $hasUsed = { param($key) if ($Used -is [System.Collections.Generic.HashSet[string]]) { return $Used.Contains($key) } return ($Used -contains $key) }
+    while (& $hasUsed $n.ToLowerInvariant()) {
         $suffix = "_$i"
         $n = $base
         if ($n.Length + $suffix.Length -gt 31) { $n = Get-XRayTextPrefix $n (31 - $suffix.Length) }

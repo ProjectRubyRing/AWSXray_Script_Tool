@@ -30,10 +30,16 @@ function Get-Sha256Hex {
         try { return [BitConverter]::ToString($sha.ComputeHash($fs)).Replace('-', '') } finally { $fs.Dispose() }
     } finally { $sha.Dispose() }
 }
+function Resolve-LocalPath {
+    param([string]$Path)
+    if ([IO.Path]::IsPathRooted($Path) -and $Path -notmatch '^[A-Za-z]:[^\\/]') { return [IO.Path]::GetFullPath($Path) }
+    if ([IO.Path]::IsPathRooted($Path)) { return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path) }
+    return [IO.Path]::GetFullPath([IO.Path]::Combine($ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath, $Path))
+}
 if (-not $InputPath) { $InputPath = Join-Path $root 'XRay_Guide.xlsx.base64.txt' }
 if (-not $OutputPath) { $OutputPath = Join-Path $root 'XRay_Guide.xlsx' }
-$InputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InputPath)
-$OutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
+$InputPath = Resolve-LocalPath $InputPath
+$OutputPath = Resolve-LocalPath $OutputPath
 
 if ([string]::Equals($InputPath, $OutputPath, [StringComparison]::OrdinalIgnoreCase)) { throw '入力と出力に同じパスは指定できません。' }
 if (-not (Test-Path -LiteralPath $InputPath -PathType Leaf)) {
@@ -94,7 +100,7 @@ try {
     } else {
         [IO.File]::Move($tmp, $OutputPath)
     }
-} catch [UnauthorizedAccessException] {
+} catch [System.IO.IOException], [UnauthorizedAccessException] {
     throw ("{0} に復元できません。Excel で開いている場合は閉じてください。既存ファイルの置換が制限されている場合は -OutputPath で新しいファイル名を指定してください。" -f $OutputPath)
 } finally {
     if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }

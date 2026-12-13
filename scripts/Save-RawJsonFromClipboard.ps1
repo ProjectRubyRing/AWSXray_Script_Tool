@@ -57,6 +57,7 @@ function Find-SameContentFile {
 function Save-NewFile {
     # 既存ファイルを上書きせずに保存する。同名があれば短いサフィックスを付ける。戻り値: 保存したパス
     param([string]$Dir, [string]$Stem, [string]$Ext, [byte[]]$Bytes)
+    if ($Stem.Length -gt 100) { $Stem = $Stem.Substring(0, 100) }
     $path = Join-Path $Dir ($Stem + $Ext)
     $temp = Join-Path $Dir ('.xray-' + [guid]::NewGuid().ToString('N') + '.tmp')
     try {
@@ -242,9 +243,9 @@ try {
         # 更新番号を使えるときは、番号が変わったときだけクリップボードを読む
         $seq = $null
         $changed = $true
-        if ($useSequence -and -not $force) {
+        if ($useSequence) {
             $seq = [XRayTool.ClipboardWatch]::SequenceNumber()
-            $changed = $seq -ne $lastSeq
+            if (-not $force) { $changed = $seq -ne $lastSeq }
         }
         if ($changed) {
             $text = $null

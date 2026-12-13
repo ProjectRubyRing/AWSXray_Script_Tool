@@ -26,15 +26,15 @@ function Get-XRayCategoryDef {
 
 # クラス名やメソッド名の前置き (例: "com.zaxxer.hikari.HikariDataSource.", "## ", "Driver ") を許す
 $script:XRayNamePrefix = '^(?:#+\s*)?(?:[\w$<>]+(?:\.|#|::|\s+))*'
-$script:XRayConnectRegex = $script:XRayNamePrefix + '(?:connect|reconnect|forceConnect|initialConnect|createConnection|newConnection|openConnection|establishConnection|createPhysicalConnection|getPhysicalConnection|createManagedConnection|createPoolEntry|addConnection)(?:\([^)]*\))?$'
-$script:XRayBorrowRegex = $script:XRayNamePrefix + '(?:getConnection|borrowConnection|borrowObject|acquireConnection|getPooledConnection|reserveConnection|checkoutConnection|getManagedConnection|allocateConnection)(?:\([^)]*\))?$'
+$script:XRayConnectRegex = $script:XRayNamePrefix + '(?:connect|reconnect|forceConnect|initialConnect|createConnection|newConnection|openConnection|establishConnection|createPhysicalConnection|getPhysicalConnection|createManagedConnection|createPoolEntry|addConnection)(?:\([^)]*\))?\z'
+$script:XRayBorrowRegex = $script:XRayNamePrefix + '(?:getConnection|borrowConnection|borrowObject|acquireConnection|getPooledConnection|reserveConnection|checkoutConnection|getManagedConnection|allocateConnection)(?:\([^)]*\))?\z'
 # pool / jca は英数字の区切りでのみ見る。ObjectPool、JCache、commons.pool2 の部分文字列では DB とみなさない。
 # ConnectionPool / JDBC pool のように接続プールと分かる語は対象に残す。
 $script:XRayDbContextRegex = '(?i)jdbc|sql|datasource|data\s*source|(?:^|[^a-z])db(?:[^a-z]|$)|database|(?:connection|jdbc|sql|db)\s*pool|(?:^|[^a-z0-9])pool(?:[^a-z0-9]|$)|hikari|c3p0|dbcp|ironjacamar|(?:^|[^a-z0-9])jca(?:[^a-z0-9]|$)|managedconnection(?:factory)?|connectionmanager|rds|aurora|postgres|pgjdbc|mysql|mariadb|oracle|driver'
 $script:XRayNonDbContextRegex = '(?i)http|jetty|netty|grpc|webdriver|chromedriver|thread\s*pool'
 # 大文字小文字は区別する。Java の init / restore メソッドを Lambda の初期化と取り違えない。
-$script:XRayInitRegex = '^(?:Initialization|Init|Restore|Cold\s*Start)$'
-$script:XRayManagedOriginRegex = '^AWS::(?:ApiGateway|CloudFront|Lambda$|ElasticLoadBalancing|AppSync|StepFunctions|SNS|SQS|EventBridge|AppRunner::Service$)'
+$script:XRayInitRegex = '^(?:Initialization|Init|Restore|Cold\s*Start)\z'
+$script:XRayManagedOriginRegex = '^AWS::(?:ApiGateway|CloudFront|Lambda\z|ElasticLoadBalancing|AppSync|StepFunctions|SNS|SQS|EventBridge|AppRunner::Service\z)'
 
 # 性能: ノードごとに何度も使う正規表現は一度だけ作る (毎回パターン文字列とオプションから引かない)。
 # 大文字小文字の無視はカルチャに依存させない (トルコ語ロケールの I/ı などで判定が変わらないように)。
@@ -134,7 +134,7 @@ function Get-XRayNodeCategory {
 
     if ($Node.Kind -eq 'Segment') {
         if ($inferred) {
-            if ($hasDbAttr -or $Node.Origin -like 'AWS::DynamoDB*' -or $Node.Parent.Category -eq 'DbQuery') { return 'DbQuery' }
+            if ($hasDbAttr -or $Node.Origin -like 'AWS::DynamoDB*' -or ($null -ne $Node.Parent -and $Node.Parent.Category -eq 'DbQuery')) { return 'DbQuery' }
             return 'Remote'
         }
         if ($Node.Origin -and $script:XRayManagedOriginRx.IsMatch($Node.Origin)) { return 'Remote' }
@@ -171,7 +171,7 @@ function Get-XRayNodeCategory {
     }
     if ($hasDbAttr) { return 'DbQuery' }
     $inherit = -not $ns -and $parentCat -in @('Remote', 'DbQuery')
-    if (-not $ns -and (-not $inherit -or $Node.Parent.Origin -eq 'AWS::Lambda') -and $script:XRayInitRx.IsMatch($name)) { return 'Init' }
+    if (-not $ns -and (-not $inherit -or ($null -ne $Node.Parent -and $Node.Parent.Origin -eq 'AWS::Lambda')) -and $script:XRayInitRx.IsMatch($name.Trim())) { return 'Init' }
     # 外部呼び出し / DB クエリの内側にある名前だけのサブセグメントは親の分類を引き継ぐ。
     if ($inherit) { return $parentCat }
     if ($ns -eq 'remote' -or $ns -eq 'aws' -or $httpUrl -or $awsOperation) { return 'Remote' }
@@ -247,7 +247,7 @@ function Test-XRaySlowBorrow {
         $start = [decimal]0; $end = [decimal]0
         if ([decimal]::TryParse((ConvertTo-ScalarText $Node.Doc['start_time']), $style, $inv, [ref]$start) -and
             [decimal]::TryParse((ConvertTo-ScalarText $Node.Doc['end_time']), $style, $inv, [ref]$end)) {
-            return (($end - $start) * [decimal]1000) -ge [decimal]$ThresholdMs
+            try { return (($end - $start) * [decimal]1000) -ge [decimal]$ThresholdMs } catch { Write-Verbose $_.Exception.Message }
         }
     }
     return $Node.DurationMs -ge $ThresholdMs
@@ -297,8 +297,13 @@ function Invoke-XRayTraceAnalysis {
         $starts = [double[]]::new($kc); $ends = [double[]]::new($kc); $m = 0
         foreach ($c in $kids) {
             $cs = $c.Start; $ce = $c.End
+            if ($null -ne $cs -and $null -ne $ce -and $ce -lt $cs) {
+                # 子の開始・終了が逆転している場合、親と重なる範囲を確定できないため未集計とする。
+                $n.SelfIncomplete = $true
+                break
+            }
             if (($null -ne $cs -and $cs -ge $ne) -or ($null -ne $ce -and $ce -le $ns)) { continue }
-            if ($null -eq $cs -or $null -eq $ce -or $ce -lt $cs) {
+            if ($null -eq $cs -or $null -eq $ce) {
                 # 不明な区間をトレース末尾で補うと、親の自己時間を実測値のように誤表示する。
                 $n.SelfIncomplete = $true
                 break
@@ -427,7 +432,7 @@ function Invoke-XRayTraceAnalysis {
         }
     }
     $selfTotal = 0.0
-    foreach ($k in $stats.Keys) { $selfTotal += $stats[$k].SelfMs }
+    foreach ($k in $stats.psbase.Keys) { $selfTotal += $stats[$k].SelfMs }
     $Model | Add-Member -Force -NotePropertyName Analysis -NotePropertyValue ([pscustomobject]@{
             Stats        = $stats
             SelfTotalMs  = $selfTotal

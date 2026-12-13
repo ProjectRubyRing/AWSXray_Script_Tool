@@ -20,13 +20,13 @@ function New-Rows { return , ([System.Collections.Generic.List[object]]::new()) 
 # ------------------------------------------------------------ 使い方
 $usage = New-Rows
 $usage.Add(@('手順', '操作', '詳細'))
-$usage.Add(@('0', '前提', 'AWS CLI/SDK は使わない。マネジメントコンソールの閲覧のみ。AWS側の設定変更なし。Windows11 + Excel + PowerShell 5.1。'))
+$usage.Add(@('0', '前提', 'AWS CLI/SDK は使わない。マネジメントコンソールの閲覧のみ。AWS側の設定変更なし。CloudWatch Logs・Transaction Search 不使用。Windows11 + Excel + PowerShell 5.1 (または 7)。'))
 $usage.Add(@('準備', '自動取り込みを起動', '1_SaveRawJsonFromClipboard.bat を起動し、ウィンドウを開いたままにする。以降はブラウザで Ctrl+C するだけで、Raw data は input\json、トレース一覧は input\tracelist に保存される (同じ内容は二重に保存しない。q で終了)。保存すると通知音、保存済みの内容は別の音、取り込めなかったとき (コピーが途中で切れている等) は警告音が鳴り、ウィンドウのタイトルに件数が出る。'))
 $usage.Add(@('1', 'トレースを検索', 'CloudWatch コンソール > X-Ray トレース > トレースで期間とフィルタ式を指定。完全なトレース ID が分かっていれば検索欄に入力し、該当する詳細を開いて手順 4 へ。'))
 $usage.Add(@('2', 'トレース一覧をコピー', '検索結果の一覧表をマウスで範囲選択して Ctrl+C (ページごとに保存される)。1_ を使わない場合はメモ帳で input\tracelist\ に .txt 保存するか、クリップボードのまま 3_FormatTraceList_Clipboard.bat。'))
 $usage.Add(@('3', '一覧を整形', '3_FormatTraceList.bat をダブルクリック (ファイルのドラッグ＆ドロップも可)。output\XRay_TraceList_*.xlsx が作られて Excel で開く。'))
 $usage.Add(@('4', 'Raw data をコピー', '整形したExcelのトレースIDリンクからトレース詳細画面を開き (リージョンは config.psd1)、「Raw data」(未加工データ) の表示欄で Ctrl+A → Ctrl+C。続けて別のトレースを開いてコピーするだけで連続保存できる。'))
-$usage.Add(@('5', 'Excel化', '2_ConvertJsonToExcel.bat をダブルクリック (JSON ファイルのドラッグ＆ドロップも可)。input\json の JSON を読み、トレースごとに 1 シートを output\XRay_Trace_*.xlsx に出力して Excel で開く。'))
+$usage.Add(@('5', 'Excel化', '2_ConvertJsonToExcel.bat をダブルクリック (JSON ファイルのドラッグ＆ドロップも可)。1 件だけ直接変換する場合はコピー後に 2_ConvertJsonToExcel_Clipboard.bat を実行。output\XRay_Trace_*.xlsx を直接生成して Excel で開く。'))
 $usage.Add(@('6', '分析', 'Index シートで一覧 → 各シートでタイムライン(ガント)・エラー・詳細属性を確認。'))
 $usage.Add(@('', '', ''))
 $usage.Add(@('補足', '古い入力', 'input\json と input\tracelist のファイルは毎回すべて読み込まれる。調査対象が変わったら古いファイルを移すか削除する。'))
@@ -103,34 +103,40 @@ $o.Add(@('トレースシート', '上部のリンク', 'タイムライン / DB
 $o.Add(@('Index', 'シート名', 'JSON のファイル名。1_ で保存した <トレースID>.json は、トレース ID の末尾 24 桁 (コンソールの一覧で ID が省略表示されるときに見える部分)。完全な ID は Index と各シートの 2 行目。'))
 
 $T = Get-XRayTheme
-$xl = $null; $wb = $null
-try {
-    $xl = New-ExcelApplication
-    $wb = New-XRayWorkbook $xl 4
-    Set-XRayWorkbookFont $wb $T
-    $defs = @(
-        @{ Name = '使い方'; Rows = $usage; Widths = @(8, 28, 130) },
-        @{ Name = 'フィルタ式'; Rows = $f; Widths = @(18, 40, 55, 55, 55) },
-        @{ Name = '調査の観点'; Rows = $v; Widths = @(24, 48, 100) },
-        @{ Name = '出力シートの見方'; Rows = $o; Widths = @(16, 36, 120) }
-    )
+$defs = @(
+    @{ Name = '使い方'; Table = 'GuideUsage'; Rows = $usage; Widths = @(8, 28, 130) },
+    @{ Name = 'フィルタ式'; Table = 'GuideFilter'; Rows = $f; Widths = @(18, 40, 55, 55, 55) },
+    @{ Name = '調査の観点'; Table = 'GuideView'; Rows = $v; Widths = @(24, 48, 100) },
+    @{ Name = '出力シートの見方'; Table = 'GuideOutput'; Rows = $o; Widths = @(16, 36, 120) }
+)
+
+$OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force -WriteWorkbook {
+    param($savePath)
+    $wb = New-XlsxWorkbook -DefaultFontName $T.Font -DefaultFontSize $T.FontSize
     for ($i = 0; $i -lt $defs.Count; $i++) {
         $d = $defs[$i]
-        $ws = $wb.Worksheets.Item($i + 1)
-        $ws.Name = $d.Name
-        $rng = Write-Rows -Ws $ws -Row 1 -Col 1 -Rows $d.Rows -AsText -HeaderRows 1
-        $rng.WrapText = $true
-        $rng.VerticalAlignment = -4160   # top
-        $lo = $ws.ListObjects.Add(1, $rng, [System.Reflection.Missing]::Value, 1)
-        $lo.Name = 'Tbl' + ($i + 1)
-        $lo.TableStyle = 'TableStyleMedium1'
-        for ($c = 0; $c -lt $d.Widths.Count; $c++) { $ws.Columns.Item($c + 1).ColumnWidth = [double]$d.Widths[$c] }
-        $ws.Rows.AutoFit() | Out-Null
-        Set-XRaySheetView -Workbook $wb -Ws $ws -SplitRow 1
+        $ws = Add-XlsxWorksheet -Workbook $wb -Name $d.Name
+        $rng = Write-XlsxRows -Sheet $ws -Row 1 -Col 1 -Rows $d.Rows -AsText -HeaderRows 1
+        Set-XlsxStyle -Sheet $ws -R1 $rng.R1 -C1 $rng.C1 -R2 $rng.R2 -C2 $rng.C2 -WrapText $true -VAlign 'top'
+        Add-XlsxTable -Sheet $ws -Name $d.Table -R1 $rng.R1 -C1 $rng.C1 -R2 $rng.R2 -C2 $rng.C2 -ColumnNames ([string[]]$d.Rows[0]) -Style 'TableStyleMedium1'
+        for ($c = 0; $c -lt $d.Widths.Count; $c++) { Set-XlsxColumnWidth -Sheet $ws -Col ($c + 1) -Width ([double]$d.Widths[$c]) }
+        # 折り返し行数から初期の行高を見積もる (customHeight=0 のため Excel が開く際にも自動調整される)
+        for ($r = 0; $r -lt $d.Rows.Count; $r++) {
+            $maxLines = 1
+            $rowVals = $d.Rows[$r]
+            for ($c = 0; $c -lt $rowVals.Count; $c++) {
+                $cw = [math]::Max(4.0, [double]$d.Widths[$c] - 2.0)
+                $tw = Get-XRayTextWidth ([string]$rowVals[$c])
+                $lines = [int][math]::Ceiling([math]::Max(1.0, $tw / $cw))
+                if ($lines -gt $maxLines) { $maxLines = $lines }
+            }
+            if ($maxLines -gt 1) {
+                Set-XlsxRowHeight -Sheet $ws -Row ($r + 1) -Height ([math]::Round($maxLines * 14.4, 1)) -CustomHeight $false
+            }
+        }
+        Set-XlsxView -Sheet $ws -SplitRow 1
     }
-    $wb.Worksheets.Item(1).Activate()
-    $wb.SaveAs($OutputPath, 51)
-    Write-Host ("作成しました: {0}" -f $OutputPath) -ForegroundColor Green
-} finally {
-    Close-ExcelApplication -Excel $xl -Workbook $wb
+    $wb.ActiveSheetIndex = 0
+    Save-XlsxWorkbook -Workbook $wb -Path $savePath
 }
+Write-Host ("作成しました: {0}" -f $OutputPath) -ForegroundColor Green

@@ -8,7 +8,7 @@ rem PSModulePath is cleared because a PowerShell 7 window passes its own module 
 rem Windows PowerShell 5.1 cannot load some of its own commands (Import-PowerShellDataFile, Get-FileHash).
 cd /d "%~dp0"
 set "PSModulePath="
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Save-RawJsonFromClipboard.ps1"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Save-RawJsonFromClipboard.ps1" %*
 set "XRAY_RC=%ERRORLEVEL%"
 echo.
 pause

@@ -3,7 +3,7 @@
   X-Ray ツールの自動テスト (Excel 不要)。Windows PowerShell 5.1 / PowerShell 7 のどちらでも動く。
 .DESCRIPTION
   解析ロジック (分類・自己時間・バケット計算・JSON 読み込み) と、
-  Excel 出力 (tests\MockExcel.cs の模擬 Excel に書き出した内容) を検証する。
+  生成された本物の OpenXML (.xlsx) ファイルの内容 (セル値・数式・書式・テーブル・条件付き書式・枠固定・列幅) を検証する。
   実行: powershell -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
 #>
 [CmdletBinding()]
@@ -12,7 +12,6 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $root 'scripts\XRayCommon.ps1'.Replace('\', [IO.Path]::DirectorySeparatorChar))
 . (Join-Path $root 'scripts\XRayTraceWorkbook.ps1'.Replace('\', [IO.Path]::DirectorySeparatorChar))
-if (-not ('XRayMock.Application' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'MockExcel.cs') }
 
 $script:pass = 0; $script:fail = 0
 function It {
@@ -28,7 +27,259 @@ function Assert-Equal { param($Expected, $Actual, [string]$What = '')
 }
 function Assert-True { param($Cond, [string]$What) if (-not $Cond) { throw "$What : expected true" } }
 function Join-Root { param([string]$Rel) return (Join-Path $root ($Rel.Replace('\', [IO.Path]::DirectorySeparatorChar))) }
-# リンクは HYPERLINK 関数として書き込む (模擬 Excel は数式を計算しないので、数式の文字列から読む)
+
+# 生成された本物の .xlsx (ZIP + XML) を読み取って検証用オブジェクトにする
+function ConvertFrom-RgbHexToBgr {
+    param([string]$Hex)
+    if ([string]::IsNullOrEmpty($Hex)) { return -1 }
+    $h = $Hex.Trim()
+    if ($h.Length -eq 8) { $h = $h.Substring(2) }
+    if ($h.Length -ne 6) { return -1 }
+    $r = [Convert]::ToInt32($h.Substring(0, 2), 16)
+    $g = [Convert]::ToInt32($h.Substring(2, 2), 16)
+    $b = [Convert]::ToInt32($h.Substring(4, 2), 16)
+    return ($r + ($g * 256) + ($b * 65536))
+}
+
+function ConvertFrom-CellRef {
+    param([string]$Ref)
+    $i = 0; $col = 0
+    while ($i -lt $Ref.Length -and $Ref[$i] -ge 'A' -and $Ref[$i] -le 'Z') {
+        $col = $col * 26 + ([int]$Ref[$i] - [int][char]'A' + 1)
+        $i++
+    }
+    $row = [int]$Ref.Substring($i)
+    return @($row, $col)
+}
+
+function Read-XlsxWorkbook {
+    param([Parameter(Mandatory)][string]$Path)
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $fs = [IO.File]::OpenRead($Path)
+    try {
+        $zip = [IO.Compression.ZipArchive]::new($fs, [IO.Compression.ZipArchiveMode]::Read)
+        try {
+            $readXml = {
+                param([string]$EntryName)
+                $en = $zip.GetEntry($EntryName)
+                if ($null -eq $en) { return $null }
+                $sr = [IO.StreamReader]::new($en.Open(), [Text.Encoding]::UTF8)
+                try { return [xml]$sr.ReadToEnd() } finally { $sr.Dispose() }
+            }
+            foreach ($req in @('[Content_Types].xml', '_rels/.rels', 'xl/workbook.xml', 'xl/styles.xml', 'xl/sharedStrings.xml')) {
+                if ($null -eq $zip.GetEntry($req)) { throw "必須パーツがありません: $req" }
+            }
+            # sharedStrings
+            $ssDoc = & $readXml 'xl/sharedStrings.xml'
+            $shared = [System.Collections.Generic.List[string]]::new()
+            if ($null -ne $ssDoc.sst -and $null -ne $ssDoc.sst.si) {
+                foreach ($si in $ssDoc.sst.si) {
+                    if ($null -eq $si) { continue }
+                    $t = $si.t
+                    if ($t -is [System.Xml.XmlElement]) { $txt = $t.InnerText } else { $txt = [string]$t }
+                    $shared.Add($txt)
+                }
+            }
+            # styles
+            $stDoc = & $readXml 'xl/styles.xml'
+            $numFmts = @{ 0 = 'General'; 1 = '0'; 49 = '@' }
+            if ($null -ne $stDoc.styleSheet.numFmts -and $null -ne $stDoc.styleSheet.numFmts.numFmt) {
+                foreach ($nf in $stDoc.styleSheet.numFmts.numFmt) {
+                    if ($null -eq $nf) { continue }
+                    $numFmts[[int]$nf.numFmtId] = [string]$nf.formatCode
+                }
+            }
+            $fonts = [System.Collections.Generic.List[object]]::new()
+            foreach ($fn in $stDoc.styleSheet.fonts.font) {
+                if ($null -eq $fn) { continue }
+                $fc = -1
+                if ($null -ne $fn.color -and $fn.color.rgb) { $fc = ConvertFrom-RgbHexToBgr $fn.color.rgb }
+                $fonts.Add([pscustomobject]@{
+                    b = ($null -ne $fn.b); i = ($null -ne $fn.i); u = ($null -ne $fn.u)
+                    fc = $fc; sz = $(if ($fn.sz) { [double]::Parse($fn.sz.val, $inv) } else { 0.0 })
+                })
+            }
+            $fills = [System.Collections.Generic.List[int]]::new()
+            foreach ($fl in $stDoc.styleSheet.fills.fill) {
+                if ($null -eq $fl) { continue }
+                $rgb = -1
+                if ($null -ne $fl.patternFill.fgColor -and $fl.patternFill.fgColor.rgb) { $rgb = ConvertFrom-RgbHexToBgr $fl.patternFill.fgColor.rgb }
+                $fills.Add($rgb)
+            }
+            $borders = [System.Collections.Generic.List[object]]::new()
+            foreach ($bd in $stDoc.styleSheet.borders.border) {
+                if ($null -eq $bd) { continue }
+                $sides = [object[]]::new(4)
+                $map = @(@(0, $bd.left), @(1, $bd.top), @(2, $bd.right), @(3, $bd.bottom))
+                foreach ($sm in $map) {
+                    $el = $sm[1]
+                    if ($null -ne $el -and $el.style) {
+                        $c = if ($el.color -and $el.color.rgb) { ConvertFrom-RgbHexToBgr $el.color.rgb } else { 0 }
+                        $sides[$sm[0]] = @([string]$el.style, $c)
+                    }
+                }
+                $borders.Add($sides)
+            }
+            $xfs = [System.Collections.Generic.List[object]]::new()
+            foreach ($xf in $stDoc.styleSheet.cellXfs.xf) {
+                if ($null -eq $xf) { continue }
+                $nfId = [int]$xf.numFmtId
+                $fId = [int]$xf.fontId
+                $flId = [int]$xf.fillId
+                $bId = [int]$xf.borderId
+                $ha = $null; $va = $null; $wrap = $false; $ind = 0
+                if ($null -ne $xf.alignment) {
+                    $ha = $xf.alignment.horizontal; $va = $xf.alignment.vertical
+                    $wrap = ($xf.alignment.wrapText -eq '1')
+                    if ($xf.alignment.indent) { $ind = [int]$xf.alignment.indent }
+                }
+                $xfs.Add([pscustomobject]@{
+                    nf = $(if ($numFmts.ContainsKey($nfId)) { $numFmts[$nfId] } else { 'General' })
+                    font = $fonts[$fId]; fill = $fills[$flId]; bd = $borders[$bId]
+                    ha = $ha; va = $va; wrap = $wrap; ind = $ind
+                })
+            }
+            # workbook & rels
+            $wbDoc = & $readXml 'xl/workbook.xml'
+            $wbRelsDoc = & $readXml 'xl/_rels/workbook.xml.rels'
+            $relMap = @{}
+            foreach ($rel in $wbRelsDoc.Relationships.Relationship) {
+                if ($null -eq $rel) { continue }
+                $relMap[[string]$rel.Id] = [string]$rel.Target
+            }
+            $activeTab = 0
+            if ($null -ne $wbDoc.workbook.bookViews -and $null -ne $wbDoc.workbook.bookViews.workbookView -and $wbDoc.workbook.bookViews.workbookView.activeTab) {
+                $activeTab = [int]$wbDoc.workbook.bookViews.workbookView.activeTab
+            }
+
+            $sheets = [System.Collections.Generic.List[object]]::new()
+            foreach ($shNode in $wbDoc.workbook.sheets.sheet) {
+                if ($null -eq $shNode) { continue }
+                $rid = $shNode.GetAttribute('id', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships')
+                $target = 'xl/' + $relMap[$rid].TrimStart('/')
+                $wsDoc = & $readXml $target
+                $wsEl = $wsDoc.worksheet
+                $tab = -1
+                if ($null -ne $wsEl.sheetPr -and $null -ne $wsEl.sheetPr.tabColor -and $wsEl.sheetPr.tabColor.rgb) {
+                    $tab = ConvertFrom-RgbHexToBgr $wsEl.sheetPr.tabColor.rgb
+                }
+                $sv = $wsEl.sheetViews.sheetView
+                $gridlines = ($sv.showGridLines -ne '0')
+                $splitRow = 0; $splitCol = 0; $freeze = $false
+                if ($null -ne $sv.pane) {
+                    if ($sv.pane.ySplit) { $splitRow = [int]$sv.pane.ySplit }
+                    if ($sv.pane.xSplit) { $splitCol = [int]$sv.pane.xSplit }
+                    $freeze = ($sv.pane.state -eq 'frozen' -or $sv.pane.state -eq 'frozenSplit')
+                }
+                $colWidths = @{}
+                if ($null -ne $wsEl.cols -and $null -ne $wsEl.cols.col) {
+                    foreach ($col in $wsEl.cols.col) {
+                        if ($null -eq $col) { continue }
+                        $w = [double]::Parse($col.width, $inv) - 0.71
+                        for ($cc = [int]$col.min; $cc -le [int]$col.max; $cc++) {
+                            $colWidths[$cc] = $w
+                            $colWidths[[string]$cc] = $w
+                        }
+                    }
+                }
+                $cells = [System.Collections.Generic.List[object]]::new()
+                if ($null -ne $wsEl.sheetData -and $null -ne $wsEl.sheetData.row) {
+                    foreach ($rowNode in $wsEl.sheetData.row) {
+                        if ($null -eq $rowNode) { continue }
+                        foreach ($cNode in $rowNode.c) {
+                            if ($null -eq $cNode) { continue }
+                            $rc = ConvertFrom-CellRef $cNode.r
+                            $sIdx = if ($cNode.s) { [int]$cNode.s } else { 0 }
+                            $st = $xfs[$sIdx]
+                            $ct = [string]$cNode.t
+                            $isFormula = ($null -ne $cNode.f)
+                            $val = $null
+                            $disp = $null
+                            if ($isFormula) {
+                                $fText = if ($cNode.f -is [System.Xml.XmlElement]) { $cNode.f.InnerText } else { [string]$cNode.f }
+                                $val = '=' + $fText
+                                if ($null -ne $cNode.v) { $disp = [string]$cNode.v }
+                            } elseif ($ct -eq 's') {
+                                $val = $shared[[int]$cNode.v]
+                            } elseif ($null -ne $cNode.v) {
+                                $val = [double]::Parse([string]$cNode.v, $inv)
+                            }
+                            $hasBd = ($null -ne $st.bd[0] -or $null -ne $st.bd[1] -or $null -ne $st.bd[2] -or $null -ne $st.bd[3])
+                            $cells.Add([pscustomobject]@{
+                                r = $rc[0]; c = $rc[1]; v = $val; display = $disp; isFormula = $isFormula
+                                nf = $st.nf; fc = $st.font.fc; fill = $st.fill; b = $st.font.b; i = $st.font.i; u = $st.font.u
+                                ha = $st.ha; va = $st.va; wrap = $st.wrap; ind = $st.ind
+                                bd = $(if ($hasBd) { $st.bd } else { $null })
+                            })
+                        }
+                    }
+                }
+                $tables = [System.Collections.Generic.List[object]]::new()
+                $shRelPath = 'xl/worksheets/_rels/' + [IO.Path]::GetFileName($target) + '.rels'
+                $shRelDoc = & $readXml $shRelPath
+                if ($null -ne $shRelDoc -and $null -ne $shRelDoc.Relationships.Relationship) {
+                    foreach ($rel in $shRelDoc.Relationships.Relationship) {
+                        if ($null -eq $rel) { continue }
+                        if ($rel.Type -like '*/table') {
+                            $tPath = 'xl/' + ([string]$rel.Target).TrimStart('.').TrimStart('/')
+                            $tDoc = & $readXml $tPath
+                            if ($null -ne $tDoc) {
+                                $tb = $tDoc.table
+                                $cols = @($tb.tableColumns.tableColumn | ForEach-Object { [string]$_.name })
+                                $tables.Add([pscustomobject]@{
+                                    name = [string]$tb.name; displayName = [string]$tb.displayName
+                                    ref = [string]$tb.ref; style = [string]$tb.tableStyleInfo.name
+                                    stripes = ($tb.tableStyleInfo.showRowStripes -eq '1'); columns = $cols
+                                })
+                            }
+                        }
+                    }
+                }
+                $cfs = [System.Collections.Generic.List[object]]::new()
+                if ($null -ne $wsEl.conditionalFormatting) {
+                    foreach ($cf in $wsEl.conditionalFormatting) {
+                        if ($null -eq $cf) { continue }
+                        $rules = @($cf.cfRule | ForEach-Object {
+                            [pscustomobject]@{ op = [string]$_.operator; formula = [string]$_.formula; dxfId = [int]$_.dxfId }
+                        })
+                        $cfs.Add([pscustomobject]@{ sqref = [string]$cf.sqref; rules = $rules })
+                    }
+                }
+                $sheets.Add([pscustomobject]@{
+                    name = [string]$shNode.name; tab = $tab; gridlines = $gridlines
+                    freeze = $freeze; splitRow = $splitRow; splitCol = $splitCol
+                    colWidths = $colWidths; cells = $cells; tables = $tables; cfs = $cfs
+                    autofilter = $(if ($null -ne $wsEl.autoFilter) { [string]$wsEl.autoFilter.ref } else { $null })
+                })
+            }
+            return [pscustomobject]@{ activeTab = $activeTab; sheets = $sheets.ToArray() }
+        } finally { $zip.Dispose() }
+    } finally { $fs.Dispose() }
+}
+
+function Get-XlsxCell {
+    param($Sheet, [int]$Row, [int]$Col)
+    foreach ($c in $Sheet.cells) { if ($c.r -eq $Row -and $c.c -eq $Col) { return $c } }
+    return $null
+}
+
+function Read-XlsxEntries {
+    param([Parameter(Mandatory)][string]$Path)
+    $map = @{}
+    $fs = [IO.File]::OpenRead($Path)
+    try {
+        $zip = [IO.Compression.ZipArchive]::new($fs, [IO.Compression.ZipArchiveMode]::Read)
+        try {
+            foreach ($en in $zip.Entries) {
+                $sr = [IO.StreamReader]::new($en.Open(), [Text.Encoding]::UTF8)
+                try { $map[$en.FullName] = $sr.ReadToEnd() } finally { $sr.Dispose() }
+            }
+        } finally { $zip.Dispose() }
+    } finally { $fs.Dispose() }
+    return $map
+}
+
+# リンクは HYPERLINK 関数として書き込む
 $script:LinkFormulaRegex = '^=HYPERLINK\("((?:[^"]|"")*)","((?:[^"]|"")*)"\)$'
 function Get-CellText {
     # セルに表示される文字列 (HYPERLINK 関数なら表示名)
@@ -47,7 +298,7 @@ function Get-SheetLinks {
         $loc = $m.Groups[1].Value.Replace('""', '"')
         $address = $loc; $sub = ''
         if ($loc.StartsWith('#')) { $address = ''; $sub = $loc.Substring(1) }
-        [pscustomobject]@{ r = $cell.r; c = $cell.c; address = $address; sub = $sub; text = $m.Groups[2].Value.Replace('""', '"') }
+        [pscustomobject]@{ r = $cell.r; c = $cell.c; address = $address; sub = $sub; text = $m.Groups[2].Value.Replace('""', '"'); display = $cell.display }
     }
 }
 
@@ -299,10 +550,9 @@ It '詳細ブックのコンソールリンクは完全なトレース ID のと
     $linkDir = Join-Path ([IO.Path]::GetTempPath()) ('xray_link_' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $linkDir | Out-Null
     try {
-        $linkPath = Join-Path $linkDir 'console-link.json'
-        $xl = New-Object XRayMock.Application
-        [void](Export-XRayTraceWorkbook -Excel $xl -Models $models -OutputPath $linkPath -Buckets 40 -Region 'ap-northeast-1')
-        $detail = ([IO.File]::ReadAllText($linkPath) | ConvertFrom-Json).sheets[1]
+        $linkPath = Join-Path $linkDir 'console-link.xlsx'
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $linkPath -Buckets 40 -Region 'ap-northeast-1')
+        $detail = (Read-XlsxWorkbook $linkPath).sheets[1]
         $console = @(Get-SheetLinks $detail | Where-Object { $_.text -eq 'コンソール' })
         Assert-Equal 1 $console.Count 'detail console link'
         Assert-Equal 'https://ap-northeast-1.console.aws.amazon.com/cloudwatch/home?region=ap-northeast-1#xray:traces/1-675714fb-3a1b2c3d4e5f60718293a4b5' $console[0].address 'console url'
@@ -696,108 +946,141 @@ It 'クリップボードの内容を Raw data / トレース一覧 / その他 
     Assert-Equal $null (Get-ClipboardContentKind 'hello')
     Assert-Equal $null (Get-ClipboardContentKind '   ')
 }
-Write-Host 'Excel 出力 (模擬 Excel)'
-It 'ブックの作成後に Excel の既定のシート数を戻す' {
-    $xl = New-Object XRayMock.Application
-    $xl.SheetsInNewWorkbook = 3
-    $wb = New-XRayWorkbook $xl 2
-    Assert-Equal 2 $wb.Worksheets.Count
-    Assert-Equal 3 $xl.SheetsInNewWorkbook
-}
-It 'Write-Rows: 数値だけの列は数値のまま、混在列は文字列にする' {
-    $xl = New-Object XRayMock.Application; $wb = $xl.Workbooks.Add(); $ws = $wb.Worksheets.Item(1)
-    $rows = New-Object System.Collections.Generic.List[object]
-    $rows.Add(@('No', '値')); $rows.Add(@(1, 'a')); $rows.Add(@(2, 3.5))
-    [void](Write-Rows -Ws $ws -Row 1 -Col 1 -Rows $rows -AsText -HeaderRows 1)
-    Assert-True ($ws.Cells.Item(2, 1).Value2 -is [double]) 'numeric column stays numeric'
-    Assert-Equal 'General' $ws.Cells.Item(2, 1).NumberFormat 'numeric format'
-    Assert-Equal '3.5' $ws.Cells.Item(3, 2).Value2 'mixed column as text'
-    Assert-Equal '@' $ws.Cells.Item(1, 1).NumberFormat 'header text'
-}
-It 'Write-Rows: 先頭が '' の値を保ち、数式の列には数式と文字列を書き分ける' {
-    # Excel は文字列の先頭の ' を「文字列の印」として取り除く (模擬 Excel も同じ動作)
-    $xl = New-Object XRayMock.Application; $wb = $xl.Workbooks.Add(); $ws = $wb.Worksheets.Item(1)
-    $rows = New-Object System.Collections.Generic.List[object]
-    $rows.Add(@('値', 'リンク'))
-    $rows.Add(@("'quoted", (New-XRayLinkFormula 'https://example.com/?q="a"' 'id "1"')))
-    $rows.Add(@('=1+1', '2025-12-09'))
-    $rows.Add(@("''two", "'apos"))
-    [void](Write-Rows -Ws $ws -Row 1 -Col 1 -Rows $rows -AsText -HeaderRows 1 -FormulaColumns @(1))
-    Assert-Equal "'quoted" $ws.Cells.Item(2, 1).Value2 'leading apostrophe kept'
-    Assert-Equal '=1+1' $ws.Cells.Item(3, 1).Value2 'formula-like text stays text'
-    Assert-Equal '@' $ws.Cells.Item(3, 1).NumberFormat 'text column'
-    Assert-Equal "''two" $ws.Cells.Item(4, 1).Value2 'two apostrophes kept'
-    Assert-Equal '=HYPERLINK("https://example.com/?q=""a""","id ""1""")' $ws.Cells.Item(2, 2).Value2 'link formula with escaped quotes'
-    Assert-Equal 'General' $ws.Cells.Item(2, 2).NumberFormat 'formula column is General'
-    Assert-Equal '2025-12-09' $ws.Cells.Item(3, 2).Value2 'plain text in a formula column is written as text (not a date)'
-    Assert-Equal "'apos" $ws.Cells.Item(4, 2).Value2 'apostrophe kept in a formula column'
-    Assert-Equal '@' $ws.Cells.Item(1, 2).NumberFormat 'header stays text'
-    Assert-Equal $null (New-XRayLinkFormula ('https://example.com/' + ('x' * 300)) 'long') 'link longer than 255 characters'
-}
-It '離れた範囲を 255 文字以内の複数範囲の番地にまとめ、範囲ごとに書式を付ける' {
-    $xl = New-Object XRayMock.Application; $wb = $xl.Workbooks.Add(); $ws = $wb.Worksheets.Item(1)
-    $areas = New-Object System.Collections.Generic.List[object]
-    for ($i = 0; $i -lt 60; $i++) { $areas.Add([int[]]@((100000 + $i * 2), 1, (100000 + $i * 2), 215)) }
-    $ranges = Get-XRayAreaRanges $ws $areas
-    Assert-True ($ranges.Count -ge 2) 'split to stay within the address length limit'
-    $n = 0
-    foreach ($r in $ranges) {
-        if ($null -ne $r.Areas) { $n += $r.Areas.Count } else { $n++ }
-        $b = $r.Borders.Item(8); $b.LineStyle = 1
-    }
-    Assert-Equal 60 $n 'all areas'
-    Assert-True ($null -ne $ws.Cell(100000, 1).Sides[1]) 'first area'
-    Assert-True ($null -ne $ws.Cell(100118, 215).Sides[1]) 'last area'
-    Assert-True ($null -eq $ws.Cell(100001, 1).Sides[1]) 'rows between areas untouched'
-    Assert-Equal 'HG100000' (Get-XRayAddress 100000 215) 'A1 address'
-    Assert-Equal 'XFD1048576' (Get-XRayAddress 1048576 16384) 'last cell'
-}
+Write-Host 'Excel 出力 (OpenXML .xlsx 直接生成)'
 $outDir = Join-Path ([IO.Path]::GetTempPath()) ('xray_test_' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $outDir | Out-Null
 try {
+    It 'OpenXML (.xlsx) の C# 高速パスと Pure PowerShell パスが同一の XML を生成する' {
+        $models = [System.Collections.Generic.List[object]]::new()
+        $models.Add([pscustomobject]@{ SheetBase = 'syn'; Model = $syn })
+        $pCs = Join-Path $outDir 'parity-cs.xlsx'
+        $pPs = Join-Path $outDir 'parity-ps.xlsx'
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $pCs -Buckets 20 -Region 'ap-northeast-1')
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $pPs -Buckets 20 -Region 'ap-northeast-1' -ForcePowerShell)
+        $eCs = Read-XlsxEntries $pCs
+        $ePs = Read-XlsxEntries $pPs
+        Assert-Equal $eCs.Count $ePs.Count 'same entry count'
+        foreach ($k in $eCs.Keys) {
+            Assert-True $ePs.ContainsKey($k) ("missing entry in PS: $k")
+            Assert-Equal $eCs[$k] $ePs[$k] ("XML parity: $k")
+        }
+        $wb = Read-XlsxWorkbook $pCs
+        Assert-Equal 2 $wb.sheets.Count 'sheet count'
+        Assert-Equal 0 $wb.activeTab 'active tab is Index'
+    }
+    It 'Write-XlsxRows: 数値だけの列は数値のまま、混在列は文字列にする' {
+        $wb = New-XlsxWorkbook; $ws = Add-XlsxWorksheet -Workbook $wb -Name 'Sheet1'
+        $rows = [System.Collections.Generic.List[object]]::new()
+        $rows.Add(@('No', '値')); $rows.Add(@(1, 'a')); $rows.Add(@(2, 3.5))
+        [void](Write-XlsxRows -Sheet $ws -Row 1 -Col 1 -Rows $rows -AsText -HeaderRows 1)
+        $path = Join-Path $outDir 'write-rows.xlsx'
+        Save-XlsxWorkbook -Workbook $wb -Path $path
+        $sh = (Read-XlsxWorkbook $path).sheets[0]
+        $c21 = Get-XlsxCell $sh 2 1; $c32 = Get-XlsxCell $sh 3 2; $c11 = Get-XlsxCell $sh 1 1
+        Assert-True ($c21.v -is [double]) 'numeric column stays numeric'
+        Assert-Equal 'General' $c21.nf 'numeric format'
+        Assert-Equal '3.5' $c32.v 'mixed column as text'
+        Assert-Equal '@' $c11.nf 'header text'
+    }
+    It 'Write-XlsxRows: 先頭 ''・数式風文字列・_x000D_・制御文字を保ち、数式列ではリンク数式と文字列を書き分ける' {
+        $wb = New-XlsxWorkbook; $ws = Add-XlsxWorksheet -Workbook $wb -Name 'Sheet1'
+        $rows = [System.Collections.Generic.List[object]]::new()
+        $rows.Add(@('値', 'リンク'))
+        $rows.Add(@("'quoted", (New-XRayLinkFormula 'https://example.com/?q="a"' 'id "1"')))
+        $rows.Add(@('=1+1', '2025-12-09'))
+        $rows.Add(@("''two", "'apos"))
+        $rows.Add(@("lit_x000D_end`0`b", 'plain'))
+        [void](Write-XlsxRows -Sheet $ws -Row 1 -Col 1 -Rows $rows -AsText -HeaderRows 1 -FormulaColumns @(1))
+        $path = Join-Path $outDir 'write-rows-formula.xlsx'
+        Save-XlsxWorkbook -Workbook $wb -Path $path
+        $sh = (Read-XlsxWorkbook $path).sheets[0]
+        Assert-Equal "'quoted" (Get-XlsxCell $sh 2 1).v 'leading apostrophe kept'
+        Assert-Equal '=1+1' (Get-XlsxCell $sh 3 1).v 'formula-like text stays text'
+        Assert-True (-not (Get-XlsxCell $sh 3 1).isFormula) 'not a formula'
+        Assert-Equal '@' (Get-XlsxCell $sh 3 1).nf 'text column'
+        Assert-Equal "''two" (Get-XlsxCell $sh 4 1).v 'two apostrophes kept'
+        $c22 = Get-XlsxCell $sh 2 2
+        Assert-Equal '=HYPERLINK("https://example.com/?q=""a""","id ""1""")' $c22.v 'link formula with escaped quotes'
+        Assert-True $c22.isFormula 'link is formula'
+        Assert-Equal 'id "1"' $c22.display 'cached display text'
+        Assert-Equal 'General' $c22.nf 'formula column is General'
+        Assert-Equal '2025-12-09' (Get-XlsxCell $sh 3 2).v 'plain text in a formula column stays text'
+        Assert-True (-not (Get-XlsxCell $sh 3 2).isFormula) 'plain text in formula column is not formula'
+        Assert-Equal "'apos" (Get-XlsxCell $sh 4 2).v 'apostrophe kept in a formula column'
+        Assert-Equal '@' (Get-XlsxCell $sh 1 2).nf 'header stays text'
+        # sharedStrings の _xHHHH_ エスケープと XML 1.0 不正制御文字の除去
+        $ssXml = (Read-XlsxEntries $path)['xl/sharedStrings.xml']
+        Assert-True ($ssXml.Contains('lit_x005F_x000D_end')) 'escaped _xHHHH_ in sharedStrings'
+        Assert-Equal $null (New-XRayLinkFormula ('https://example.com/' + ('x' * 300)) 'long') 'link longer than 255 characters'
+    }
+    It '離れた行集合への罫線設定と A1 番地変換が正しく動作する' {
+        $wb = New-XlsxWorkbook; $ws = Add-XlsxWorksheet -Workbook $wb -Name 'Sheet1'
+        $rowList = [System.Collections.Generic.List[int]]::new()
+        for ($i = 0; $i -lt 20; $i++) { $rowList.Add(10 + $i * 2) }
+        Set-XlsxBorder -Sheet $ws -Rows $rowList.ToArray() -C1 1 -C2 5 -EdgeMask 4 -Style 'thin' -Color 0
+        $path = Join-Path $outDir 'disjoint-border.xlsx'
+        Save-XlsxWorkbook -Workbook $wb -Path $path
+        $sh = (Read-XlsxWorkbook $path).sheets[0]
+        $cFirst = Get-XlsxCell $sh 10 1
+        $cLast = Get-XlsxCell $sh 48 5
+        $cBetween = Get-XlsxCell $sh 11 1
+        Assert-True ($null -ne $cFirst -and $null -ne $cFirst.bd -and $null -ne $cFirst.bd[1]) 'first row top border'
+        Assert-True ($null -ne $cLast -and $null -ne $cLast.bd -and $null -ne $cLast.bd[1]) 'last row top border'
+        Assert-True ($null -eq $cBetween) 'rows between untouched'
+        Assert-Equal 'HG100000' (Get-XRayAddress 100000 215) 'A1 address'
+        Assert-Equal 'XFD1048576' (Get-XRayAddress 1048576 16384) 'last cell'
+    }
     It 'Index の外部入力は = や HYPERLINK で始まっても文字列として書く' {
-        $models = New-Object System.Collections.Generic.List[object]
+        $models = [System.Collections.Generic.List[object]]::new()
         foreach ($id in @('=1+1', '=HYPERLINK("https://example.com","text")')) {
             $m = Get-Model '{"id":"root","start_time":1,"end_time":1}'
             $m.TraceId = $id
             $models.Add([pscustomobject]@{ SheetBase = 'literal'; Model = $m })
         }
-        $path = Join-Path $outDir 'literal.json'
-        [void](Export-XRayTraceWorkbook -Excel (New-Object XRayMock.Application) -Models $models -OutputPath $path -Region 'ap-northeast-1' -Buckets 10 *>&1)
-        $idx = ([IO.File]::ReadAllText($path) | ConvertFrom-Json).sheets[0]
+        $path = Join-Path $outDir 'literal.xlsx'
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $path -Region 'ap-northeast-1' -Buckets 10)
+        $idx = (Read-XlsxWorkbook $path).sheets[0]
         foreach ($row in 6, 7) {
-            $idCell = $idx.cells | Where-Object { $_.r -eq $row -and $_.c -eq 3 }
+            $idCell = Get-XlsxCell $idx $row 3
             Assert-Equal $models[$row-6].Model.TraceId $idCell.v 'literal preserved'
             Assert-True (-not $idCell.isFormula) 'untrusted input'
-            Assert-True ($idx.cells | Where-Object { $_.r -eq $row -and $_.c -eq 2 }).isFormula 'generated sheet link'
-            Assert-Equal 0 ($idx.cells | Where-Object { $_.r -eq $row -and $_.c -eq 5 }).v 'measured zero'
+            Assert-True (Get-XlsxCell $idx $row 2).isFormula 'generated sheet link'
+            Assert-Equal 0 (Get-XlsxCell $idx $row 5).v 'measured zero'
         }
     }
-    It 'Pending のみのトレースをエラーなく出力でき、ステータス色が正しく設定される' {
+    It 'Pending のみのトレースをエラーなく出力でき、ステータス色・タブ色・枠固定・ナビゲーションリンクが正しく設定される' {
         $m = Get-Model '{"Id":"1-pending","Segments":[{"Document":{"id":"p1","name":"pending-svc","start_time":1000.0,"in_progress":true}}]}'
-        $models = New-Object System.Collections.Generic.List[object]
+        $models = [System.Collections.Generic.List[object]]::new()
         $models.Add([pscustomobject]@{ SheetBase = 'pending'; Model = $m })
-        $xl = New-Object XRayMock.Application
-        $wb = Export-XRayTraceWorkbook -Excel $xl -Models $models -OutputPath (Join-Path $outDir 'pending.json') -Buckets 40 *>&1 | Where-Object { $_ -is [XRayMock.Workbook] } | Select-Object -First 1
-        $ws = $wb.Worksheets.Item('pending')
-        $theme = Get-XRayTheme
-        Assert-Equal $theme.StatusFill['Pending'] $ws.Tab.ColorValue 'pending tab color'
-        Assert-Equal $null $wb.Worksheets.Item('Index').Cells.Item(6, 5).Value2 'unknown total'
-        Assert-Equal '算出不可' $ws.Cells.Item(9, 3).Value2 'duration not zero'
-        Assert-Equal 0 @($ws.Data.Values | Where-Object { $_.Value -eq '入口セグメントのステータス' }).Count 'same status is not repeated'
-        Assert-True ($null -eq $wb.Worksheets.Item('Index').Cells.Item(6, 7).Value2) 'missing App self time in Index'
-        $data = [IO.File]::ReadAllText((Join-Path $outDir 'pending.json')) | ConvertFrom-Json
+        $path = Join-Path $outDir 'pending.xlsx'
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $path -Buckets 40)
+        $data = Read-XlsxWorkbook $path
+        $idx = $data.sheets[0]
         $detail = $data.sheets[1]
-        $timeline = $detail.cells | Where-Object { $_.v -eq 'セグメント タイムライン' }
+        $theme = Get-XRayTheme
+        Assert-Equal $theme.StatusFill['Pending'] $detail.tab 'pending tab color'
+        $statusRow = @($detail.cells | Where-Object { $_.c -eq 2 -and $_.v -eq 'ステータス' })[0].r
+        $statusCell = Get-XlsxCell $detail $statusRow 3
+        Assert-Equal $theme.StatusFill['Pending'] $statusCell.fill 'summary status badge fill'
+        Assert-Equal $theme.White $statusCell.fc 'summary status badge font color'
+        Assert-True $statusCell.b 'summary status badge bold'
+        $e6 = Get-XlsxCell $idx 6 5
+        Assert-True ($null -eq $e6 -or $null -eq $e6.v) 'unknown total'
+        Assert-Equal '算出不可' (Get-XlsxCell $detail 9 3).v 'duration not zero'
+        Assert-Equal 0 @($detail.cells | Where-Object { $_.v -eq '入口セグメントのステータス' }).Count 'same status is not repeated'
+        $g6 = Get-XlsxCell $idx 6 7
+        Assert-True ($null -eq $g6 -or $null -eq $g6.v) 'missing App self time in Index'
+        $timeline = $detail.cells | Where-Object { $_.v -eq 'セグメント タイムライン' } | Select-Object -First 1
         $links = @(Get-SheetLinks $detail)
         $link = $links | Where-Object { $_.sub -eq ("'pending'!A{0}" -f $timeline.r) }
         Assert-Equal 4 $link.r 'timeline navigation at the top'
         Assert-Equal 'タイムライン' $link.text 'link label'
         Assert-Equal 4 $detail.splitRow 'navigation stays visible'
         Assert-Equal 2 $detail.splitCol 'name and number stay visible'
+        Assert-True $detail.freeze 'freeze panes enabled'
+        Assert-True (-not $detail.gridlines) 'gridlines hidden'
         Assert-Equal 1 @($links | Where-Object { $_.sub -eq "'Index'!A1" }).Count 'back to Index'
-        Assert-Equal 0 @($detail.links).Count 'no per-cell Hyperlinks.Add (COM calls)'
-        $indexLinks = @(Get-SheetLinks $data.sheets[0])
+        $indexLinks = @(Get-SheetLinks $idx)
         Assert-Equal 1 $indexLinks.Count 'index link to the trace sheet'
         Assert-Equal "'pending'!A1" $indexLinks[0].sub 'index link target'
         Assert-Equal 'pending' $indexLinks[0].text 'index link label'
@@ -806,23 +1089,25 @@ try {
         $m = Get-Model (New-Doc @(@{ id = 'down'; name = 'pay'; namespace = 'remote'; start_time = 1000.2; end_time = 1000.4; fault = $true; http = @{ response = @{ status = 500 } } }))
         Assert-Equal 'OK' (Get-Node $m 'seg0').Status 'root stays OK'
         Assert-Equal 'Fault' (Get-OverallStatus $m.Nodes) 'worst node'
-        $xl = New-Object XRayMock.Application
-        $wb = $xl.Workbooks.Add()
-        $ws = $wb.Worksheets.Item(1)
+        $wb = New-XlsxWorkbook; $ws = Add-XlsxWorksheet -Workbook $wb -Name 'fault-child'
         [void](Write-TraceSheet $wb $ws $m 10 (Get-XRayTheme))
-        $label = @($ws.Data.GetEnumerator() | Where-Object { $_.Value.Value -eq '入口セグメントのステータス' })
+        $path = Join-Path $outDir 'fault-child.xlsx'
+        Save-XlsxWorkbook -Workbook $wb -Path $path
+        $sh = (Read-XlsxWorkbook $path).sheets[0]
+        $label = @($sh.cells | Where-Object { $_.v -eq '入口セグメントのステータス' })
         Assert-Equal 1 $label.Count 'root status row'
-        Assert-Equal 'OK' $ws.Cell(([long]$label[0].Key -shr 20), 3).Value 'root value'
-        Assert-Equal (Get-XRayTheme).Faint $ws.Cell(([long]$label[0].Key -shr 20), 3).FontColor 'OK is not painted as a fault'
+        $valCell = Get-XlsxCell $sh $label[0].r 3
+        Assert-Equal 'OK' $valCell.v 'root value'
+        Assert-Equal (Get-XRayTheme).Faint $valCell.fc 'OK is not painted as a fault'
     }
     It '長い詳細属性キーがあっても自己[ms]列(H列)が極端に広がらない' {
         $m = Get-Model (New-Doc @(@{ id = 's1'; name = 'svc'; start_time = 1000.1; end_time = 1000.2; metadata = @{ default = @{ ('very_long_metadata_key_' + ('x' * 60)) = 'val' } } }))
-        $models = New-Object System.Collections.Generic.List[object]
+        $models = [System.Collections.Generic.List[object]]::new()
         $models.Add([pscustomobject]@{ SheetBase = 'longkey'; Model = $m })
-        $xl = New-Object XRayMock.Application
-        $wb = Export-XRayTraceWorkbook -Excel $xl -Models $models -OutputPath (Join-Path $outDir 'longkey.json') -Buckets 40 *>&1 | Where-Object { $_ -is [XRayMock.Workbook] } | Select-Object -First 1
-        $ws = $wb.Worksheets.Item('longkey')
-        Assert-True ($ws.ColWidths[8] -le 18.0) ("H col width {0} > 18" -f $ws.ColWidths[8])
+        $path = Join-Path $outDir 'longkey.xlsx'
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $path -Buckets 40)
+        $ws = (Read-XlsxWorkbook $path).sheets[1]
+        Assert-True ($ws.colWidths[8] -le 18.0) ("H col width {0} > 18" -f $ws.colWidths[8])
     }
     It '未完了の DB 接続の時間をゼロと表示せず、完了分の合計・最大を示す' {
         $m = Get-Model (New-Doc @(
@@ -830,11 +1115,11 @@ try {
             @{ id = 'b'; name = 'DataSource.getConnection'; start_time = 1000.4; in_progress = $true },
             @{ id = 'c'; name = 'Driver.connect'; start_time = 1000.2; end_time = 1000.3 }
         ))
-        $xl = New-Object XRayMock.Application
-        $wb = $xl.Workbooks.Add()
-        $ws = $wb.Worksheets.Item(1)
+        $wb = New-XlsxWorkbook; $ws = Add-XlsxWorksheet -Workbook $wb -Name 'partial-db'
         [void](Write-TraceSheet $wb $ws $m 10 (Get-XRayTheme))
-        $values = @($ws.Data.Values | ForEach-Object { $_.Value })
+        $path = Join-Path $outDir 'partial-db.xlsx'
+        Save-XlsxWorkbook -Workbook $wb -Path $path
+        $values = @((Read-XlsxWorkbook $path).sheets[0].cells | ForEach-Object { $_.v })
         Assert-True ($values -contains '1 件   所要時間の記録なし') 'missing borrow duration'
         Assert-True ($values -contains '2 件   合計 100.0 ms   最大 100.0 ms   (時間を集計できたのは 1 件)') 'partial connection durations'
     }
@@ -845,17 +1130,18 @@ try {
         Assert-Equal '151.3' (Format-XRayMsText $m.TotalMs) 'text rounded like the cell'
         Assert-Equal '' (Format-XRayMsText $null) 'missing value'
         Assert-Equal 151.25 (Get-XRayTimelineRow (Get-Node $m 'b') $m 10)[6] 'timeline cell'
-        $xl = New-Object XRayMock.Application
-        $wb = $xl.Workbooks.Add()
-        $ws = $wb.Worksheets.Item(1)
+        $wb = New-XlsxWorkbook; $ws = Add-XlsxWorksheet -Workbook $wb -Name 'rounding'
         [void](Write-TraceSheet $wb $ws $m 10 (Get-XRayTheme))
-        $values = @($ws.Data.Values | ForEach-Object { $_.Value })
+        $path = Join-Path $outDir 'rounding.xlsx'
+        Save-XlsxWorkbook -Workbook $wb -Path $path
+        $sh = (Read-XlsxWorkbook $path).sheets[0]
+        $values = @($sh.cells | ForEach-Object { $_.v })
         Assert-True ($values -contains '151.3 ms') 'summary total'
         Assert-Equal 0 @($values | Where-Object { $_ -is [string] -and $_ -like '*151.2 ms*' }).Count 'no text shown as 151.2'
         Assert-True ($values -contains '1 件   合計 151.3 ms   最大 151.3 ms   (うち 50ms 以上: 1 件)') 'borrow summary'
         # 内訳の「最大」もタイムラインの所要と同じ値 (丸め前の 151.2498... ではない)
-        $borrowKey = @($ws.Data.GetEnumerator() | Where-Object { $_.Value.Value -eq (Get-XRayCategoryDef 'DbBorrow').Description })[0].Key
-        Assert-Equal 151.25 $ws.Cell(([long]$borrowKey -shr 20), 8).Value 'breakdown max'
+        $borrowRow = @($sh.cells | Where-Object { $_.v -eq (Get-XRayCategoryDef 'DbBorrow').Description })[0].r
+        Assert-Equal 151.25 (Get-XlsxCell $sh $borrowRow 8).v 'breakdown max'
     }
     It '集計の平均応答は丸めずに書き込む (偶数丸めで 10.25 を 10.2 にしない・エディションで結果を変えない)' {
         $p = Join-Path $outDir 'avg-midpoint.csv'
@@ -864,14 +1150,13 @@ try {
             '1-67571503-00112233445566778899aac1,GET,/avg,10 ms',
             '1-67571503-00112233445566778899aac2,GET,/avg,10.5 ms'
         ))
-        $out = Join-Path $outDir 'avg-midpoint.json'
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $p -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } | Out-Null
+        $out = Join-Path $outDir 'avg-midpoint.xlsx'
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $p -OutputPath $out -NoOpen | Out-Null
         Assert-Equal 0 $LASTEXITCODE
-        $avgCell = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[1].cells | Where-Object { $_.r -eq 2 -and $_.c -eq 6 }
+        $avgCell = Get-XlsxCell (Read-XlsxWorkbook $out).sheets[1] 2 6
         Assert-Equal 10.25 ([double]$avgCell.v) 'average kept (Excel shows 10.3, as AVERAGE of the list does)'
         Assert-Equal '#,##0.0_)' $avgCell.nf 'one decimal by the number format'
         # 平均は総和 / 件数 = Excel の AVERAGE (逐次平均では 10,6,34,8 が 14.499999999999998)。総和があふれる値でも平均を出し、キーは崩れない
-        # (数値の列 Response time [ms] には上限が無いので、1e308 が 2 件で総和があふれる)
         $big = '1' + ('0' * 308)
         [IO.File]::WriteAllLines($p, @(
             'Trace ID,HTTP method,URL,Response time [ms]',
@@ -879,25 +1164,25 @@ try {
             '1-67571503-00112233445566778899aac3,GET,/exact,34', '1-67571503-00112233445566778899aac4,GET,/exact,8',
             "1-67571503-00112233445566778899aac7,GET,/huge,$big", "1-67571503-00112233445566778899aac8,GET,/huge,$big"
         ))
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $p -OutputPath $out -Force -ExcelFactory { New-Object XRayMock.Application } | Out-Null
-        $rows = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[1].cells
-        $exact = $rows | Where-Object { $_.r -eq 2 -and $_.c -eq 6 }
-        Assert-Equal 'GET /exact' ($rows | Where-Object { $_.r -eq 2 -and $_.c -eq 1 }).v 'first key'
-        Assert-Equal '14.5' ([string]$exact.v) 'exact average'
-        Assert-Equal 'GET /huge' ($rows | Where-Object { $_.r -eq 3 -and $_.c -eq 1 }).v 'key of the overflow fallback row'
-        $huge = [double]($rows | Where-Object { $_.r -eq 3 -and $_.c -eq 6 }).v
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $p -OutputPath $out -Force -NoOpen | Out-Null
+        $s2 = (Read-XlsxWorkbook $out).sheets[1]
+        Assert-Equal 'GET /exact' (Get-XlsxCell $s2 2 1).v 'first key'
+        Assert-Equal '14.5' ([string](Get-XlsxCell $s2 2 6).v) 'exact average'
+        Assert-Equal 'GET /huge' (Get-XlsxCell $s2 3 1).v 'key of the overflow fallback row'
+        $huge = [double](Get-XlsxCell $s2 3 6).v
         Assert-True ($huge -gt 9.9e307 -and $huge -lt 1.1e308) ('overflow fallback average: {0}' -f $huge)
     }
     It 'ConvertTo-XRayExcel.ps1 をサンプルで最後まで実行できる' {
         $inDir = Join-Root 'samples'
-        $out = Join-Path $outDir 'trace.json'
-        & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $inDir -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } | Out-Null
-        $j = [IO.File]::ReadAllText($out)
-        Assert-True ($j.Contains('"name":"Index"')) 'index sheet'
-        Assert-True ($j.Contains('DB初期接続')) 'connect label'
-        Assert-True ($j.Contains('借り受け中に初期接続が発生')) 'borrow note'
+        $out = Join-Path $outDir 'trace.xlsx'
+        & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $inDir -OutputPath $out -NoOpen | Out-Null
+        Assert-Equal 3 $LASTEXITCODE 'samples contains 3 traces + 2 tracelist txt files'
+        $jo = Read-XlsxWorkbook $out
+        Assert-Equal 'Index' $jo.sheets[0].name 'index sheet'
+        $allVals = @($jo.sheets | ForEach-Object { $_.cells } | ForEach-Object { [string]$_.v })
+        Assert-True (($allVals -contains 'DB初期接続')) 'connect label'
+        Assert-True (@($allVals | Where-Object { $_ -like '*借り受け中に初期接続が発生*' }).Count -ge 1) 'borrow note'
         # タイムライン表の「名前」見出しが空にならない (NameTitle 未指定で空文字が渡る不具合の回帰)
-        $jo = $j | ConvertFrom-Json
         $titleCells = @($jo.sheets[1].cells | Where-Object { $_.c -eq 2 -and $_.v -like '名前 (親子関係を*' })
         Assert-True ($titleCells.Count -ge 1) 'timeline name header'
     }
@@ -918,7 +1203,7 @@ try {
         $tool = Join-Path $outDir 'freshclone'
         New-Item -ItemType Directory -Path $tool | Out-Null
         Copy-Item -LiteralPath (Join-Root 'scripts') -Destination $tool -Recurse
-        $log = & (Join-Path (Join-Path $tool 'scripts') 'ConvertTo-XRayExcel.ps1') -ExcelFactory { New-Object XRayMock.Application } *>&1 | Out-String
+        $log = & (Join-Path (Join-Path $tool 'scripts') 'ConvertTo-XRayExcel.ps1') -NoOpen *>&1 | Out-String
         Assert-Equal 1 $LASTEXITCODE 'exit code (no JSON yet)'
         Assert-True (Test-Path -LiteralPath (Join-Path (Join-Path $tool 'input') 'json') -PathType Container) 'input\json created'
         Assert-True ($log.Contains('JSONファイルが見つかりません')) 'guidance shown'
@@ -933,23 +1218,23 @@ try {
         )
         foreach ($cs in $cases) {
             $in = Join-Path $outDir $cs.Name
-            $out = Join-Path $outDir ($cs.Name + '.json')
+            $out = Join-Path $outDir ($cs.Name + '.xlsx')
             [IO.File]::WriteAllText($in, $cs.Text, (New-Object Text.UTF8Encoding($false)))
-            & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $in -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } *>&1 | Out-Null
+            & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $in -OutputPath $out -NoOpen *>&1 | Out-Null
             Assert-True (Test-Path -LiteralPath $out) ($cs.Name + ' output created')
-            $sh = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0]
-            $id = @($sh.cells | Where-Object { $_.r -eq 2 -and $_.c -eq 2 })[0].v
+            $sh = (Read-XlsxWorkbook $out).sheets[0]
+            $id = (Get-XlsxCell $sh 2 2).v
             Assert-True ($id -like '*cfifcaa6065bc2f6c06c6684') ($cs.Name + ' displayed id kept: ' + $id)
             Assert-True ($id.StartsWith('...') -or $id.StartsWith($ell)) ($cs.Name + ' ellipsis kept')
-            Assert-Equal 'OK' (@($sh.cells | Where-Object { $_.r -eq 2 -and $_.c -eq 3 })[0].v -replace '正常', 'OK') ($cs.Name + ' status')
-            Assert-Equal 'ID表記' (@($sh.cells | Where-Object { $_.r -eq 1 -and $_.c -eq 14 })[0].v) ($cs.Name + ' note column')
-            Assert-True ((@($sh.cells | Where-Object { $_.r -eq 2 -and $_.c -eq 14 })[0].v) -like '省略表記 (完全な ID は不明*') ($cs.Name + ' note')
+            Assert-Equal 'OK' ((Get-XlsxCell $sh 2 3).v -replace '正常', 'OK') ($cs.Name + ' status')
+            Assert-Equal 'ID表記' (Get-XlsxCell $sh 1 14).v ($cs.Name + ' note column')
+            Assert-True ((Get-XlsxCell $sh 2 14).v -like '省略表記 (完全な ID は不明*') ($cs.Name + ' note')
             Assert-Equal 0 @(Get-SheetLinks $sh).Count ($cs.Name + ' no console link for abbreviated id')
         }
     }
     It '省略表記と完全な ID が混在しても両方出力し、リンクは完全な ID と一意に一致した省略表記にだけ付ける' {
         $in = Join-Path $outDir 'abbr_mixed.txt'
-        $out = Join-Path $outDir 'abbr_mixed.json'
+        $out = Join-Path $outDir 'abbr_mixed.xlsx'
         [IO.File]::WriteAllText($in, (@(
             "Trace ID`tTrace status`tResponse time`tHTTP method`tURL address",
             "1-675714fb-3a1b2c3d4e5f60718293a4b5`tFault`t912 ms`tPOST`thttps://example.com/a",
@@ -957,13 +1242,13 @@ try {
             "...cfifcaa6065bc2f6c06c6684`tOK`t356 ms`tGET`thttps://example.com/b",
             "1-675714ff-aabbcc...`tError`t12 ms`tGET`thttps://example.com/c"
         ) -join "`r`n"))
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $in -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } *>&1 | Out-Null
-        $sh = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0]
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $in -OutputPath $out -NoOpen *>&1 | Out-Null
+        $sh = (Read-XlsxWorkbook $out).sheets[0]
         $ids = @($sh.cells | Where-Object { $_.r -gt 1 -and $_.c -eq 2 } | Sort-Object r | ForEach-Object { Get-CellText $_.v })
         Assert-Equal 4 $ids.Count 'rows'
         Assert-Equal '...4e5f60718293a4b5' $ids[1] 'abbreviated kept'
         Assert-Equal '1-675714ff-aabbcc...' $ids[3] 'trailing ellipsis kept'
-        $notes = @($sh.cells | Where-Object { $_.r -gt 1 -and $_.c -eq 14 } | Sort-Object r | ForEach-Object { [string]$_.v })
+        $notes = @(2..5 | ForEach-Object { $c = Get-XlsxCell $sh $_ 14; if ($null -ne $c) { [string]$c.v } else { '' } })
         Assert-Equal '' $notes[0] 'full id: no note'
         Assert-True ($notes[1] -like '*完全な ID: 1-675714fb-3a1b2c3d4e5f60718293a4b5*同じ一覧*') ('resolved from list: ' + $notes[1])
         Assert-True ($notes[2] -like '省略表記 (完全な ID は不明*') ('unknown: ' + $notes[2])
@@ -977,57 +1262,59 @@ try {
         $tool = (New-Item -ItemType Directory -Path (Join-Path $outDir 'id-positions')).FullName
         Copy-Item -LiteralPath (Join-Root 'scripts') -Destination $tool -Recurse
         $csv = Join-Path $tool 'short.csv'
-        $out = Join-Path $tool 'short.json'
+        $out = Join-Path $tool 'short.xlsx'
         $id1 = '1-12345678-0000000000000000abcdefab'
         $id2 = '1-abcdefab-1111111111111111abcdefab'
         [IO.File]::WriteAllLines($csv, @('Trace ID,Status', "$id1,OK", "$id2,OK",
             '1-12345678...,OK', '1-ABCDEFAB⋯EFAB,OK', '…abcdefab,OK', '...0ABCDEFAB,OK', '…0abcdefab,OK'))
-        & (Join-Path $tool 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } *>&1 | Out-Null
+        & (Join-Path $tool 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $out -NoOpen *>&1 | Out-Null
         Assert-Equal 0 $LASTEXITCODE
-        $sheet = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0]
+        $sheet = (Read-XlsxWorkbook $out).sheets[0]
         $links = @(Get-SheetLinks $sheet | Sort-Object r)
         Assert-Equal '2,3,4,5,7,8' ($links.r -join ',')
         Assert-True ($links[2].address.EndsWith($id1)) 'prefix'
         Assert-True ($links[3].address.EndsWith($id2)) 'middle ellipsis'
         Assert-True ($links[4].address.EndsWith($id1) -and $links[5].address.EndsWith($id1)) 'suffix'
-        Assert-True (($sheet.cells | Where-Object { $_.r -eq 6 -and $_.c -eq 14 }).v -like '*候補が 2 件*') 'ambiguous'
+        Assert-True ((Get-XlsxCell $sheet 6 14).v -like '*候補が 2 件*') 'ambiguous'
     }
     It '一覧の一部のファイルに有効なデータがない場合は警告し、正常分を返す' {
         $bad = Join-Path $outDir 'no-records.txt'
         foreach ($body in @('unrecognized', 'Trace ID,Status')) {
             [IO.File]::WriteAllText($bad, $body)
-            $out = Join-Path $outDir ($body + '.json')
+            $out = Join-Path $outDir (($body -replace '[^A-Za-z]', '_') + '.xlsx')
             $files = @($bad, (Join-Root 'samples\sample_tracelist_tab.txt'))
-            $log = & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $files -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } *>&1 | Out-String
+            $log = & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $files -OutputPath $out -NoOpen *>&1 | Out-String
             Assert-Equal 3 $LASTEXITCODE 'partial result'
             Assert-True ($log.Contains('no-records.txt') -and $log.Contains('有効な行がありません')) 'missing records warning'
-            $sheet = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0]
+            $sheet = (Read-XlsxWorkbook $out).sheets[0]
             Assert-Equal 4 @(Get-SheetLinks $sheet).Count 'valid file'
         }
     }
     It 'Format-TraceList.ps1 をサンプルで最後まで実行できる' {
-        $out = Join-Path $outDir 'list.json'
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Root 'samples') -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } | Out-Null
-        $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
-        Assert-True ([IO.File]::ReadAllText($out).Contains('TableStyleMedium1')) 'monotone table'
+        $out = Join-Path $outDir 'list.xlsx'
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Root 'samples') -OutputPath $out -NoOpen | Out-Null
+        Assert-Equal 0 $LASTEXITCODE
+        $j = Read-XlsxWorkbook $out
+        Assert-Equal 'TableStyleMedium1' $j.sheets[0].tables[0].style 'monotone table'
+        Assert-Equal 'TraceList' $j.sheets[0].tables[0].name 'list table name'
+        Assert-Equal 'TraceSummary' $j.sheets[1].tables[0].name 'summary table name'
         # 長い URL に合わせて URL 列(Col 7)が 60 より広く自動調整されること
-        Assert-True ($j.sheets[0].colWidths.'7' -ge 68) ("url col width {0}" -f $j.sheets[0].colWidths.'7')
+        Assert-True ($j.sheets[0].colWidths[7] -ge 68) ("url col width {0}" -f $j.sheets[0].colWidths[7])
     }
     It 'Format-TraceList.ps1 で時刻(20:50:35)をIPv6と誤認せず、カンマ付き時間や分を解析できる' {
         $txt = Join-Path $outDir 'edge_list.txt'
-        $out = Join-Path $outDir 'edge_list.json'
+        $out = Join-Path $outDir 'edge_list.xlsx'
         [IO.File]::WriteAllLines($txt, @(
             "1-67571503-00112233445566778899aab1`tOK`t3 min ago`t20:50:35`t200`t1,250 ms`t1.5 min`tGET`thttps://example.com/a`t2001:db8::1",
             "1-67571503-00112233445566778899aab2`tOK`t20:50:36`t200`t< 1 ms`t2.5 s`tGET`thttps://example.com/b"
         ))
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $txt -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } | Out-Null
-        $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
-        $cells = $j.sheets[0].cells
-        Assert-Equal 1250 ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 9 }).v 'comma ms'
-        Assert-Equal 90000 ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 10 }).v 'min to ms'
-        Assert-Equal '2001:db8::1' ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 11 }).v 'real ipv6'
-        Assert-Equal 1 ($cells | Where-Object { $_.r -eq 3 -and $_.c -eq 9 }).v '< 1 ms'
-        Assert-Equal '' ($cells | Where-Object { $_.r -eq 3 -and $_.c -eq 11 }).v 'time not misclassified as ipv6'
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $txt -OutputPath $out -NoOpen | Out-Null
+        $sh = (Read-XlsxWorkbook $out).sheets[0]
+        Assert-Equal 1250 (Get-XlsxCell $sh 2 9).v 'comma ms'
+        Assert-Equal 90000 (Get-XlsxCell $sh 2 10).v 'min to ms'
+        Assert-Equal '2001:db8::1' (Get-XlsxCell $sh 2 11).v 'real ipv6'
+        Assert-Equal 1 (Get-XlsxCell $sh 3 9).v '< 1 ms'
+        Assert-Equal '' (Get-XlsxCell $sh 3 11).v 'time not misclassified as ipv6'
     }
     It 'CSV は先頭/途中の空行・引用符付き URL・列順の変更・欠落値を正しく扱う' {
         $csv = Join-Path $outDir 'input.csv'
@@ -1040,31 +1327,33 @@ try {
             ''
         )
         [IO.File]::WriteAllLines($csv, $lines)
-        $out = Join-Path $outDir 'csv.json'
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $out -ExcelFactory { New-Object XRayMock.Application }
-        $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
-        $cells = $j.sheets[0].cells
-        Assert-Equal 'https://example.com/Orders?q=a,b' ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 7 }).v 'quoted URL'
-        Assert-Equal 14 ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 9 }).v 'response ms'
-        Assert-Equal 2000 ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 10 }).v 'duration ms'
-        Assert-Equal $null ($cells | Where-Object { $_.r -eq 3 -and $_.c -eq 9 }).v 'missing response ms'
+        $out = Join-Path $outDir 'csv.xlsx'
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $out -NoOpen
+        $j = Read-XlsxWorkbook $out
+        $sh = $j.sheets[0]
+        Assert-Equal 'https://example.com/Orders?q=a,b' (Get-XlsxCell $sh 2 7).v 'quoted URL'
+        Assert-Equal 14 (Get-XlsxCell $sh 2 9).v 'response ms'
+        Assert-Equal 2000 (Get-XlsxCell $sh 2 10).v 'duration ms'
+        Assert-True ($null -eq (Get-XlsxCell $sh 3 9)) 'missing response ms'
         Assert-Equal 2 @($j.sheets[1].cells | Where-Object { $_.r -gt 1 -and $_.c -eq 1 -and $_.v }).Count 'case-sensitive URL groups'
     }
     It '未知列と不正時間を保持し、有効応答件数を集計する' {
         $csv = Join-Path $outDir 'invalid-time.csv'
-        $out = Join-Path $outDir 'invalid-time.json'
+        $out = Join-Path $outDir 'invalid-time.xlsx'
         [IO.File]::WriteAllLines($csv, @(
             'Trace ID,Custom,Response time [ms],Duration [ms],HTTP method,URL',
             '1-67571503-00112233445566778899aabe,keep,-10,20,GET,https://example.com/',
             '1-67571503-00112233445566778899aabf,keep,10,20,GET,https://example.com/'
         ))
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $out -ExcelFactory { New-Object XRayMock.Application }
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $out -NoOpen
         Assert-Equal 3 $LASTEXITCODE
-        $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
-        Assert-Equal $null ($j.sheets[0].cells | Where-Object { $_.r -eq 2 -and $_.c -eq 9 }).v
-        Assert-Equal 20 ($j.sheets[0].cells | Where-Object { $_.r -eq 2 -and $_.c -eq 10 }).v
-        Assert-Equal 1 ($j.sheets[1].cells | Where-Object { $_.r -eq 2 -and $_.c -eq 10 }).v
-        Assert-True (($j.sheets[0].cells | Where-Object { $_.r -eq 2 -and $_.c -eq 12 }).v -match 'keep') 'unknown column retained'
+        $j = Read-XlsxWorkbook $out
+        Assert-True ($null -eq (Get-XlsxCell $j.sheets[0] 2 9)) 'invalid time becomes null'
+        Assert-Equal 20 (Get-XlsxCell $j.sheets[0] 2 10).v
+        Assert-Equal 1 (Get-XlsxCell $j.sheets[1] 2 10).v
+        Assert-Equal '#,##0_)' (Get-XlsxCell $j.sheets[1] 2 10).nf 'valid count column formatted'
+        Assert-Equal 'right' (Get-XlsxCell $j.sheets[1] 1 10).ha 'valid count header right-aligned'
+        Assert-True ((Get-XlsxCell $j.sheets[0] 2 12).v -match 'keep') 'unknown column retained'
     }
     It 'Base64 エンコードで入力ファイル自身を破壊しない' {
         $src = Join-Path $outDir 'same-path.xlsx'
@@ -1077,21 +1366,21 @@ try {
     }
     It 'ヘッダーなしの複数行形式では URL 内のトレースIDで行を分割しない' {
         $input = Join-Path $outDir 'multiline.txt'
-        $out = Join-Path $outDir 'multiline.json'
+        $out = Join-Path $outDir 'multiline.xlsx'
         [IO.File]::WriteAllLines($input, @('1-67571503-00112233445566778899aabe', 'OK', '14 ms', 'https://example.com/1-67571503-00112233445566778899aabf', '200'))
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $input -OutputPath $out -ExcelFactory { New-Object XRayMock.Application }
-        $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
-        Assert-Equal 1 @($j.sheets[0].cells | Where-Object { $_.r -gt 1 -and $_.c -eq 2 -and $_.v }).Count 'trace rows'
-        Assert-Equal 200 ($j.sheets[0].cells | Where-Object { $_.r -eq 2 -and $_.c -eq 8 }).v 'HTTP code'
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $input -OutputPath $out -NoOpen
+        $sh = (Read-XlsxWorkbook $out).sheets[0]
+        Assert-Equal 1 @($sh.cells | Where-Object { $_.r -gt 1 -and $_.c -eq 2 -and $_.v }).Count 'trace rows'
+        Assert-Equal 200 (Get-XlsxCell $sh 2 8).v 'HTTP code'
     }
     It '壊れたトレースの後にある正常トレースも出力し、部分失敗を終了コード 3 で返す' {
         $inDir = Join-Path $outDir 'mixed'
         [void][IO.Directory]::CreateDirectory($inDir)
         [IO.File]::WriteAllText((Join-Path $inDir 'mixed.json'), '{"Traces":[{"Id":"bad","Segments":[{"Document":"{"}]},{"Id":"good","Segments":[{"Document":{"id":"good","start_time":1,"end_time":2}}]}]}')
-        $out = Join-Path $outDir 'partial.json'
-        & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $inDir -OutputPath $out -ExcelFactory { New-Object XRayMock.Application }
+        $out = Join-Path $outDir 'partial.xlsx'
+        & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $inDir -OutputPath $out -NoOpen
         Assert-Equal 3 $LASTEXITCODE 'partial exit status'
-        $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
+        $j = Read-XlsxWorkbook $out
         Assert-Equal 2 $j.sheets.Count 'index + one trace'
         Assert-Equal 'mixed_2' $j.sheets[1].name
     }
@@ -1099,13 +1388,14 @@ try {
         $inDir = Join-Path $outDir 'nodetails-in'
         [void][IO.Directory]::CreateDirectory($inDir)
         [IO.File]::WriteAllText((Join-Path $inDir 'trace.json'), '{"id":"a","name":"app","start_time":1,"end_time":2,"metadata":{"default":{"unused_attribute":"value_only_in_details"}}}')
-        $out = Join-Path $outDir 'nodetails.json'
-        & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $inDir -OutputPath $out -NoDetails -ExcelFactory { New-Object XRayMock.Application }
-        $j = [IO.File]::ReadAllText($out)
-        Assert-True ($j.Contains('"name":"Index"')) 'index kept'
-        Assert-True ($j.Contains('セグメント タイムライン')) 'timeline kept'
-        Assert-True ($j.Contains('詳細属性 (省略)')) 'omission labeled'
-        Assert-True (-not $j.Contains('value_only_in_details')) 'attribute omitted'
+        $out = Join-Path $outDir 'nodetails.xlsx'
+        & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $inDir -OutputPath $out -NoDetails -NoOpen
+        $wb = Read-XlsxWorkbook $out
+        Assert-Equal 'Index' $wb.sheets[0].name 'index kept'
+        $vals = @($wb.sheets[1].cells | ForEach-Object { [string]$_.v })
+        Assert-True ($vals -contains 'セグメント タイムライン') 'timeline kept'
+        Assert-True (@($vals | Where-Object { $_ -like '詳細属性 (省略)*' }).Count -ge 1) 'omission labeled'
+        Assert-True (@($vals | Where-Object { $_ -like '*value_only_in_details*' }).Count -eq 0) 'attribute omitted'
     }
     It 'タイムランキングは欠測を末尾に置き、同値は入力順、集計は全行を使用する' {
         $p = Join-Path $outDir 'ranking.csv'
@@ -1118,26 +1408,26 @@ try {
         ))
         $outil = Join-Root 'scripts\Format-TraceList.ps1'
         foreach ($sort in @('ResponseTime','Duration')) {
-            $out = Join-Path $outDir ($sort + '.json')
-            & $outil -InputPath $p -OutputPath $out -SortBy $sort -ExcelFactory { New-Object XRayMock.Application }
-            $j = Get-Content -Raw -LiteralPath $out -Encoding UTF8 | ConvertFrom-Json
+            $out = Join-Path $outDir ($sort + '.xlsx')
+            & $outil -InputPath $p -OutputPath $out -SortBy $sort -NoOpen
+            $j = Read-XlsxWorkbook $out
             $ids = @($j.sheets[0].cells | Where-Object { $_.r -gt 1 -and $_.c -eq 2 } | Sort-Object r | ForEach-Object { $t = Get-CellText $_.v; $t.Substring($t.Length - 1) })
             if ($sort -eq 'ResponseTime') { Assert-Equal '2413' ($ids -join '') }
             else { Assert-Equal '3142' ($ids -join '') }
-            $stats = @($j.sheets[1].cells | Where-Object { $_.r -eq 2 -and $_.c -ge 2 } | Sort-Object c | ForEach-Object { $_.v })
+            $stats = @(2..10 | ForEach-Object { (Get-XlsxCell $j.sheets[1] 2 $_).v })
             Assert-Equal '4,1,1,1' ($stats[0..3] -join ',') 'count/status'
             # 平均は丸めずに書き込む (表示は表示形式で 63.3)
             Assert-Equal (190.0 / 3) ([double]$stats[4]) 'average'
             Assert-Equal '10,90,90,3' ($stats[5..8] -join ',') 'min/p95/max/valid'
         }
     }
-    It 'Force でも SaveAs が失敗すれば既存レポートを保持する' {
+    It 'Force でも書き込みが失敗すれば既存レポートを保持する' {
         $out = Join-Path $outDir 'force-safe.xlsx'
         [IO.File]::WriteAllText($out, 'original')
         $threw = $false
         try {
-            Write-XRayReportFile -OutputPath $out -Force -ExcelFactory { New-Object XRayMock.Application } -WriteWorkbook {
-                param($xl, $savePath)
+            Write-XRayReportFile -OutputPath $out -Force -WriteWorkbook {
+                param($savePath)
                 [IO.File]::WriteAllText($savePath, 'partial')
                 throw 'simulated save failure'
             }
@@ -1145,10 +1435,9 @@ try {
         Assert-True $threw 'simulated failure reported'
         Assert-Equal 'original' ([IO.File]::ReadAllText($out))
         Assert-Equal 0 @(Get-ChildItem -LiteralPath $outDir -Force -Filter '.xray-*').Count
-        Write-XRayReportFile -OutputPath $out -Force -ExcelFactory { New-Object XRayMock.Application } -WriteWorkbook {
-            param($xl, $savePath)
+        Write-XRayReportFile -OutputPath $out -Force -WriteWorkbook {
+            param($savePath)
             [IO.File]::WriteAllText($savePath, 'success')
-            return $xl.Workbooks.Add()
         }
         Assert-Equal 'success' ([IO.File]::ReadAllText($out))
     }
@@ -1156,7 +1445,7 @@ try {
         $out = Join-Path $outDir 'existing.xlsx'
         [IO.File]::WriteAllText($out, 'keep')
         $threw = $false
-        try { & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Root 'samples') -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } }
+        try { & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Root 'samples') -OutputPath $out -NoOpen }
         catch { $threw = $true }
         Assert-True $threw 'existing path rejected'
         Assert-Equal 'keep' ([IO.File]::ReadAllText($out))
@@ -1166,10 +1455,9 @@ try {
         [IO.File]::WriteAllText($out, 'keep')
         $handle = [IO.File]::OpenRead($out)
         try {
-            $alt = Write-XRayReportFile -OutputPath $out -Force -ExcelFactory { New-Object XRayMock.Application } -WriteWorkbook {
-                param($xl, $savePath)
+            $alt = Write-XRayReportFile -OutputPath $out -Force -WriteWorkbook {
+                param($savePath)
                 [IO.File]::WriteAllText($savePath, 'new')
-                return $xl.Workbooks.Add()
             }
             Assert-True ($out -ne $alt) 'alternate'
             Assert-Equal 'new' ([IO.File]::ReadAllText($alt))
@@ -1178,16 +1466,17 @@ try {
     }
     It '解析開始後に同名レポートができても上書きせず、作成した結果は別名で残す' {
         $out = Join-Path $outDir 'competing.xlsx'
-        $warn = $null
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Root 'samples\sample_tracelist_tab.txt') -OutputPath $out -ExcelFactory {
+        $streams = @(Write-XRayReportFile -OutputPath $out -WriteWorkbook {
+            param($savePath)
             [IO.File]::WriteAllText($out, 'first-writer')
-            New-Object XRayMock.Application
-        } -WarningVariable warn -WarningAction SilentlyContinue | Out-Null
+            [IO.File]::WriteAllText($savePath, 'second-writer')
+        } 3>&1)
+        $warns = @($streams | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
+        $actual = [string](@($streams | Where-Object { $_ -isnot [System.Management.Automation.WarningRecord] })[-1])
         Assert-Equal 'first-writer' ([IO.File]::ReadAllText($out))
-        $alt = @(Get-ChildItem $outDir -Filter 'competing_*.xlsx')
-        Assert-Equal 1 $alt.Count 'alternate output'
-        Assert-True ([IO.File]::ReadAllText($alt[0].FullName).Contains('"sheets"')) 'alternate holds the report'
-        Assert-True (@($warn | Where-Object { "$_" -like '*別名で保存*' }).Count -eq 1) 'warned about alternate name'
+        Assert-True ($actual -ne $out) 'alternate output'
+        Assert-Equal 'second-writer' ([IO.File]::ReadAllText($actual)) 'alternate holds the report'
+        Assert-True (@($warns | Where-Object { "$_" -like '*別名で保存*' }).Count -eq 1) 'warned about alternate name'
         Assert-Equal 0 @(Get-ChildItem $outDir -Force -Filter '.xray-*.xlsx').Count
     }
     It '省略 ID の照合には Raw data が表す ID を使い、ファイル名とメタデータ中の別 ID を混ぜない' {
@@ -1201,20 +1490,20 @@ try {
         [IO.File]::WriteAllText((Join-Path $raw "$otherId.json"), $json)
         $csv = Join-Path $tool 'list.csv'
         [IO.File]::WriteAllLines($csv, @('Trace ID,Status','...abcdefab,OK'))
-        $out = Join-Path $tool 'report.json'
-        & (Join-Path $tool 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $out -ExcelFactory { New-Object XRayMock.Application }
-        $sh = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0]
+        $out = Join-Path $tool 'report.xlsx'
+        & (Join-Path $tool 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $out -NoOpen
+        $sh = (Read-XlsxWorkbook $out).sheets[0]
         $shLinks = @(Get-SheetLinks $sh)
         Assert-Equal 1 $shLinks.Count
         Assert-True ($shLinks[0].address.EndsWith($id)) 'validated trace envelope'
 
         $second = @{ Id = $otherId; Segments = @(@{ Document = @{ id = 't' } }) } | ConvertTo-Json -Depth 8
         [IO.File]::WriteAllText((Join-Path $raw 'notepad.txt'), $second)
-        $ambiguousOut = Join-Path $tool 'ambiguous.json'
-        & (Join-Path $tool 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $ambiguousOut -ExcelFactory { New-Object XRayMock.Application }
-        $ambiguous = ([IO.File]::ReadAllText($ambiguousOut) | ConvertFrom-Json).sheets[0]
+        $ambiguousOut = Join-Path $tool 'ambiguous.xlsx'
+        & (Join-Path $tool 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $ambiguousOut -NoOpen
+        $ambiguous = (Read-XlsxWorkbook $ambiguousOut).sheets[0]
         Assert-Equal 0 @(Get-SheetLinks $ambiguous).Count 'the raw .txt adds a second matching ID'
-        Assert-True (($ambiguous.cells | Where-Object { $_.r -eq 2 -and $_.c -eq 14 }).v -like '*一致する候補が 2 件*') 'ambiguity reported'
+        Assert-True ((Get-XlsxCell $ambiguous 2 14).v -like '*一致する候補が 2 件*') 'ambiguity reported'
     }
     It 'クリップボードから同じトレースを再保存しても前回の JSON を残し、先頭の角括弧ラベルも除去できる' {
         $stash = Join-Path $outDir 'clipboard'
@@ -1248,16 +1537,15 @@ try {
         $header = "トレース ID`tHTTP メソッド`tURL アドレス`t応答時間"
         $lines = @($header, "...abcdefab`tGET`t/items`t2 ms", $header, "...abcdefab`tGET`t/items`t4 ms")
         [IO.File]::WriteAllLines((Join-Path $dir 'b.tsv'), $lines)
-        $out = Join-Path $outDir 'pages.json'
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $dir -OutputPath $out -ExcelFactory { New-Object XRayMock.Application }
+        $out = Join-Path $outDir 'pages.xlsx'
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $dir -OutputPath $out -NoOpen
         Assert-Equal 3 $LASTEXITCODE
-        $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
-        $cells = $j.sheets[1].cells | Where-Object r -eq 2
-        Assert-Equal 'GET /items' ($cells | Where-Object c -eq 1).v
-        Assert-Equal 2 ($cells | Where-Object c -eq 2).v
-        Assert-Equal 3 ($cells | Where-Object c -eq 6).v
-        $out = Join-Path $outDir 'pages-valid.json'
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Path $dir 'b.tsv') -OutputPath $out -ExcelFactory { New-Object XRayMock.Application }
+        $s2 = (Read-XlsxWorkbook $out).sheets[1]
+        Assert-Equal 'GET /items' (Get-XlsxCell $s2 2 1).v
+        Assert-Equal 2 (Get-XlsxCell $s2 2 2).v
+        Assert-Equal 3 (Get-XlsxCell $s2 2 6).v
+        $out = Join-Path $outDir 'pages-valid.xlsx'
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Path $dir 'b.tsv') -OutputPath $out -NoOpen
         Assert-Equal 0 $LASTEXITCODE 'repeated page header is valid'
     }
     It '異なる内容の既存ファイルはバックアップしてから復元する' {
@@ -1311,35 +1599,41 @@ try {
         } finally { Pop-Location }
     }
     It '名前・注記・URL/SQL の列幅が内容 (長い DB エンドポイント・注記) を収める' {
-        $models = New-Object System.Collections.Generic.List[object]
+        $models = [System.Collections.Generic.List[object]]::new()
         $models.Add([pscustomobject]@{ SheetBase = 'syn'; Model = $syn })
-        $xl = New-Object XRayMock.Application
-        $wb = Export-XRayTraceWorkbook -Excel $xl -Models $models -OutputPath (Join-Path $outDir 'w.json') -Buckets 40 *>&1 | Where-Object { $_ -is [XRayMock.Workbook] } | Select-Object -First 1
-        $ws = $wb.Worksheets.Item('syn')
+        $path = Join-Path $outDir 'w.xlsx'
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $path -Buckets 40)
+        $ws = (Read-XlsxWorkbook $path).sheets[1]
         $longName = '  └ ' + (Get-Node $syn 'a000000000000013').Name
-        Assert-True ($ws.ColWidths[2] -ge (Get-XRayTextWidth $longName)) ("name col {0} < {1}" -f $ws.ColWidths[2], (Get-XRayTextWidth $longName))
+        Assert-True ($ws.colWidths[2] -ge (Get-XRayTextWidth $longName)) ("name col {0} < {1}" -f $ws.colWidths[2], (Get-XRayTextWidth $longName))
         $note = (Get-Node $syn 'b000000000000010').Note
         $noteCol = $script:ColTimeline + 40
-        Assert-True ($ws.ColWidths[$noteCol] -ge (Get-XRayTextWidth $note)) ("note col {0} < {1}" -f $ws.ColWidths[$noteCol], (Get-XRayTextWidth $note))
-        Assert-True ($ws.ColWidths[$noteCol + 3] -ge (Get-XRayTextWidth (Get-Node $syn 'a000000000000014').Resource)) 'sql col'
+        Assert-True ($ws.colWidths[$noteCol] -ge (Get-XRayTextWidth $note)) ("note col {0} < {1}" -f $ws.colWidths[$noteCol], (Get-XRayTextWidth $note))
+        Assert-True ($ws.colWidths[$noteCol + 3] -ge (Get-XRayTextWidth (Get-Node $syn 'a000000000000014').Resource)) 'sql col'
     }
-    It '大きなトレース (2,000 サブセグメント) でも COM 呼び出しがノード数に比例しない' {
-        $subs = New-Object System.Collections.Generic.List[object]
-        for ($i = 0; $i -lt 2000; $i++) {
+    It '大きなトレース (2,050 サブセグメント) を直接 OpenXML で高速に出力し、2,000 件超の詳細区切り線を保つ' {
+        $subs = [System.Collections.Generic.List[object]]::new()
+        for ($i = 0; $i -lt 2050; $i++) {
             $s = 1000.0 + $i * 0.0005
             if ($i % 2 -eq 0) { $subs.Add(@{ id = "q$i"; name = 'db@host'; namespace = 'remote'; start_time = $s; end_time = $s + 0.0004; sql = @{ sanitized_query = 'SELECT 1' } }) }
-            else { $subs.Add(@{ id = "j$i"; name = "work$i"; start_time = $s; end_time = $s + 0.0004 }) }
+            else { $subs.Add(@{ id = "j$i"; name = "work$i"; start_time = $s; end_time = $s + 0.0004; annotations = @{ step = $i } }) }
         }
         $m = Get-Model (New-Doc $subs 1.2)
-        $models = New-Object System.Collections.Generic.List[object]
+        $models = [System.Collections.Generic.List[object]]::new()
         $models.Add([pscustomobject]@{ SheetBase = 'big'; Model = $m })
-        [XRayMock.Application]::ResetCallCount()
-        $xl = New-Object XRayMock.Application
+        $path = Join-Path $outDir 'big.xlsx'
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        [void](Export-XRayTraceWorkbook -Excel $xl -Models $models -OutputPath (Join-Path $outDir 'big.json') -Buckets 40 *>&1)
-        $calls = [XRayMock.Application]::CallCount
-        Write-Host ("         COM 呼び出し {0} 回 / {1:0.0} 秒 (2,001 ノード)" -f $calls, $sw.Elapsed.TotalSeconds)
-        Assert-True ($calls -lt 1500) "COM calls ($calls)"
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $path -Buckets 40)
+        $sw.Stop()
+        Write-Host ("         OpenXML 出力 {0:0.00} 秒 (2,051 ノード)" -f $sw.Elapsed.TotalSeconds)
+        Assert-True (Test-Path -LiteralPath $path) 'xlsx written'
+        Assert-True ($sw.Elapsed.TotalSeconds -lt 30.0) ("too slow: {0:0.0}s" -f $sw.Elapsed.TotalSeconds)
+        $wb = Read-XlsxWorkbook $path
+        Assert-Equal 2 $wb.sheets.Count 'Index + big'
+        $sh = $wb.sheets[1]
+        $keyHeader = @($sh.cells | Where-Object { $_.c -eq 4 -and $_.v -eq 'キー' })[0].r
+        $withTop = @($sh.cells | Where-Object { $_.c -eq 1 -and $_.r -gt ($keyHeader + 1) -and $null -ne $_.bd -and $null -ne $_.bd[1] })
+        Assert-Equal 2049 $withTop.Count 'all 2,049 detail node separators emitted without 2,000 truncation'
     }
     It 'クリップボード自動取り込み: Raw data と一覧を判定して保存し、同じ内容は二重に保存しない' {
         $stash = Join-Path $outDir 'watch-json'
@@ -1357,13 +1651,13 @@ try {
         Assert-Equal 1 $saved.Count 'one trace list'
         Assert-Equal 2 @($log | Where-Object { $_ -like '*保存済みです*' }).Count 'duplicates reported'
         # 保存した一覧はそのまま 3_FormatTraceList で読める
-        $out = Join-Path $outDir 'watch-list.json'
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $listDir -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } | Out-Null
+        $out = Join-Path $outDir 'watch-list.xlsx'
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $listDir -OutputPath $out -NoOpen | Out-Null
         Assert-Equal 0 $LASTEXITCODE
-        $orig = Join-Path $outDir 'watch-orig.json'
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Root 'samples\sample_tracelist_tab.txt') -OutputPath $orig -ExcelFactory { New-Object XRayMock.Application } | Out-Null
-        $a = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0].cells | Where-Object { $_.c -ne 13 } | ForEach-Object { '{0},{1}={2}' -f $_.r, $_.c, $_.v }
-        $b = ([IO.File]::ReadAllText($orig) | ConvertFrom-Json).sheets[0].cells | Where-Object { $_.c -ne 13 } | ForEach-Object { '{0},{1}={2}' -f $_.r, $_.c, $_.v }
+        $orig = Join-Path $outDir 'watch-orig.xlsx'
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Root 'samples\sample_tracelist_tab.txt') -OutputPath $orig -NoOpen | Out-Null
+        $a = (Read-XlsxWorkbook $out).sheets[0].cells | Where-Object { $_.c -ne 13 } | ForEach-Object { '{0},{1}={2}' -f $_.r, $_.c, $_.v }
+        $b = (Read-XlsxWorkbook $orig).sheets[0].cells | Where-Object { $_.c -ne 13 } | ForEach-Object { '{0},{1}={2}' -f $_.r, $_.c, $_.v }
         Assert-Equal ($b -join ';') ($a -join ';') 'same rows as the original text (except source column)'
     }
     It 'ドラッグ＆ドロップ: 位置引数のファイル・フォルダを変換し、.txt の Raw data も読み、同じ内容は 1 回だけ変換する' {
@@ -1373,38 +1667,38 @@ try {
         Copy-Item -LiteralPath (Join-Root 'samples\sample_trace_ok_object_doc.json') -Destination (Join-Path $dd 'notepad.txt')
         $single = Join-Path $outDir 'single.json'
         Copy-Item -LiteralPath (Join-Root 'samples\sample_trace_java_db_synthetic.json') -Destination $single
-        $out = Join-Path $outDir 'dropped.json'
-        $log = & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') $dd $single -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } 6>&1 | ForEach-Object { "$_" }
+        $out = Join-Path $outDir 'dropped.xlsx'
+        $log = & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') $dd $single -OutputPath $out -NoOpen 6>&1 | ForEach-Object { "$_" }
         Assert-Equal 0 $LASTEXITCODE
-        $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
+        $j = Read-XlsxWorkbook $out
         Assert-Equal 4 $j.sheets.Count 'index + a + notepad + single'
         Assert-True (@($log | Where-Object { $_ -like '*スキップ*copy of a.json*' }).Count -eq 1) 'identical file skipped'
     }
     It 'ドラッグ＆ドロップ: 一覧の複数ファイルを位置引数で受け取る / Raw data を一覧として渡すと案内する' {
-        $out = Join-Path $outDir 'list-dd.json'
-        & (Join-Root 'scripts\Format-TraceList.ps1') (Join-Root 'samples\sample_tracelist_tab.txt') (Join-Root 'samples\sample_tracelist_multiline.txt') -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } | Out-Null
-        $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
+        $out = Join-Path $outDir 'list-dd.xlsx'
+        & (Join-Root 'scripts\Format-TraceList.ps1') (Join-Root 'samples\sample_tracelist_tab.txt') (Join-Root 'samples\sample_tracelist_multiline.txt') -OutputPath $out -NoOpen | Out-Null
+        $j = Read-XlsxWorkbook $out
         $sources = @($j.sheets[0].cells | Where-Object { $_.r -gt 1 -and $_.c -eq 13 } | ForEach-Object { $_.v } | Select-Object -Unique)
         Assert-Equal 2 $sources.Count 'rows from both files'
         $rawList = Join-Path $outDir 'raw-as-list.txt'
         Copy-Item -LiteralPath (Join-Root 'samples\sample_trace_ok_object_doc.json') -Destination $rawList
-        $log = & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $rawList -OutputPath (Join-Path $outDir 'raw-as-list.json') -ExcelFactory { New-Object XRayMock.Application } -WarningAction SilentlyContinue 6>&1 | ForEach-Object { "$_" }
+        $log = & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $rawList -OutputPath (Join-Path $outDir 'raw-as-list.xlsx') -NoOpen -WarningAction SilentlyContinue 6>&1 | ForEach-Object { "$_" }
         Assert-Equal 2 $LASTEXITCODE
         Assert-True (@($log | Where-Object { $_ -like '*2_ConvertJsonToExcel.bat*' }).Count -ge 1) 'guidance for Raw data'
     }
     It '見出しなし一覧の「エラー率」はステータスにしない' {
         $txt = Join-Path $outDir 'error-rate.txt'
-        $out = Join-Path $outDir 'error-rate.json'
+        $out = Join-Path $outDir 'error-rate.xlsx'
         [IO.File]::WriteAllLines($txt, @("1-67571503-00112233445566778899aab9`tエラー率`tError`t200`t10 ms`tGET`thttps://example.com/a"))
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $txt -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } | Out-Null
-        $cells = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0].cells
-        Assert-Equal 'Error' ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 3 }).v 'real status kept'
-        Assert-True (($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 12 }).v -match 'エラー率') 'metric text kept in other'
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $txt -OutputPath $out -NoOpen | Out-Null
+        $sh = (Read-XlsxWorkbook $out).sheets[0]
+        Assert-Equal 'Error' (Get-XlsxCell $sh 2 3).v 'real status kept'
+        Assert-True ((Get-XlsxCell $sh 2 12).v -match 'エラー率') 'metric text kept in other'
     }
     It 'トレース一覧のテキストを Raw data として渡すと、JSON の解析エラーではなく 3_FormatTraceList.bat を案内する' {
         $dir = (New-Item -ItemType Directory -Path (Join-Path $outDir 'list-as-raw')).FullName
         Copy-Item -LiteralPath (Join-Root 'samples\sample_tracelist_tab.txt') -Destination $dir
-        $log = & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $dir -OutputPath (Join-Path $outDir 'list-as-raw.json') -ExcelFactory { New-Object XRayMock.Application } 6>&1 | ForEach-Object { "$_" }
+        $log = & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $dir -OutputPath (Join-Path $outDir 'list-as-raw.xlsx') -NoOpen 6>&1 | ForEach-Object { "$_" }
         Assert-Equal 2 $LASTEXITCODE 'nothing to convert'
         Assert-True (@($log | Where-Object { $_ -like '*トレース一覧のようです*3_FormatTraceList.bat*' }).Count -eq 1) 'guidance for a trace list'
     }
@@ -1412,29 +1706,29 @@ try {
         $tool = (New-Item -ItemType Directory -Path (Join-Path $outDir 'clipboard-only')).FullName
         Copy-Item -LiteralPath (Join-Root 'scripts') -Destination $tool -Recurse
         $convert = Join-Path $tool 'scripts\ConvertTo-XRayExcel.ps1'
-        $out = Join-Path $tool 'report.json'
+        $out = Join-Path $tool 'report.xlsx'
         $clip = 'Raw data [JSON] ' + [IO.File]::ReadAllText((Join-Root 'samples\sample_trace_fault.json')) + ' Copied!'
         function Get-Clipboard { param([switch]$Raw) $clip }
-        & $convert -Clipboard -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } *>&1 | Out-Null
+        & $convert -Clipboard -OutputPath $out -NoOpen *>&1 | Out-Null
         Assert-Equal 0 $LASTEXITCODE
-        $report = [IO.File]::ReadAllText($out) | ConvertFrom-Json
+        $report = Read-XlsxWorkbook $out
         Assert-Equal 2 $report.sheets.Count
         Assert-Equal '3a1b2c3d4e5f60718293a4b5' $report.sheets[1].name
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $tool 'input'))) 'no saved clipboard'
-        $bad = Join-Path $tool 'bad.json'
+        $bad = Join-Path $tool 'bad.xlsx'
         $message = ''
-        try { & $convert -Clipboard -Path $tool -OutputPath $bad -ExcelFactory { throw 'unexpected Excel' } }
+        try { & $convert -Clipboard -Path $tool -OutputPath $bad -NoOpen }
         catch { $message = $_.Exception.Message }
         Assert-True ($message -like '*同時に指定できません*') 'ambiguous input rejected'
         foreach ($clip in @('Raw data [JSON] [{"id":"broken","start_time":1}', 'unrelated text', '')) {
-            & $convert -Clipboard -OutputPath $bad -ExcelFactory { throw 'should not start Excel' } *>&1 | Out-Null
+            & $convert -Clipboard -OutputPath $bad -NoOpen *>&1 | Out-Null
             Assert-Equal 2 $LASTEXITCODE
             Assert-True (-not (Test-Path -LiteralPath $bad)) 'no partial workbook'
         }
         $clip = '{"Traces":[{"Id":"a","Segments":[{"Document":{"id":"s"}}]},{"Id":"b","Segments":[]}]}'
-        & $convert -Clipboard -OutputPath $bad -ExcelFactory { New-Object XRayMock.Application } *>&1 | Out-Null
+        & $convert -Clipboard -OutputPath $bad -NoOpen *>&1 | Out-Null
         Assert-Equal 3 $LASTEXITCODE
-        Assert-Equal 2 ([IO.File]::ReadAllText($bad) | ConvertFrom-Json).sheets.Count
+        Assert-Equal 2 (Read-XlsxWorkbook $bad).sheets.Count
     }
     It 'CSV をクリップボードから直接または保存経由で取り込み、引用符付き URL と数値列を保持する' {
         $id = '1-67571503-00112233445566778899aabe'
@@ -1443,18 +1737,18 @@ try {
         & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -Once -OutputDir (Join-Path $outDir 'csv-raw') -TraceListDir $listDir -ClipboardProvider { $clip }
         Assert-Equal 0 $LASTEXITCODE 'clipboard save'
         foreach ($mode in @('file', 'clipboard')) {
-            $out = Join-Path $outDir "$mode-from-clipboard.json"
+            $out = Join-Path $outDir "$mode-from-clipboard.xlsx"
             if ($mode -eq 'file') {
-                & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $listDir -OutputPath $out -ExcelFactory { New-Object XRayMock.Application }
+                & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $listDir -OutputPath $out -NoOpen
             } else {
                 function Get-Clipboard { param([switch]$Raw) $clip }
-                & (Join-Root 'scripts\Format-TraceList.ps1') -Clipboard -OutputPath $out -ExcelFactory { New-Object XRayMock.Application }
+                & (Join-Root 'scripts\Format-TraceList.ps1') -Clipboard -OutputPath $out -NoOpen
             }
             Assert-Equal 0 $LASTEXITCODE "${mode}: CSV converted"
-            $cells = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0].cells
-            Assert-Equal 'https://example.test/a,b' ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 7 }).v 'quoted URL'
-            Assert-Equal 12 ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 9 }).v 'response time'
-            Assert-Equal 50 ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 10 }).v 'duration'
+            $sh = (Read-XlsxWorkbook $out).sheets[0]
+            Assert-Equal 'https://example.test/a,b' (Get-XlsxCell $sh 2 7).v 'quoted URL'
+            Assert-Equal 12 (Get-XlsxCell $sh 2 9).v 'response time'
+            Assert-Equal 50 (Get-XlsxCell $sh 2 10).v 'duration'
         }
     }
     It 'TSV のクリップボード保存で最終行の末尾の空欄を保持する' {
@@ -1465,24 +1759,24 @@ try {
         Assert-Equal 0 $LASTEXITCODE
         $saved = Get-ChildItem -LiteralPath $listDir -File
         Assert-Equal $clip ([IO.File]::ReadAllText($saved.FullName)) 'trailing empty TSV field'
-        $out = Join-Path $outDir 'tsv-clip.json'
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $listDir -OutputPath $out -ExcelFactory { New-Object XRayMock.Application }
+        $out = Join-Path $outDir 'tsv-clip.xlsx'
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $listDir -OutputPath $out -NoOpen
         Assert-Equal 0 $LASTEXITCODE
-        $cells = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0].cells
-        Assert-Equal 15 ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 9 }).v
-        Assert-True ($null -eq ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 10 }).v) 'duration missing'
+        $sh = (Read-XlsxWorkbook $out).sheets[0]
+        Assert-Equal 15 (Get-XlsxCell $sh 2 9).v
+        Assert-True ($null -eq (Get-XlsxCell $sh 2 10)) 'duration missing'
     }
     It '明示指定した入力の一部がない場合も正常分を出力し、部分失敗を返す' {
         $missing = Join-Path $outDir 'missing.txt'
         $raw = Join-Root 'samples\sample_trace_fault.json'
         $list = Join-Root 'samples\sample_tracelist_tab.txt'
-        $detailsOut = Join-Path $outDir 'missing-detail.json'
-        & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -Path @($missing, $raw) -OutputPath $detailsOut -ExcelFactory { New-Object XRayMock.Application }
+        $detailsOut = Join-Path $outDir 'missing-detail.xlsx'
+        & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -Path @($missing, $raw) -OutputPath $detailsOut -NoOpen
         Assert-Equal 3 $LASTEXITCODE 'raw partial exit'
         Assert-True (Test-Path -LiteralPath $detailsOut) 'raw partial workbook'
         foreach ($bad in @($missing, $raw)) {
-            $listOut = Join-Path $outDir ('mixed-' + [IO.Path]::GetFileName($bad) + '.json')
-            & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath @($list, $bad) -OutputPath $listOut -ExcelFactory { New-Object XRayMock.Application }
+            $listOut = Join-Path $outDir ('mixed-' + [IO.Path]::GetFileName($bad) + '.xlsx')
+            & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath @($list, $bad) -OutputPath $listOut -NoOpen
             Assert-Equal 3 $LASTEXITCODE 'list partial exit'
             Assert-True (Test-Path -LiteralPath $listOut) 'list partial workbook'
         }
@@ -1491,9 +1785,9 @@ try {
         $dir = (New-Item -ItemType Directory -Path (Join-Path $outDir 'idnames')).FullName
         Copy-Item -LiteralPath (Join-Root 'samples\sample_trace_fault.json') -Destination (Join-Path $dir '1-675714fb-3a1b2c3d4e5f60718293a4b5.json')
         Copy-Item -LiteralPath (Join-Root 'samples\sample_trace_ok_object_doc.json') -Destination (Join-Path $dir '1-675714fb-3a1b2c3d4e5f60718293a4b5_0a1b2c3d.json')
-        $out = Join-Path $outDir 'idnames.json'
-        & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $dir -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } *>&1 | Out-Null
-        $j = [IO.File]::ReadAllText($out) | ConvertFrom-Json
+        $out = Join-Path $outDir 'idnames.xlsx'
+        & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $dir -OutputPath $out -NoOpen *>&1 | Out-Null
+        $j = Read-XlsxWorkbook $out
         Assert-Equal 'Index,3a1b2c3d4e5f60718293a4b5,3a1b2c3d4e5f60718293a4b5_2' (@($j.sheets | ForEach-Object { $_.name }) -join ',')
         $links = @(Get-SheetLinks $j.sheets[0] | Sort-Object r, c)
         $sheetLinks = @($links | Where-Object { $_.sub -like "'3a1b2c3d4e5f60718293a4b5*!A1" })
@@ -1503,45 +1797,44 @@ try {
     }
     It '一覧の上やページの間にコピーされたタイトル行があっても、見出しの列名で読む' {
         $txt = Join-Path $outDir 'titled.txt'
-        $out = Join-Path $outDir 'titled.json'
+        $out = Join-Path $outDir 'titled.xlsx'
         # 見出しが無いと推測処理になり、先に出てくる時間 (この例では Duration) を応答時間と取り違える
         [IO.File]::WriteAllText($txt, ("トレース (1,000+)`r`nフィルタ: http.method = ""POST""`r`n" +
             "Trace ID`tDuration`tResponse time`tHTTP method`tURL address`r`n" +
             "1-67571503-00112233445566778899aab1`t2.5 s`t12 ms`tPOST`thttps://example.com/a`r`n" +
             "トレース (1,000+)`r`n" +
             "1-67571503-00112233445566778899aab2`t3 s`t15 ms`tPOST`thttps://example.com/a`r`n"), (New-Object Text.UTF8Encoding($false)))
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $txt -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } *>&1 | Out-Null
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $txt -OutputPath $out -NoOpen *>&1 | Out-Null
         Assert-Equal 0 $LASTEXITCODE 'title lines are not invalid rows'
-        $cells = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0].cells
-        Assert-Equal 12 ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 9 }).v 'response time by header'
-        Assert-Equal 2500 ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 10 }).v 'duration by header'
-        Assert-Equal 15 ($cells | Where-Object { $_.r -eq 3 -and $_.c -eq 9 }).v 'second page'
+        $sh = (Read-XlsxWorkbook $out).sheets[0]
+        Assert-Equal 12 (Get-XlsxCell $sh 2 9).v 'response time by header'
+        Assert-Equal 2500 (Get-XlsxCell $sh 2 10).v 'duration by header'
+        Assert-Equal 15 (Get-XlsxCell $sh 3 9).v 'second page'
     }
-    It '詳細属性のノードの区切り線は 400 ノードを超えても引く (複数範囲にまとめて COM 呼び出しを抑える)' {
-        $subs = New-Object System.Collections.Generic.List[object]
+    It '詳細属性のノードの区切り線は 400 ノードを超えても引く' {
+        $subs = [System.Collections.Generic.List[object]]::new()
         for ($i = 0; $i -lt 450; $i++) { $s = 1000.0 + $i * 0.001; $subs.Add(@{ id = "n$i"; name = "work$i"; start_time = $s; end_time = $s + 0.0005; annotations = @{ k = $i; tenant = 'acme' } }) }
         $m = Get-Model (New-Doc $subs 1.0)
-        $models = New-Object System.Collections.Generic.List[object]
+        $models = [System.Collections.Generic.List[object]]::new()
         $models.Add([pscustomobject]@{ SheetBase = 'groups'; Model = $m })
-        $xl = New-Object XRayMock.Application
-        [XRayMock.Application]::ResetCallCount()
-        [void](Export-XRayTraceWorkbook -Excel $xl -Models $models -OutputPath (Join-Path $outDir 'groups.json') -Buckets 40 *>&1)
-        $sheet = ([IO.File]::ReadAllText((Join-Path $outDir 'groups.json')) | ConvertFrom-Json).sheets[1]
+        $path = Join-Path $outDir 'groups.xlsx'
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $path -Buckets 40)
+        $sheet = (Read-XlsxWorkbook $path).sheets[1]
         $keyHeader = @($sheet.cells | Where-Object { $_.c -eq 4 -and $_.v -eq 'キー' })[0].r
         $groupRows = @($sheet.cells | Where-Object { $_.c -eq 1 -and $_.r -gt $keyHeader -and $null -ne $_.v } | ForEach-Object { $_.r } | Sort-Object)
         Assert-Equal 450 $groupRows.Count 'one group per node with attributes'
         $withTop = @($sheet.cells | Where-Object { $_.c -eq 1 -and $_.r -gt ($keyHeader + 1) -and $null -ne $_.bd -and $null -ne $_.bd[1] })
         Assert-Equal 449 $withTop.Count 'separator above every group except the first'
     }
-    It 'Excel が保存できない長さの出力パスは Excel を起動する前に分かりやすく拒否する' {
+    It 'Excel が保存できない長さの出力パスはブック生成を始める前に分かりやすく拒否する' {
         $long = Join-Path $outDir (('d' * 120) + '\' + ('e' * 100) + '.xlsx')
         $state = @{ Started = $false }
         $threw = $null
         try {
-            Write-XRayReportFile -OutputPath $long -ExcelFactory { $state.Started = $true; New-Object XRayMock.Application } -WriteWorkbook { param($xl, $savePath) }
+            Write-XRayReportFile -OutputPath $long -WriteWorkbook { param($savePath) $state.Started = $true }
         } catch { $threw = $_.Exception.Message }
         Assert-True ($threw -like '*パスが長すぎます*218*') ("message: $threw")
-        Assert-True (-not $state.Started) 'Excel not started'
+        Assert-True (-not $state.Started) 'writer not started'
     }
     It '元の出力パスが Excel の上限に達していても別名は上限内になる' {
         $path = Join-Path $outDir (('x' * (218 - (Join-Path $outDir '.xlsx').Length)) + '.xlsx')
@@ -1550,6 +1843,176 @@ try {
         Assert-True ($alternate.Length -le 218) 'alternate within Excel path limit'
         Assert-Equal $outDir (Split-Path -Parent $alternate)
         Assert-True ($alternate -match '_\d{6}_\d{3}\.xlsx$') 'retains timestamp and extension'
+    }
+
+    Write-Host '追加回帰テスト (詳細監査で修正した不具合)'
+    It 'JSON の \/Date(1234567890)\/ が PS 5.1 で DateTime に化けず文字列のまま保持される' {
+        $o = ConvertFrom-JsonText '{"a":"\/Date(1234567890)\/","b":"\\\/Date(1234567890)\/","c":"\\/Date(1234567890)/"}'
+        Assert-True ($o['a'] -is [string]) 'a is string'
+        Assert-Equal '/Date(1234567890)/' $o['a'] 'a value'
+        Assert-True ($o['b'] -is [string]) 'b is string'
+        Assert-Equal '\/Date(1234567890)/' $o['b'] 'b value'
+        Assert-True ($o['c'] -is [string]) 'c is string'
+        Assert-Equal '\/Date(1234567890)/' $o['c'] 'c value'
+    }
+    It 'UTF-32 LE / BE BOM 付きテキストを正しく復号する (UTF-16 LE BOM と誤認しない)' {
+        $s = '{"id":"日本語"}'
+        $b32le = [Text.UTF32Encoding]::new($false, $true).GetPreamble() + [Text.UTF32Encoding]::new($false, $true).GetBytes($s)
+        $b32be = [Text.UTF32Encoding]::new($true, $true).GetPreamble() + [Text.UTF32Encoding]::new($true, $true).GetBytes($s)
+        Assert-Equal $s (ConvertFrom-ToolTextBytes $b32le) 'UTF-32 LE'
+        Assert-Equal $s (ConvertFrom-ToolTextBytes $b32be) 'UTF-32 BE'
+    }
+    It '末尾改行を含む文字列が厳密な ID / リージョン / 真偽値 / シート名の判定をすり抜けない (\z)' {
+        $id = '1-675714fb-3a1b2c3d4e5f60718293a4b5'
+        Assert-True (-not $script:IdFullRx.IsMatch($id + "`n")) 'IdFullRx rejects trailing LF'
+        Assert-True (-not $script:RegionRx.IsMatch("ap-northeast-1`n")) 'RegionRx rejects trailing LF'
+        Assert-True (-not $script:AbbrevIdRx.IsMatch("...abcdef12`n")) 'AbbrevIdRx rejects trailing LF'
+        Assert-Equal ($id + "`n") (Get-XRaySheetBaseName ($id + "`n")) 'sheet base name rejects trailing LF'
+        Assert-Equal $null (Get-XRayConsoleTraceUrl 'ap-northeast-1' ($id + "`nx")) 'embedded newline in id rejected'
+        $threw = $false
+        try { [void](ConvertTo-ToolBool -Value ("true`nx") -Name 'Test') } catch { $threw = $true }
+        Assert-True $threw 'bool rejects embedded newline'
+    }
+    It 'BOM 付き・画面ラベル付き整形済み JSON・UnprocessedTraceIds を tracelist ではなく json と判定する' {
+        $bom = [string][char]0xFEFF
+        $prettyLabeled = $bom + "Raw data`r`n{`r`n  `"trace_id`":  `"1-67571503-00112233445566778899aabe`",`r`n  `"id`": `"a`"`r`n}"
+        Assert-Equal 'json' (Get-ClipboardContentKind $prettyLabeled) 'labeled pretty JSON'
+        $unproc = '{"UnprocessedTraceIds": ["1-67571503-00112233445566778899aabe"]}'
+        Assert-Equal 'json' (Get-ClipboardContentKind $unproc) 'UnprocessedTraceIds JSON'
+        $bracketUi = '[Copied] {"trace_id":"1-67571503-00112233445566778899aabe","id":"a"} [Copy]'
+        Assert-Equal 'json' (Get-ClipboardContentKind $bracketUi) 'UI bracket labels'
+        Assert-Equal '{"trace_id":"1-67571503-00112233445566778899aabe","id":"a"}' (Get-XRayClipboardJsonText $bracketUi) 'extracted cleanly'
+    }
+    It 'Traces が null の JSON と Segment.Id = 0 の不一致を正しく処理する' {
+        $onlyNullThrew = $false
+        try { [void](Get-TraceObjects (ConvertFrom-JsonText '{"Traces": null}')) } catch { $onlyNullThrew = $true }
+        Assert-True $onlyNullThrew 'only null Traces rejected cleanly instead of bogus null trace'
+        $nullTraces = Get-TraceObjects (ConvertFrom-JsonText '{"Traces": null, "UnprocessedTraceIds": ["1-a"]}')
+        Assert-Equal 1 $nullTraces.Count 'only UnprocessedTraceIds entry (no bogus null trace)'
+        Assert-Equal '1-a' $nullTraces[0].TraceId 'unprocessed trace id preserved'
+        $zeroId = Get-TraceObjects (ConvertFrom-JsonText '{"Id":"1-a","Segments":[{"Id":0,"Document":{"id":"other","start_time":1,"end_time":2}}]}')
+        Assert-True ($zeroId[0].Error -like '*不一致*') ("Segment.Id=0 mismatch detected: " + $zeroId[0].Error)
+    }
+    It '空の http.response.status を 0 にせず欠測とし、OpenTelemetry SQL と AWS リソース情報を抽出する' {
+        $m = Get-Model (New-Doc @(
+            @{ id = 'h1'; name = 'api'; namespace = 'remote'; start_time = 1000.1; end_time = 1000.2; http = @{ response = @{ status = '' } } },
+            @{ id = 'h2'; name = 'api2'; namespace = 'remote'; start_time = 1000.2; end_time = 1000.3; http = @{ response = @{ status = '201' } } },
+            @{ id = 'otel'; name = 'pg'; namespace = 'remote'; start_time = 1000.3; end_time = 1000.4; metadata = @{ default = @{ 'db.statement' = 'SELECT * FROM orders' } } },
+            @{ id = 's3'; name = 'S3'; namespace = 'aws'; start_time = 1000.4; end_time = 1000.5; aws = @{ operation = 'GetObject'; bucket_name = 'my-bucket'; key = 'a/b.json' } },
+            @{ id = 'sns'; name = 'SNS'; namespace = 'aws'; start_time = 1000.5; end_time = 1000.6; aws = @{ operation = 'Publish'; topic_arn = 'arn:aws:sns:ap-northeast-1:111122223333:alerts' } },
+            @{ id = 'wc'; name = 'err'; start_time = 1000.6; end_time = 1000.7; fault = $true; cause = '   ' }
+        ))
+        Assert-Equal $null (Get-Node $m 'h1').HttpStatus 'empty status is null, not 0'
+        Assert-Equal 201 (Get-Node $m 'h2').HttpStatus 'string 201 parsed as int'
+        Assert-Equal 'SELECT * FROM orders' (Get-Node $m 'otel').Resource 'OTel db.statement'
+        Assert-Equal 'GetObject (my-bucket/a/b.json)' (Get-Node $m 's3').Resource 'S3 bucket+key'
+        Assert-Equal 'Publish (arn:aws:sns:ap-northeast-1:111122223333:alerts)' (Get-Node $m 'sns').Resource 'SNS topic_arn'
+        $errRows = @(Get-NodeErrorRows (Get-Node $m 'wc') (Get-XRayExceptionIndex $m.Nodes))
+        Assert-Equal '' $errRows[0].Message 'whitespace cause does not produce cause='
+    }
+    It '親の区間外にある時刻逆転した子サブセグメントでも親の自己時間を算出不可としてマークする' {
+        $m = Get-Model '{"id":"p","name":"app","start_time":10.0,"end_time":20.0,"subsegments":[{"id":"c","name":"bad","start_time":25.0,"end_time":15.0}]}'
+        $p = Get-Node $m 'p'
+        Assert-True $p.SelfIncomplete 'inverted out-of-range child marks parent SelfIncomplete'
+        Assert-Equal $null $p.SelfMs 'parent self time is null'
+        # 極端な大きな所要時間でも decimal オーバーフローを起こさない
+        $hugeNode = [pscustomobject]@{ Doc = @{ start_time = '0'; end_time = '79228162514264337593543950335' }; DurationMs = 7.9228162514264338e+31 }
+        Assert-True (Test-XRaySlowBorrow $hugeNode 7.9228162514264338e+31) 'huge ms safely evaluated as slow without overflow'
+    }
+    It '時刻のないトレースで全体行の開始[ms]を空欄にし、所要 0ms の目盛りヘッダは 0ms を重複させない' {
+        $hdr = Get-XRayTimelineHeader 0 40
+        $labels = @($hdr[8..47] | Where-Object { $null -ne $_ })
+        Assert-Equal 1 $labels.Count 'only bucket 0 labeled when TotalMs=0'
+        Assert-Equal '0ms' $labels[0] 'first bucket label'
+        $m = Get-Model '{"Id":"1-notime","Segments":[{"Document":{"id":"a","name":"svc"}}]}'
+        $wb = New-XlsxWorkbook; $ws = Add-XlsxWorksheet -Workbook $wb -Name 'notime'
+        [void](Write-TraceSheet $wb $ws $m 10 (Get-XRayTheme))
+        $path = Join-Path $outDir 'notime.xlsx'
+        Save-XlsxWorkbook -Workbook $wb -Path $path
+        $sh = (Read-XlsxWorkbook $path).sheets[0]
+        $overallRow = @($sh.cells | Where-Object { $_.c -eq 2 -and $_.v -eq '全体' })[0].r
+        Assert-True ($null -eq (Get-XlsxCell $sh $overallRow 6)) 'overall start is empty when TraceStart is null'
+    }
+    It '一覧の AWS コンソール空欄ダッシュ (-, --, –, —)・TSV 生引用符・新見出し・日本語ステータス・タイムスタンプ先頭表記を正しく解析する' {
+        $tsv = Join-Path $outDir 'console-real.tsv'
+        $enDash = [string][char]0x2013
+        $emDash = [string][char]0x2014
+        [IO.File]::WriteAllLines($tsv, @(
+            "Trace ID`tStatus`tStart time`tStatus code`tResponse time (ms)`tDuration (ms)`tMethod`tURLアドレス`tクライアント IP アドレス",
+            "1-67571503-00112233445566778899aa01`tスロットリング`t2025-12-09 20:50:35 (1.5 min ago)`t-`t-`t--`t-`t$enDash`t$emDash",
+            "1-67571503-00112233445566778899aa02`t保留中`t2025-12-09 20:50:36 (1.4 min ago)`t200`t12.5`t25`tGET`thttps://example.com/?q=`"foo`" bar`t198.51.100.1",
+            "1-67571503-00112233445566778899aa03`t部分的`t2025-12-09 20:50:37 (1.3 min ago)`t200`t20`t30`t`tKeys`t-"
+        ))
+        $out = Join-Path $outDir 'console-real.xlsx'
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $tsv -OutputPath $out -NoOpen | Out-Null
+        Assert-Equal 0 $LASTEXITCODE 'dashes and unquoted TSV quotes are valid'
+        $wb = Read-XlsxWorkbook $out
+        $s1 = $wb.sheets[0]; $s2 = $wb.sheets[1]
+        Assert-Equal 'スロットリング' (Get-XlsxCell $s1 2 3).v 'ja throttle status'
+        Assert-Equal '2025-12-09 20:50:35' (Get-XlsxCell $s1 2 4).v 'timestamp-first extracted'
+        Assert-Equal '1.5 min ago' (Get-XlsxCell $s1 2 5).v 'age extracted from timestamp-first'
+        Assert-True ($null -eq (Get-XlsxCell $s1 2 8)) 'dash HTTP code is null'
+        Assert-True ($null -eq (Get-XlsxCell $s1 2 9)) 'dash response time is null'
+        Assert-True ($null -eq (Get-XlsxCell $s1 2 10)) 'double-dash duration is null'
+        Assert-Equal '' (Get-XlsxCell $s1 2 6).v 'dash method is empty'
+        Assert-Equal '' (Get-XlsxCell $s1 2 7).v 'en-dash URL is empty'
+        Assert-Equal '' (Get-XlsxCell $s1 2 11).v 'em-dash IP is empty'
+        Assert-Equal 'https://example.com/?q="foo" bar' (Get-XlsxCell $s1 3 7).v 'unquoted quotes in TSV preserved'
+        Assert-Equal 12.5 (Get-XlsxCell $s1 3 9).v 'Response time (ms) header recognized'
+        Assert-Equal 25 (Get-XlsxCell $s1 3 10).v 'Duration (ms) header recognized'
+        # 集計シート: ダッシュだけの行は (URLなし) に集計され、"- -" にならず、Throttle がカウントされ、URL="Keys" も壊れない
+        $summaryKeys = @($s2.cells | Where-Object { $_.r -gt 1 -and $_.c -eq 1 } | ForEach-Object { $_.v })
+        Assert-True ($summaryKeys -contains '(URLなし)') 'dash-only URL grouped as (URLなし)'
+        Assert-True ($summaryKeys -contains 'Keys') 'literal URL named Keys handled safely'
+        $noUrlRow = @($s2.cells | Where-Object { $_.c -eq 1 -and $_.v -eq '(URLなし)' })[0].r
+        Assert-Equal 1 (Get-XlsxCell $s2 $noUrlRow 5).v 'ja throttle counted in Throttle column'
+    }
+    It 'URL に {id} を含むトレース一覧を Raw data として渡しても 3_FormatTraceList.bat を案内し、角括弧付きパスや重複指定も安全に処理する' {
+        $brDir = (New-Item -ItemType Directory -Path (Join-Path $outDir 'dir[1]') -Force).FullName
+        $listBrace = Join-Path $brDir 'list_brace.txt'
+        [IO.File]::WriteAllLines($listBrace, @(
+            "Trace ID`tStatus`tHTTP method`tURL",
+            "1-67571503-00112233445566778899aab1`tOK`tGET`thttps://example.com/users/{id}"
+        ))
+        $log = & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -Path $listBrace -OutputPath (Join-Path $outDir 'brace.xlsx') -NoOpen 6>&1 | ForEach-Object { "$_" }
+        Assert-Equal 2 $LASTEXITCODE
+        Assert-True (@($log | Where-Object { $_ -like '*トレース一覧のようです*3_FormatTraceList.bat*' }).Count -eq 1) 'trace list with {id} redirected properly'
+        # 角括弧を含むファイル名 + 同一パスの重複指定
+        $rawBr = Join-Path $brDir 'trace[01].json'
+        Copy-Item -LiteralPath (Join-Root 'samples\sample_trace_fault.json') -Destination $rawBr
+        $outBr = Join-Path $outDir 'bracket-dedup.xlsx'
+        & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -Path @($rawBr, $rawBr) -OutputPath $outBr -NoOpen | Out-Null
+        Assert-Equal 0 $LASTEXITCODE
+        Assert-Equal 2 (Read-XlsxWorkbook $outBr).sheets.Count 'bracket path read and duplicate path deduplicated'
+    }
+    It '復元先の Excel がロック中でも分かりやすい日本語エラーを返す' {
+        $locked = Join-Path $outDir 'locked-restore.xlsx'
+        [IO.File]::WriteAllText($locked, 'different content')
+        $h = [IO.File]::Open($locked, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        try {
+            $err = ''
+            try { & (Join-Root 'scripts\Restore-XlsxFromBase64.ps1') -InputPath (Join-Root 'XRay_Guide.xlsx.base64.txt') -OutputPath $locked -Force }
+            catch { $err = $_.Exception.Message }
+            Assert-True ($err -like '*Excel で開いている場合は閉じてください*') ("friendly lock message: $err")
+        } finally { $h.Dispose() }
+    }
+    It 'Build-GuideWorkbook.ps1 が Excel 互換のテーブル名でガイドブックを生成でき、配布ファイルと一致する' {
+        $guideOut = Join-Path $outDir 'guide-rebuilt.xlsx'
+        & (Join-Root 'scripts\Build-GuideWorkbook.ps1') -OutputPath $guideOut | Out-Null
+        Assert-Equal 0 $LASTEXITCODE
+        $wb = Read-XlsxWorkbook $guideOut
+        Assert-Equal '使い方,フィルタ式,調査の観点,出力シートの見方' (@($wb.sheets | ForEach-Object { $_.name }) -join ',') 'guide sheet names'
+        Assert-Equal 'GuideUsage' $wb.sheets[0].tables[0].name 'valid table name (not A1 cell ref)'
+        Assert-Equal 'GuideFilter' $wb.sheets[1].tables[0].name 'filter table name'
+        Assert-Equal 'GuideView' $wb.sheets[2].tables[0].name 'view table name'
+        Assert-Equal 'GuideOutput' $wb.sheets[3].tables[0].name 'output table name'
+        $eShip = Read-XlsxEntries (Join-Root 'XRay_Guide.xlsx')
+        $eRebuilt = Read-XlsxEntries $guideOut
+        Assert-Equal $eShip.Count $eRebuilt.Count 'guide entry count matches shipped XRay_Guide.xlsx'
+        foreach ($k in $eShip.Keys) {
+            Assert-True $eRebuilt.ContainsKey($k) ("missing guide entry: $k")
+            Assert-Equal $eShip[$k] $eRebuilt[$k] ("guide XML matches shipped: $k")
+        }
     }
 } finally {
     Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue

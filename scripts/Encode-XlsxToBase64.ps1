@@ -14,11 +14,17 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+function Resolve-LocalPath {
+    param([string]$Path)
+    if ([IO.Path]::IsPathRooted($Path) -and $Path -notmatch '^[A-Za-z]:[^\\/]') { return [IO.Path]::GetFullPath($Path) }
+    if ([IO.Path]::IsPathRooted($Path)) { return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path) }
+    return [IO.Path]::GetFullPath([IO.Path]::Combine($ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath, $Path))
+}
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $InputPath) { $InputPath = Join-Path $root 'XRay_Guide.xlsx' }
-$InputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InputPath)
+$InputPath = Resolve-LocalPath $InputPath
 if (-not $OutputPath) { $OutputPath = $InputPath + '.base64.txt' }
-$OutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
+$OutputPath = Resolve-LocalPath $OutputPath
 if ([string]::Equals($InputPath, $OutputPath, [StringComparison]::OrdinalIgnoreCase)) { throw '入力と出力に同じパスは指定できません。' }
 if (-not $Force -and (Test-Path -LiteralPath $OutputPath)) { throw '既存出力を上書きする場合は -Force を指定してください。' }
 if (-not (Test-Path -LiteralPath $InputPath -PathType Leaf)) { throw "入力ファイルがありません: $InputPath" }

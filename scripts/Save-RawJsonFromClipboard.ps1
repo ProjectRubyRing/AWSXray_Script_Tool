@@ -8,8 +8,9 @@
     - 同じ内容は二重に保存しない (コピーし直しや Enter の押し直しで重複しない)。
     - Enter で現在のクリップボードを取り込み直す。q で終了。
   -Manual: 従来どおり Enter を押したときだけ取り込む。-Once: 1 回だけ取り込んで終了。
-  自動取り込み中は、保存したときと取り込めなかったとき (JSON が途中で切れている等) に Windows の通知音を鳴らし、
-  ウィンドウのタイトルに件数を表示する (ブラウザを見たまま結果が分かるように)。音は config.psd1 の ClipboardSound または -NoSound で止める。
+  自動取り込み中は、保存したとき、同じ内容が保存済みのとき、取り込めなかったとき (JSON が途中で切れている等) に
+  それぞれ違う Windows の通知音を鳴らし、ウィンドウのタイトルに件数を表示する (ブラウザを見たまま結果が分かるように)。
+  音は config.psd1 の ClipboardSound または -NoSound で止める。
   AWS への接続は行わない (クリップボードを読むだけ)。
 #>
 [CmdletBinding()]
@@ -94,6 +95,7 @@ function Save-RawJsonText {
 
     $bytes = [Text.Encoding]::UTF8.GetBytes($json)
     $same = Find-SameContentFile -Dir $OutputDir -Bytes $bytes -Filter '*.json'
+    if (-not $same) { $same = Find-SameContentFile -Dir $OutputDir -Bytes $bytes -Filter '*.txt' }
     if ($same) {
         Write-Host ("  保存済みです (同じ内容): {0}" -f $same) -ForegroundColor DarkGray
         return 'duplicate'
@@ -168,6 +170,7 @@ function Invoke-WatchSound {
     if (-not $script:SoundOn) { return }
     try {
         if ($Result -eq 'json' -or $Result -eq 'tracelist') { [System.Media.SystemSounds]::Asterisk.Play() }
+        elseif ($Result -eq 'duplicate') { [System.Media.SystemSounds]::Exclamation.Play() }
         elseif ($Result -eq 'invalid') { [System.Media.SystemSounds]::Hand.Play() }
     } catch { Write-Verbose $_.Exception.Message }
 }
@@ -218,7 +221,7 @@ try { $originalTitle = $Host.UI.RawUI.WindowTitle } catch { Write-Verbose $_.Exc
 Write-Host ''
 Write-Host '自動取り込み中: ブラウザで Raw data やトレース一覧をコピー(Ctrl+C)するだけで保存します。この画面に戻る必要はありません。' -ForegroundColor Cyan
 Write-Host '  Enter: 今のクリップボードを取り込み直す    q: 終了' -ForegroundColor Cyan
-if ($script:SoundOn) { Write-Host '  保存すると通知音が鳴り、取り込めなかったときは警告音が鳴ります (止める: config.psd1 の ClipboardSound = $false)' -ForegroundColor DarkGray }
+if ($script:SoundOn) { Write-Host '  保存すると通知音、保存済みの内容は別の音、取り込めなかったときは警告音が鳴ります (止める: config.psd1 の ClipboardSound = $false)' -ForegroundColor DarkGray }
 $last = $null        # 最後に処理したクリップボードの文字列
 $lastAt = [datetime]::MinValue
 $lastSeq = $null     # 最後に読んだクリップボードの更新番号

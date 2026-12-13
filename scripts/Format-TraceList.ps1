@@ -44,7 +44,8 @@ if (-not $ExcelFactory -and [IO.Path]::GetExtension($OutputPath) -ne '.xlsx') { 
 if (-not $Force -and (Test-Path -LiteralPath $OutputPath)) { throw "既存の出力を上書きしません。別名を指定するか -Force を使ってください: $OutputPath" }
 
 # トレース ID の判定 ($IdRegex / $EllipsisChars / Get-TraceIdKind) と Split-LineCells は XRayCommon.ps1 にある (クリップボード取り込みと共用)
-$StatusRegex = '^(OK|Error|Fault|Throttle|Throttled|Pending|Partial|正常|エラー|障害|エラー率|スロットル)$'
+# 「エラー率」はステータス値ではない (サービスマップの指標名)。見出しなしの行でステータス欄を先に埋めない。
+$StatusRegex = '^(OK|Error|Fault|Throttle|Throttled|Pending|Partial|正常|エラー|障害|スロットル)$'
 $TimestampRegex = '\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}(:\d{2})?(\.\d+)?'
 $AgeRegex = '^\d+(\.\d+)?\s*(sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days|秒|分|時間|日)(\s*ago|前)?$'
 $TimeRegex = '^(?:<\s*)?(\d{1,3}(?:,\d{3})*|\d+)(\.\d+)?\s*(ms|µs|μs|us|s|sec|secs|min|mins)$'

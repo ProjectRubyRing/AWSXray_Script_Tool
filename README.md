@@ -84,7 +84,7 @@ PowerShell からは `pwsh -NoProfile -File .\scripts\ConvertTo-XRayExcel.ps1 -C
 | トレース一覧の表（行を選択してコピー） | `input\tracelist\tracelist_<日時>.txt` |
 | それ以外（URL や文章など） | 保存しない（無視） |
 
-保存すると Windows の通知音が鳴り、取り込めなかったとき（Raw data のコピーが途中で切れている等）は警告音が鳴ります。ウィンドウのタイトル（タスクバー）にも保存件数が出るので、ブラウザを見たまま結果が分かります（音を止めるには `config.psd1` の `ClipboardSound` を `$false` にします）。
+保存すると Windows の通知音が鳴り、同じ内容が保存済みのときは別の音、取り込めなかったとき（Raw data のコピーが途中で切れている等）は警告音が鳴ります。ウィンドウのタイトル（タスクバー）にも保存件数が出るので、ブラウザを見たまま結果が分かります（音を止めるには `config.psd1` の `ClipboardSound` を `$false` にします）。
 同じ内容をもう一度コピーしても二重には保存しません（「保存済みです」と表示します）。保存中にエラーが起きた場合は、原因を解消してから Enter で再試行できます。`Enter` で今のクリップボードを取り込み直し、`q` で終了します。
 
 1. **X-Ray コンソールで絞り込む**  
@@ -136,7 +136,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\ConvertTo-XRay
 各トレースシートは次の 6 セクションです。上部のリンクでタイムライン・DB 接続・例外・詳細属性へ移動し、Index に戻れます。トレース ID が完全な形式のときは「コンソール」リンクで CloudWatch の該当トレースを開きます（リージョンは `config.psd1`）。上部 4 行と左端 2 列はスクロールしても表示されます。
 
 1. **サマリ**  
-   トレースID、開始時刻（ローカル / UTC）、所要時間（セグメントから算出・JSON の Duration）、ステータス（Fault / Throttle / Error / Pending / OK）、セグメント数/サブセグメント数、ルートの HTTP メソッド/URL/ステータス、関与サービス、**DB クエリ / DB プール借り受け / DB 初期接続の件数・合計・最大**、`LimitExceeded`。初期接続が 1 件以上あると紫の太字で表示します。同じ分類の入れ子（例: ラッパー DataSource の `getConnection` の内側の `HikariDataSource.getConnection`、`createPoolEntry` の内側の `Driver.connect`）は外側で 1 回と数え、内側の行には注記を付けます。
+   トレースID、開始時刻（ローカル / UTC）、所要時間（セグメントから算出・JSON の Duration）、ステータス（ノードのうち最も重い Fault / Throttle / Error / Pending / OK）、セグメント数/サブセグメント数、ルートの HTTP メソッド/URL/ステータス、関与サービス、**DB クエリ / DB プール借り受け / DB 初期接続の件数・合計・最大**、`LimitExceeded`。入口セグメントの結果がこのステータスと違うときだけ「入口セグメントのステータス」を追加します（コンソール一覧のバッジは入口側です）。初期接続が 1 件以上あると紫の太字で表示します。同じ分類の入れ子（例: ラッパー DataSource の `getConnection` の内側の `HikariDataSource.getConnection`、`createPoolEntry` の内側の `Driver.connect`）は外側で 1 回と数え、内側の行には注記を付けます。
 2. **処理時間の内訳（自己時間）**  
    分類ごとの件数・自己時間・割合・最大所要をバー付きで表示します。自己時間は「所要時間から子ノードの区間を除いた時間」です（並行処理があると合計が全体の所要を超えることがあります）。 重なる可能性がある子の時刻が不足する場合、親の自己時間は空欄です。割合は自己時間を算出できたノードの合計に対する割合です。分類内の全ノードで自己時間が欠測の場合、内訳と Index の該当時間は空欄です。
 3. **DB 接続イベント（プール借り受け・初期接続）**  
@@ -157,7 +157,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\ConvertTo-XRay
 | DB借り受け | 黄土 | 名前（または `code.function`）が `getConnection` / `borrowConnection` / `acquireConnection` などで、DB 関連属性・クラス名・親ノードなどの根拠がある |
 | DB初期接続 | 紫 | DB の文脈（`sql`・`db.*` 属性、借り受けの内側、名前に jdbc / datasource / pool / Driver など）での `connect` / `createConnection` / `newConnection` など |
 | 外部/AWS | 淡いグレー | namespace が `remote` / `aws`、HTTP の URL、AWS SDK の operation、API Gateway・Lambda サービスなどのセグメント |
-| 初期化 | 茶灰 | Lambda の `Initialization` など |
+| 初期化 | 茶灰 | 名前が `Initialization` / `Init` / `Restore` / `Cold Start` と完全一致するサブセグメント（Java の `init` や `restore` は対象外） |
 
 #### DB 接続の表示（プール借り受け・初期接続）について
 
@@ -215,7 +215,7 @@ X-Ray コンソールのトレース一覧画面を表ごとコピーしたテ�
     # 作成したブックを Excel で自動的に開く ($true / $false)
     OpenOutput = $true
 
-    # 1_SaveRawJsonFromClipboard: 保存したときに通知音、取り込めなかったときに警告音を鳴らす ($true / $false)
+    # 1_SaveRawJsonFromClipboard: 保存したときに通知音、保存済みのときは別の音、取り込めなかったときに警告音を鳴らす ($true / $false)
     ClipboardSound = $true
 }
 ```

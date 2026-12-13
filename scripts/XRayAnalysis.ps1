@@ -28,8 +28,11 @@ function Get-XRayCategoryDef {
 $script:XRayNamePrefix = '^(?:#+\s*)?(?:[\w$<>]+(?:\.|#|::|\s+))*'
 $script:XRayConnectRegex = $script:XRayNamePrefix + '(?:connect|reconnect|forceConnect|initialConnect|createConnection|newConnection|openConnection|establishConnection|createPhysicalConnection|getPhysicalConnection|createManagedConnection|createPoolEntry|addConnection)(?:\([^)]*\))?$'
 $script:XRayBorrowRegex = $script:XRayNamePrefix + '(?:getConnection|borrowConnection|borrowObject|acquireConnection|getPooledConnection|reserveConnection|checkoutConnection|getManagedConnection|allocateConnection)(?:\([^)]*\))?$'
-$script:XRayDbContextRegex = '(?i)jdbc|sql|datasource|data\s*source|(?:^|[^a-z])db(?:[^a-z]|$)|database|pool|hikari|c3p0|dbcp|ironjacamar|jca|managedconnection(?:factory)?|connectionmanager|rds|aurora|postgres|pgjdbc|mysql|mariadb|oracle|driver'
+# pool / jca は英数字の区切りでのみ見る。ObjectPool、JCache、commons.pool2 の部分文字列では DB とみなさない。
+# ConnectionPool / JDBC pool のように接続プールと分かる語は対象に残す。
+$script:XRayDbContextRegex = '(?i)jdbc|sql|datasource|data\s*source|(?:^|[^a-z])db(?:[^a-z]|$)|database|(?:connection|jdbc|sql|db)\s*pool|(?:^|[^a-z0-9])pool(?:[^a-z0-9]|$)|hikari|c3p0|dbcp|ironjacamar|(?:^|[^a-z0-9])jca(?:[^a-z0-9]|$)|managedconnection(?:factory)?|connectionmanager|rds|aurora|postgres|pgjdbc|mysql|mariadb|oracle|driver'
 $script:XRayNonDbContextRegex = '(?i)http|jetty|netty|grpc|webdriver|chromedriver|thread\s*pool'
+# 大文字小文字は区別する。Java の init / restore メソッドを Lambda の初期化と取り違えない。
 $script:XRayInitRegex = '^(?:Initialization|Init|Restore|Cold\s*Start)$'
 $script:XRayManagedOriginRegex = '^AWS::(?:ApiGateway|CloudFront|Lambda$|ElasticLoadBalancing|AppSync|StepFunctions|SNS|SQS|EventBridge|AppRunner::Service$)'
 
@@ -40,7 +43,7 @@ $script:XRayConnectRx = [regex]::new($script:XRayConnectRegex, $script:XRayRxIgn
 $script:XRayBorrowRx = [regex]::new($script:XRayBorrowRegex, $script:XRayRxIgnoreCase)
 $script:XRayDbContextRx = [regex]::new($script:XRayDbContextRegex, $script:XRayRxIgnoreCase)
 $script:XRayNonDbContextRx = [regex]::new($script:XRayNonDbContextRegex, $script:XRayRxIgnoreCase)
-$script:XRayInitRx = [regex]::new($script:XRayInitRegex, $script:XRayRxIgnoreCase)
+$script:XRayInitRx = [regex]::new($script:XRayInitRegex, [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
 $script:XRayManagedOriginRx = [regex]::new($script:XRayManagedOriginRegex)
 # 分類で参照する属性キー (db.* / code.*)。X-Ray の annotation キーはドットを使えない (OpenTelemetry の "db.system" は "db_system")
 $script:XRayAttrKeyRx = [regex]::new('^(?:db|code)[._]', $script:XRayRxIgnoreCase)
@@ -112,8 +115,12 @@ function Get-XRayNodeCategory {
     # 性能: Get-Val (関数呼び出し) ではなく辞書を直接引く (存在しないキーは $null)
     $sql = $doc['sql']
     $hasSql = ($sql -is [System.Collections.IDictionary]) -and $sql.psbase.Count -gt 0
-    $hasStatement = ($hasSql -and ($sql['sanitized_query'] -or $sql['preparation'])) -or $attr.ContainsKey('db.statement') -or $attr.ContainsKey('db.operation') -or $attr.ContainsKey('db.query.text')
-    $hasDbAttr = $hasStatement -or $hasSql -or $attr.ContainsKey('db.system') -or $attr.ContainsKey('db.system.name')
+    $sqlText = ''
+    if ($hasSql) { $sqlText = [string]$sql['sanitized_query'] }
+    # X-Ray の sql 属性 (本文または preparation) と、文そのもの (db.statement / db.query.text) はクエリ。
+    # db.operation だけの getConnection は借り受けのままにする (操作名が SELECT とは限らない)。
+    $hasQueryText = $sqlText.Trim().Length -gt 0 -or ($hasSql -and $sql['preparation']) -or $attr.ContainsKey('db.statement') -or $attr.ContainsKey('db.query.text')
+    $hasDbAttr = $hasQueryText -or $hasSql -or $attr.ContainsKey('db.system') -or $attr.ContainsKey('db.system.name') -or $attr.ContainsKey('db.operation')
     $ns = [string]$doc['namespace']
     $aws = $doc['aws']; if ($aws -isnot [System.Collections.IDictionary]) { $aws = $null }
     $httpRequest = $doc['http']
@@ -157,7 +164,7 @@ function Get-XRayNodeCategory {
         }
     }
 
-    if ($inDbContext -and -not $hasStatement) {
+    if ($inDbContext -and -not $hasQueryText) {
         # inDbContext は sql / db.* / 親の DB 分類 / JDBC らしい名前が無いと真にならない。namespace=aws だけでは借り受けにしない。
         foreach ($c in $cands) { if ($script:XRayConnectRx.IsMatch($c)) { return 'DbConnect' } }
         foreach ($c in $cands) { if ($script:XRayBorrowRx.IsMatch($c)) { return 'DbBorrow' } }
@@ -238,9 +245,9 @@ function Test-XRaySlowBorrow {
         $style = [Globalization.NumberStyles]::Float
         $inv = [Globalization.CultureInfo]::InvariantCulture
         $start = [decimal]0; $end = [decimal]0
-        if ([decimal]::TryParse([string]$Node.Doc['start_time'], $style, $inv, [ref]$start) -and
-            [decimal]::TryParse([string]$Node.Doc['end_time'], $style, $inv, [ref]$end)) {
-            return [double](($end - $start) * [decimal]1000) -ge $ThresholdMs
+        if ([decimal]::TryParse((ConvertTo-ScalarText $Node.Doc['start_time']), $style, $inv, [ref]$start) -and
+            [decimal]::TryParse((ConvertTo-ScalarText $Node.Doc['end_time']), $style, $inv, [ref]$end)) {
+            return (($end - $start) * [decimal]1000) -ge [decimal]$ThresholdMs
         }
     }
     return $Node.DurationMs -ge $ThresholdMs
@@ -328,9 +335,16 @@ function Invoke-XRayTraceAnalysis {
             # 呼び出し元自体が入れ子の内側なら、その一番外側を指す (注記の No. が内側のノードを指さないように。件数は従来どおり)
             $inferred = $n.Doc['inferred']
             if ($inferred -is [bool] -and $inferred -and $n.Parent -and $n.Parent.Category -eq $n.Category) {
+                $pi = $n.Parent.Row - 1
                 $o = $n.Parent
-                if ($null -ne $outer[$o.Row - 1]) { $o = $outer[$o.Row - 1] }
-                $outer[$i] = $o
+                if ($null -ne $outer[$pi]) { $o = $outer[$pi] }
+                # 呼び出し元と SQL / AWS 操作が明示的に違う推論セグメントは別操作にする
+                $different = $false
+                if ($n.Category -eq 'DbQuery' -and $sigs[$i]) {
+                    $oi = $o.Row - 1
+                    if (($sigs[$pi] -and $sigs[$pi] -cne $sigs[$i]) -or ($sigs[$oi] -and $sigs[$oi] -cne $sigs[$i])) { $different = $true }
+                }
+                if (-not $different) { $outer[$i] = $o }
             }
             continue
         }

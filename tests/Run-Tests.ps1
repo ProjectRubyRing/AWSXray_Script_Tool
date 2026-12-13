@@ -342,6 +342,31 @@ It 'Apache Commons DBCP の借り受けと Lambda サービスの初期化を識
     Assert-Equal 'Init' (Get-Node $m 'init').Category
     Assert-Equal 'DbBorrow' (Get-Node $m 'pool').Category
 }
+It 'Java の init / restore と ObjectPool・JCache を DB 借り受けや Lambda 初期化にしない' {
+    $m = Get-Model (New-Doc @(
+            @{ id = 'ji'; name = 'init'; start_time = 1000.1; end_time = 1000.2 },
+            @{ id = 'jr'; name = 'restore'; start_time = 1000.21; end_time = 1000.3 },
+            @{ id = 'lam'; name = 'Initialization'; start_time = 1000.31; end_time = 1000.4 },
+            @{ id = 'p'; name = 'org.apache.commons.pool2.impl.GenericObjectPool.borrowObject'; start_time = 1000.41; end_time = 1000.5 },
+            @{ id = 'j'; name = 'com.example.JCache.getConnection'; start_time = 1000.51; end_time = 1000.6 },
+            @{ id = 'c'; name = 'com.example.ConnectionPool.getConnection'; start_time = 1000.61; end_time = 1000.7 },
+            @{ id = 'o'; name = 'HikariDataSource.getConnection'; start_time = 1000.71; end_time = 1000.8; metadata = @{ default = @{ 'db.system' = 'postgresql'; 'db.operation' = 'getConnection' } } }
+        ))
+    Assert-Equal 'App' (Get-Node $m 'ji').Category 'java init'
+    Assert-Equal 'App' (Get-Node $m 'jr').Category 'java restore'
+    Assert-Equal 'Init' (Get-Node $m 'lam').Category 'lambda Initialization'
+    Assert-Equal 'App' (Get-Node $m 'p').Category 'generic object pool'
+    Assert-Equal 'App' (Get-Node $m 'j').Category 'jcache'
+    Assert-Equal 'DbBorrow' (Get-Node $m 'c').Category 'connection pool'
+    Assert-Equal 'DbBorrow' (Get-Node $m 'o').Category 'borrow with db.operation'
+    Assert-Equal 2 $m.Analysis.Stats['DbBorrow'].Events 'only the two real borrows'
+}
+It '推論セグメントでも SQL が違う場合は別操作として数える' {
+    $m = Get-Model '{"Segments":[{"Document":{"id":"app","start_time":0,"end_time":1,"subsegments":[{"id":"call","name":"db","namespace":"remote","start_time":0.1,"end_time":0.4,"sql":{"sanitized_query":"SELECT 1"}}]}},{"Document":{"id":"inf","parent_id":"call","inferred":true,"name":"db","start_time":0.1,"end_time":0.4,"sql":{"sanitized_query":"UPDATE t SET a = 1"}}}]}'
+    Assert-Equal 'DbQuery' (Get-Node $m 'inf').Category
+    Assert-Equal 2 $m.Analysis.Stats.DbQuery.Events
+    Assert-True ((Get-Node $m 'inf').Note -notlike '*外側*') 'different SQL is not nested'
+}
 It 'エポック秒で記録された借り受けをしきい値ちょうどと直前で区別する' {
     $m = Get-Model '{"id":"r","start_time":1765281100,"end_time":1765281101,"subsegments":[{"id":"at","name":"HikariDataSource.getConnection","start_time":1765281100,"end_time":1765281100.05},{"id":"before","name":"HikariDataSource.getConnection","start_time":1765281100,"end_time":1765281100.0499999}]}'
     Assert-True (Get-Node $m 'at').SlowBorrow '50ms'
@@ -759,6 +784,7 @@ try {
         Assert-Equal $theme.StatusFill['Pending'] $ws.Tab.ColorValue 'pending tab color'
         Assert-Equal $null $wb.Worksheets.Item('Index').Cells.Item(6, 5).Value2 'unknown total'
         Assert-Equal '算出不可' $ws.Cells.Item(9, 3).Value2 'duration not zero'
+        Assert-Equal 0 @($ws.Data.Values | Where-Object { $_.Value -eq '入口セグメントのステータス' }).Count 'same status is not repeated'
         Assert-True ($null -eq $wb.Worksheets.Item('Index').Cells.Item(6, 7).Value2) 'missing App self time in Index'
         $data = [IO.File]::ReadAllText((Join-Path $outDir 'pending.json')) | ConvertFrom-Json
         $detail = $data.sheets[1]
@@ -775,6 +801,19 @@ try {
         Assert-Equal 1 $indexLinks.Count 'index link to the trace sheet'
         Assert-Equal "'pending'!A1" $indexLinks[0].sub 'index link target'
         Assert-Equal 'pending' $indexLinks[0].text 'index link label'
+    }
+    It '配下だけが Fault のとき、入口セグメントのステータスを別に示す' {
+        $m = Get-Model (New-Doc @(@{ id = 'down'; name = 'pay'; namespace = 'remote'; start_time = 1000.2; end_time = 1000.4; fault = $true; http = @{ response = @{ status = 500 } } }))
+        Assert-Equal 'OK' (Get-Node $m 'seg0').Status 'root stays OK'
+        Assert-Equal 'Fault' (Get-OverallStatus $m.Nodes) 'worst node'
+        $xl = New-Object XRayMock.Application
+        $wb = $xl.Workbooks.Add()
+        $ws = $wb.Worksheets.Item(1)
+        [void](Write-TraceSheet $wb $ws $m 10 (Get-XRayTheme))
+        $label = @($ws.Data.GetEnumerator() | Where-Object { $_.Value.Value -eq '入口セグメントのステータス' })
+        Assert-Equal 1 $label.Count 'root status row'
+        Assert-Equal 'OK' $ws.Cell(([long]$label[0].Key -shr 20), 3).Value 'root value'
+        Assert-Equal (Get-XRayTheme).Faint $ws.Cell(([long]$label[0].Key -shr 20), 3).FontColor 'OK is not painted as a fault'
     }
     It '長い詳細属性キーがあっても自己[ms]列(H列)が極端に広がらない' {
         $m = Get-Model (New-Doc @(@{ id = 's1'; name = 'svc'; start_time = 1000.1; end_time = 1000.2; metadata = @{ default = @{ ('very_long_metadata_key_' + ('x' * 60)) = 'val' } } }))
@@ -1352,6 +1391,15 @@ try {
         $log = & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $rawList -OutputPath (Join-Path $outDir 'raw-as-list.json') -ExcelFactory { New-Object XRayMock.Application } -WarningAction SilentlyContinue 6>&1 | ForEach-Object { "$_" }
         Assert-Equal 2 $LASTEXITCODE
         Assert-True (@($log | Where-Object { $_ -like '*2_ConvertJsonToExcel.bat*' }).Count -ge 1) 'guidance for Raw data'
+    }
+    It '見出しなし一覧の「エラー率」はステータスにしない' {
+        $txt = Join-Path $outDir 'error-rate.txt'
+        $out = Join-Path $outDir 'error-rate.json'
+        [IO.File]::WriteAllLines($txt, @("1-67571503-00112233445566778899aab9`tエラー率`tError`t200`t10 ms`tGET`thttps://example.com/a"))
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $txt -OutputPath $out -ExcelFactory { New-Object XRayMock.Application } | Out-Null
+        $cells = ([IO.File]::ReadAllText($out) | ConvertFrom-Json).sheets[0].cells
+        Assert-Equal 'Error' ($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 3 }).v 'real status kept'
+        Assert-True (($cells | Where-Object { $_.r -eq 2 -and $_.c -eq 12 }).v -match 'エラー率') 'metric text kept in other'
     }
     It 'トレース一覧のテキストを Raw data として渡すと、JSON の解析エラーではなく 3_FormatTraceList.bat を案内する' {
         $dir = (New-Item -ItemType Directory -Path (Join-Path $outDir 'list-as-raw')).FullName

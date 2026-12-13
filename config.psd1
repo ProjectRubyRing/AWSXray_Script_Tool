@@ -17,6 +17,7 @@
     OpenOutput = $true
 
     # 1_SaveRawJsonFromClipboard: play the Windows notification sound when a copy is saved,
-    # and the warning sound when it cannot be saved (e.g. the Raw data was copied only partly) ($true / $false)
+    # another sound when that same content is already saved, and the warning sound when it
+    # cannot be saved (e.g. the Raw data was copied only partly) ($true / $false)
     ClipboardSound = $true
 }

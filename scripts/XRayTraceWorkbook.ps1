@@ -378,6 +378,12 @@ function Write-TraceSheet {
     $summary.Add(@($null, '所要時間 (JSON の Duration)', $jsonDur))
     $statusRowOffset = $summary.Count
     $summary.Add(@($null, 'ステータス', $overall))
+    # 一覧のバッジは入口セグメントの結果。配下の Fault があると上のステータス (最も重いノード) と食い違う。
+    $rootStatusOffset = -1
+    if ($null -ne $rootNode -and $rootNode.Status -ne $overall) {
+        $rootStatusOffset = $summary.Count
+        $summary.Add(@($null, '入口セグメントのステータス', $rootNode.Status))
+    }
     if ($an.SelfMissing -gt 0) { $summary.Add(@($null, '自己時間の集計範囲', ('時間範囲が不明な {0} ノードを除外' -f $an.SelfMissing))) }
     $summary.Add(@($null, 'セグメント / サブセグメント', "$segCount / $subCount"))
     $summary.Add(@($null, 'Fault / Error / Throttle (ノード数)', "$faults / $errors / $throttles"))
@@ -403,6 +409,17 @@ function Write-TraceSheet {
     if ($overall -ne 'OK' -and $T.StatusFill.ContainsKey($overall)) {
         $statusCell.Interior.Color = $T.StatusFill[$overall]; $statusCell.Font.Color = $T.White
         $statusCell.HorizontalAlignment = -4108
+    }
+    if ($rootStatusOffset -ge 0) {
+        $rootCell = Get-XRayCell $Ws ($row + $rootStatusOffset) 3
+        $rootCell.Font.Bold = $true
+        $rootCell.HorizontalAlignment = -4108
+        if ($rootNode.Status -ne 'OK' -and $T.StatusFill.ContainsKey($rootNode.Status)) {
+            $rootCell.Interior.Color = $T.StatusFill[$rootNode.Status]
+            $rootCell.Font.Color = $T.White
+        } else {
+            $rootCell.Font.Color = $T.Faint
+        }
     }
     if ($st['DbConnect'].Events -gt 0) {
         $d = Get-XRayCategoryDef 'DbConnect'

@@ -23,7 +23,9 @@ param(
     [switch]$NoSound,
     # テスト用: クリップボードの代わりに文字列を返すスクリプトブロックと、自動取り込みの最大ポーリング回数 (通常は指定しない)
     [scriptblock]$ClipboardProvider,
-    [int]$MaxPolls = 0
+    [int]$MaxPolls = 0,
+    # テスト用: ClipboardProvider と組み合わせ、クリップボードの更新番号の代わりに数値を返すスクリプトブロック (通常は指定しない)
+    [scriptblock]$SequenceProvider
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,18 +40,31 @@ $TraceListDir = Resolve-ToolPath $TraceListDir
 if (-not (Test-Path -LiteralPath $OutputDir)) { New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null }
 
 function Read-ClipboardText {
-    if ($ClipboardProvider) { return [string](& $ClipboardProvider) }
-    # 他のアプリがクリップボードを開いている瞬間は失敗するので、呼び出し側で次の機会に読み直す
+    # 戻り値: クリップボードの文字列。自動取り込み (-Watch) で他のアプリ (書き込み中のブラウザ等) がクリップボードを
+    # 開いていて読めないときは $null を返し、呼び出し側が更新番号を進めずに次の機会に読み直す。
+    param([switch]$Watch)
+    if ($ClipboardProvider) {
+        $v = & $ClipboardProvider
+        if ($Watch -and $null -eq $v) { return $null }
+        return [string]$v
+    }
+    # Get-Clipboard は読めなかったときも空文字を返す (失敗と区別できない)。自動取り込みでは Win32 API で直接読む。
+    if ($Watch -and $script:XRayClipboardDirectRead) { return [XRayTool.ClipboardWatch]::TryReadText(3, 20) }
     return [string](Get-Clipboard -Raw)
 }
 
 function Find-SameContentFile {
     # フォルダ内に同じバイト列のファイルがあればそのパスを返す (サイズが同じファイルだけ比較する)
     param([string]$Dir, [byte[]]$Bytes, [string]$Filter)
+    # StructuralEqualityComparer は 1 バイトずつ比較するため数 MB で 0.5 秒以上かかり、その間は監視ループが止まる。
+    # Base64 文字列 (バイト列と 1 対 1) の序数比較で、同じ結果をまとめて比較する。
+    $key = $null
     foreach ($f in @(Get-ChildItem -LiteralPath $Dir -Filter $Filter -File -ErrorAction SilentlyContinue)) {
         if ($f.Length -ne $Bytes.Length) { continue }
         $other = [IO.File]::ReadAllBytes($f.FullName)
-        if ([Collections.StructuralComparisons]::StructuralEqualityComparer.Equals($other, $Bytes)) { return $f.FullName }
+        if ($other.Length -ne $Bytes.Length) { continue }
+        if ($null -eq $key) { $key = [Convert]::ToBase64String($Bytes) }
+        if ([string]::Equals($key, [Convert]::ToBase64String($other), [StringComparison]::Ordinal)) { return $f.FullName }
     }
     return $null
 }
@@ -210,12 +225,15 @@ if (-not $canWatch) {
 }
 
 $useSequence = $false
+$script:XRayClipboardDirectRead = $false
 if (-not $ClipboardProvider) {
     $useSequence = Initialize-XRayClipboardWatch
     $script:SoundOn = [bool]$cfg.ClipboardSound -and -not $NoSound
+} elseif ($SequenceProvider) {
+    $useSequence = $true
 }
 $quickEditMode = -1
-if ($useSequence) { try { $quickEditMode = [XRayTool.ClipboardWatch]::DisableQuickEdit() } catch { Write-Verbose $_.Exception.Message } }
+if ($useSequence -and -not $ClipboardProvider) { try { $quickEditMode = [XRayTool.ClipboardWatch]::DisableQuickEdit() } catch { Write-Verbose $_.Exception.Message } }
 $originalTitle = $null
 try { $originalTitle = $Host.UI.RawUI.WindowTitle } catch { Write-Verbose $_.Exception.Message }
 
@@ -244,13 +262,13 @@ try {
         $seq = $null
         $changed = $true
         if ($useSequence) {
-            $seq = [XRayTool.ClipboardWatch]::SequenceNumber()
+            $seq = if ($SequenceProvider) { [uint32](& $SequenceProvider) } else { [XRayTool.ClipboardWatch]::SequenceNumber() }
             if (-not $force) { $changed = $seq -ne $lastSeq }
         }
         if ($changed) {
             $text = $null
-            # 他のアプリがクリップボードを開いている瞬間は失敗する。番号は更新せず、次の機会に読み直す
-            try { $text = Read-ClipboardText } catch { Write-Verbose $_.Exception.Message }
+            # 他のアプリ (書き込み中のブラウザ等) がクリップボードを開いている瞬間は読めない ($null)。番号は更新せず、次の機会に読み直す
+            try { $text = Read-ClipboardText -Watch } catch { Write-Verbose $_.Exception.Message }
             if ($null -ne $text) {
                 if ($null -ne $seq) { $lastSeq = $seq }
                 # 内容が同じでも、更新番号が変わった (コピーし直した) ときは取り込み直す (判定は Test-XRayClipboardImport)

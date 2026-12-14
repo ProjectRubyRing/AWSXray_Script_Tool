@@ -357,6 +357,7 @@ function Get-ClipboardContentKind {
 # Windows API を C# 経由で使う。C# をコンパイルできない環境では使わず、従来の方法 (内容を読んで比べる) で動く。
 #  - GetClipboardSequenceNumber: クリップボードが変わるたびに増える番号。番号が変わったときだけ内容を読む
 #    (数 MB の Raw data を 0.5 秒ごとに読み直さない。同じ内容をコピーし直したことも分かる)。
+#  - TryReadText: 自動取り込みでは Get-Clipboard ではなく Win32 API で CF_UNICODETEXT だけを読む (理由は C# のコメント)。
 #  - 簡易編集モードの無効化: 従来のコンソールでは、ウィンドウ内をクリックすると選択モードになって画面への出力が止まり、
 #    その間は取り込みも止まる (気付かずにコピーした Raw data を取りこぼす)。取り込み中だけ無効にし、終了時に戻す。
 $script:XRayClipboardWatchSource = @'
@@ -368,7 +369,50 @@ namespace XRayTool {
         [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int handle);
         [DllImport("kernel32.dll")] static extern bool GetConsoleMode(IntPtr handle, out uint mode);
         [DllImport("kernel32.dll")] static extern bool SetConsoleMode(IntPtr handle, uint mode);
+        [DllImport("user32.dll", SetLastError = true)] static extern bool OpenClipboard(IntPtr owner);
+        [DllImport("user32.dll")] static extern bool CloseClipboard();
+        [DllImport("user32.dll")] static extern IntPtr GetClipboardData(uint format);
+        [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr mem);
+        [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr mem);
+        [DllImport("kernel32.dll")] static extern UIntPtr GlobalSize(IntPtr mem);
+        const uint CF_UNICODETEXT = 13;
         public static uint SequenceNumber() { return GetClipboardSequenceNumber(); }
+        // クリップボードのテキストを読む (自動取り込み用)。Get-Clipboard (Windows PowerShell 5.1 では WinForms/OLE) を使わない:
+        //  - OLE の初期化をしない (メッセージを処理しない監視ループのスレッドに OLE の隠しウィンドウを作らない)
+        //  - ブラウザが書き込み中でクリップボードを開けないときは、空文字ではなく null を返す
+        //    (Get-Clipboard は空文字を返すため、更新番号だけ進んでコピーを取りこぼしていた)
+        //  - クリップボードを開いている時間を、テキストを 1 回コピーするだけに抑える。待つのは attempts x delayMs まで
+        // 戻り値: テキスト (テキストが無いときは "")、開けなかったときは null
+        public static string TryReadText(int attempts, int delayMs) {
+            if (attempts < 1) attempts = 1;
+            if (delayMs < 0) delayMs = 0;
+            for (int i = 0; i < attempts; i++) {
+                if (i > 0) System.Threading.Thread.Sleep(delayMs);
+                if (!OpenClipboard(IntPtr.Zero)) continue;
+                try {
+                    IntPtr h = GetClipboardData(CF_UNICODETEXT);
+                    if (h == IntPtr.Zero) return "";
+                    IntPtr p = GlobalLock(h);
+                    if (p == IntPtr.Zero) return "";
+                    try { return CopyText(p, (long)GlobalSize(h).ToUInt64()); }
+                    finally { GlobalUnlock(h); }
+                } finally {
+                    CloseClipboard();
+                }
+            }
+            return null;
+        }
+        // UTF-16 のメモリから最初の NUL まで (NUL が無ければ確保サイズまで) を文字列にする。確保サイズを超えて読まない。
+        public static string CopyText(IntPtr p, long bytes) {
+            if (p == IntPtr.Zero || bytes < 2) return "";
+            long maxChars = bytes / 2;
+            if (maxChars > int.MaxValue) maxChars = int.MaxValue;
+            char[] buf = new char[(int)maxChars];
+            Marshal.Copy(p, buf, 0, buf.Length);
+            int len = Array.IndexOf(buf, '\0');
+            if (len < 0) len = buf.Length;
+            return new string(buf, 0, len);
+        }
         // 戻り値: 変更前のモード (変更しなかったときは -1)
         public static long DisableQuickEdit() {
             IntPtr h = GetStdHandle(-10);
@@ -403,6 +447,8 @@ function Initialize-XRayClipboardWatch {
     try {
         if (-not ('XRayTool.ClipboardWatch' -as [type])) { Add-Type -TypeDefinition $script:XRayClipboardWatchSource -ErrorAction Stop }
         [void][XRayTool.ClipboardWatch]::SequenceNumber()
+        # 同じセッションに古い定義 (TryReadText が無い) が読み込み済みのときは Get-Clipboard で読む
+        $script:XRayClipboardDirectRead = $null -ne [XRayTool.ClipboardWatch].GetMethod('TryReadText')
         return $true
     } catch {
         Write-Verbose ('クリップボードの更新番号を使えません (内容を比べて変化を調べます): {0}' -f $_.Exception.Message)

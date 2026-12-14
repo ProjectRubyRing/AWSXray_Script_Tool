@@ -1597,12 +1597,54 @@ try {
         $out = Join-Path $outDir 'force-guide.xlsx'
         [IO.File]::WriteAllText($base64, 'old')
         [IO.File]::WriteAllText($out, 'old')
-        if ($env:OS -eq 'Windows_NT') { $before = (Get-Acl -LiteralPath $out).Sddl }
+        if ($env:OS -eq 'Windows_NT') {
+            $before = (Get-Acl -LiteralPath $out).Sddl
+            $beforeBase64 = (Get-Acl -LiteralPath $base64).Sddl
+        }
         & (Join-Root 'scripts\Encode-XlsxToBase64.ps1') -OutputPath $base64 -Force *>&1 | Out-Null
         & (Join-Root 'scripts\Restore-XlsxFromBase64.ps1') -InputPath $base64 -OutputPath $out -Force *>&1 | Out-Null
         Assert-Equal (Get-FileHash -LiteralPath (Join-Root 'XRay_Guide.xlsx')).Hash (Get-FileHash -LiteralPath $out).Hash
-        if ($env:OS -eq 'Windows_NT') { Assert-Equal $before (Get-Acl -LiteralPath $out).Sddl }
+        if ($env:OS -eq 'Windows_NT') {
+            Assert-Equal $before (Get-Acl -LiteralPath $out).Sddl 'restored XLSX descriptor'
+            Assert-Equal $beforeBase64 (Get-Acl -LiteralPath $base64).Sddl 'encoded Base64 descriptor'
+        }
         Assert-Equal 0 @(Get-ChildItem $outDir -Filter 'force-guide.xlsx.*.bak').Count
+    }
+    It 'Windows の同一保護 ACL は置換後も継承なしのまま保持する' {
+        if ($env:OS -ne 'Windows_NT') { return }
+        $target = Join-Path $outDir 'protected-target.txt'
+        $stage = Join-Path $outDir 'protected-stage.txt'
+        [IO.File]::WriteAllText($target, 'old')
+        [IO.File]::WriteAllText($stage, 'new')
+        foreach ($path in @($target, $stage)) {
+            $acl = Get-Acl -LiteralPath $path
+            $acl.SetAccessRuleProtection($true, $true)
+            Set-Acl -LiteralPath $path -AclObject $acl
+        }
+        $before = Get-Acl -LiteralPath $target
+        Assert-True $before.AreAccessRulesProtected 'fixture has protected ACL'
+        & (Join-Root 'scripts\Replace-XRayFile.ps1') -TempPath $stage -OutputPath $target
+        Assert-Equal 'new' ([IO.File]::ReadAllText($target))
+        Assert-Equal $before.Sddl (Get-Acl -LiteralPath $target).Sddl 'protected descriptor'
+        Assert-True (-not [IO.File]::Exists($stage)) 'temporary file consumed'
+    }
+    It 'Windows のロック中の置換失敗で既存ファイルを保持する' {
+        if ($env:OS -ne 'Windows_NT') { return }
+        $target = Join-Path $outDir 'locked-target.txt'
+        $stage = Join-Path $outDir 'locked-stage.txt'
+        [IO.File]::WriteAllText($target, 'old')
+        [IO.File]::WriteAllText($stage, 'new')
+        $before = (Get-Acl -LiteralPath $target).Sddl
+        $lock = [IO.File]::Open($target, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        $failed = $false
+        try {
+            try { & (Join-Root 'scripts\Replace-XRayFile.ps1') -TempPath $stage -OutputPath $target }
+            catch { $failed = $true }
+        } finally { $lock.Dispose() }
+        Assert-True $failed 'locked replacement rejected'
+        Assert-Equal 'old' ([IO.File]::ReadAllText($target))
+        Assert-Equal 'new' ([IO.File]::ReadAllText($stage))
+        Assert-Equal $before (Get-Acl -LiteralPath $target).Sddl 'locked descriptor'
     }
     It '新規復元・同一内容の再実行・破損データ拒否・相対パスでの往復を検証する' {
         $restore = Join-Root 'scripts\Restore-XlsxFromBase64.ps1'

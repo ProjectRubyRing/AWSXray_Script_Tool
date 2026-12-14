@@ -936,6 +936,37 @@ It 'クリップボード監視の Windows API (更新番号) を使える' {
     Assert-True (Initialize-XRayClipboardWatch) 'C# helper compiled'
     Assert-True ([XRayTool.ClipboardWatch]::SequenceNumber() -is [uint32]) 'sequence number'
 }
+It 'クリップボード監視: Win32 で読んだテキストを最初の NUL まで、確保サイズを超えずに文字列にする' {
+    if (-not ('XRayTool.ClipboardWatch' -as [type])) { Add-Type -TypeDefinition $script:XRayClipboardWatchSource -ErrorAction Stop }
+    $t = [XRayTool.ClipboardWatch]
+    Assert-True ($null -ne $t.GetMethod('TryReadText')) 'TryReadText exists'
+    $enc = [Text.Encoding]::Unicode
+    $nul = [string][char]0
+    foreach ($case in @(
+            @{ Bytes = $enc.GetBytes('{"a":1}' + $nul + 'garbage'); Expected = '{"a":1}'; What = 'stops at NUL' },
+            @{ Bytes = $enc.GetBytes('日本語 JSON'); Expected = '日本語 JSON'; What = 'no NUL: bounded by size' },
+            @{ Bytes = [byte[]]@(0x41, 0x00, 0x42); Expected = 'A'; What = 'odd size ignores last byte' },
+            @{ Bytes = [byte[]]@(0x41); Expected = ''; What = 'smaller than one char' },
+            @{ Bytes = $enc.GetBytes($nul + 'abc'); Expected = ''; What = 'leading NUL' })) {
+        $mem = [Runtime.InteropServices.Marshal]::AllocHGlobal([Math]::Max(1, $case.Bytes.Length))
+        try {
+            if ($case.Bytes.Length -gt 0) { [Runtime.InteropServices.Marshal]::Copy($case.Bytes, 0, $mem, $case.Bytes.Length) }
+            Assert-Equal $case.Expected ($t::CopyText($mem, $case.Bytes.Length)) $case.What
+        } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($mem) }
+    }
+    Assert-Equal '' ($t::CopyText([IntPtr]::Zero, 100)) 'null pointer'
+    # 数 MB の Raw data も 1 回のコピーで読む
+    $big = $enc.GetBytes(('x' * (3 * 1024 * 1024)) + $nul)
+    $mem = [Runtime.InteropServices.Marshal]::AllocHGlobal($big.Length)
+    try {
+        [Runtime.InteropServices.Marshal]::Copy($big, 0, $mem, $big.Length)
+        Assert-Equal (3 * 1024 * 1024) ($t::CopyText($mem, $big.Length)).Length 'large text'
+    } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($mem) }
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        $r = $t::TryReadText(1, 0)
+        Assert-True ($null -eq $r -or $r -is [string]) 'real clipboard read returns text or null'
+    }
+}
 It 'クリップボードの内容を Raw data / トレース一覧 / その他 に判定する' {
     Assert-Equal 'json' (Get-ClipboardContentKind '  {"Id":"1-a","Segments":[]}')
     Assert-Equal 'json' (Get-ClipboardContentKind 'Raw data [JSON] [{"id":"a"}] Copied!')
@@ -1659,6 +1690,48 @@ try {
         $a = (Read-XlsxWorkbook $out).sheets[0].cells | Where-Object { $_.c -ne 13 } | ForEach-Object { '{0},{1}={2}' -f $_.r, $_.c, $_.v }
         $b = (Read-XlsxWorkbook $orig).sheets[0].cells | Where-Object { $_.c -ne 13 } | ForEach-Object { '{0},{1}={2}' -f $_.r, $_.c, $_.v }
         Assert-Equal ($b -join ';') ($a -join ';') 'same rows as the original text (except source column)'
+    }
+    It 'クリップボード自動取り込み: ブラウザの書き込み中で読めなかったコピーを、更新番号を進めずに読み直して保存する' {
+        $stash = Join-Path $outDir 'watch-locked'
+        $raw = [IO.File]::ReadAllText((Join-Root 'samples\sample_trace_fault.json'))
+        # 1 回のコピーで更新番号は 7 のまま。最初の読み取りはクリップボードを開けない ($null)、次で読める。
+        $clip = @{ Reads = @($null, $raw); Pos = 0; SeqCalls = 0 }
+        $log = & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -OutputDir $stash -TraceListDir (Join-Path $outDir 'watch-locked-list') -PollMs 100 -MaxPolls 4 -ClipboardProvider {
+            $v = $clip.Reads[[math]::Min($clip.Pos, $clip.Reads.Count - 1)]; $clip.Pos++; $v
+        } -SequenceProvider { $clip.SeqCalls++; 7 } 6>&1 | ForEach-Object { "$_" }
+        Assert-Equal 0 $LASTEXITCODE
+        Assert-Equal 1 @(Get-ChildItem -LiteralPath $stash -Filter '*.json').Count 'copy saved after the lock was released'
+        Assert-Equal 2 $clip.Pos 'read twice (locked, then text), not again while the number is unchanged'
+        Assert-Equal 4 $clip.SeqCalls 'sequence checked on every poll'
+        Assert-Equal 0 @($log | Where-Object { $_ -like '*保存済みです*' }).Count 'no duplicate report'
+    }
+    It 'クリップボード自動取り込み: 更新番号が変わらなければ読まず、変わったときだけ読む' {
+        $stash = Join-Path $outDir 'watch-seq'
+        $raw = [IO.File]::ReadAllText((Join-Root 'samples\sample_trace_fault.json'))
+        $clip = @{ Seqs = @(1, 1, 1, 2, 2); SeqPos = 0; Reads = 0 }
+        & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -OutputDir $stash -TraceListDir (Join-Path $outDir 'watch-seq-list') -PollMs 100 -MaxPolls 5 -ClipboardProvider {
+            $clip.Reads++; $raw
+        } -SequenceProvider { $v = $clip.Seqs[[math]::Min($clip.SeqPos, $clip.Seqs.Count - 1)]; $clip.SeqPos++; $v } 6>&1 | Out-Null
+        Assert-Equal 0 $LASTEXITCODE
+        Assert-Equal 2 $clip.Reads 'read only when the number changed'
+        Assert-Equal 1 @(Get-ChildItem -LiteralPath $stash -Filter '*.json').Count 'same content saved once'
+    }
+    It 'クリップボード取り込み: 同じサイズで内容が違う既存ファイルを保存済みと誤判定しない' {
+        $stash = Join-Path $outDir 'same-size'
+        [void][IO.Directory]::CreateDirectory($stash)
+        $raw = [IO.File]::ReadAllText((Join-Root 'samples\sample_trace_fault.json'))
+        $json = Get-XRayClipboardJsonText $raw
+        $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+        $other = [byte[]]$bytes.Clone()
+        $other[$other.Length - 2] = [byte](($other[$other.Length - 2] + 1) % 128)
+        [IO.File]::WriteAllBytes((Join-Path $stash 'other.json'), $other)
+        & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -Once -OutputDir $stash -TraceListDir (Join-Path $outDir 'same-size-list') -ClipboardProvider { $raw } | Out-Null
+        Assert-Equal 0 $LASTEXITCODE
+        Assert-Equal 2 @(Get-ChildItem -LiteralPath $stash -Filter '*.json').Count 'saved as a new file'
+        $log = & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -Once -OutputDir $stash -TraceListDir (Join-Path $outDir 'same-size-list') -ClipboardProvider { $raw } 6>&1 | ForEach-Object { "$_" }
+        Assert-Equal 0 $LASTEXITCODE
+        Assert-Equal 1 @($log | Where-Object { $_ -like '*保存済みです*' }).Count 'identical bytes reported as saved'
+        Assert-Equal 2 @(Get-ChildItem -LiteralPath $stash -Filter '*.json').Count 'no third file'
     }
     It 'ドラッグ＆ドロップ: 位置引数のファイル・フォルダを変換し、.txt の Raw data も読み、同じ内容は 1 回だけ変換する' {
         $dd = (New-Item -ItemType Directory -Path (Join-Path $outDir 'drop dir 日本語') -Force).FullName

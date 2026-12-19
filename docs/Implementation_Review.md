@@ -2,6 +2,32 @@
 
 手元の入力ファイルを読む Windows 向けツールです。AWS コンソールの「トレース」一覧と詳細の「Raw data」を入力に使い、レポートのリンクを利用者がクリックしたときにブラウザーで対応する詳細を開きます。[AWS 公式のトレース表示手順](https://docs.aws.amazon.com/xray/latest/devguide/xray-console-traces.html)
 
+## 8 回目の変更（トレースマップの再現、基点 `487846a`）
+
+### 何を追加したか
+
+- トレース詳細シートの上部（5 行目の見出しの下）に、X-Ray コンソールの「トレースマップ」を Excel の図形（DrawingML）で再現した図を描く。図の行と左 2 列を枠固定し、サマリ以降の詳細だけがスクロールする。`config.psd1` の `TraceMap = $false` または `-NoTraceMap` で従来の表示（上部 4 行の固定）に戻せる。
+- 既存の OpenXML 生成エンジンには図形の機能がなかったため、`XRayXlsx.ps1` に図形（楕円・四角・文字）と矢印の追加、`xl/drawings/drawingN.xml` の書き出し、シートの `<drawing>` とリレーション・コンテンツ タイプの登録を追加した。テーブルと図形のリレーションは 1 つの `.rels` にまとめる。図形の XML は PowerShell だけで作るため、C# 高速パスと Pure PowerShell パスで同じ内容になる（テストで確認）。
+
+### 図の組み立て（コンソールとの対応）
+
+| コンソールのトレースマップ | この実装 |
+|---|---|
+| サービスのノード（名前 + 種類） | セグメントを `名前 + origin` でまとめる。孤立したサブセグメントの木はその根を 1 ノードにする。入口のセグメント（`parent_id` なし）の前に `Client` を置く。 |
+| 推論ノード（DynamoDB、SQL データベース、外部 HTTP など） | namespace が `aws` / `remote` のサブセグメント、SQL・DB クエリを呼び出し先ごとに 1 ノード（灰色の塗り）。種類は `AWS::DynamoDB::Table` / `AWS::SQS::Queue` / `Database::SQL` / `remote` など。下流のセグメントが記録されている呼び出しは推論ノードにせず、そのサービスへのエッジにする。呼び出しの中の入れ子（`connect` / `wait` など）は外側で 1 回。 |
+| エッジ | 呼び出し元のセグメント → 呼び出し先。回数と平均所要（呼び出し側サブセグメントの所要。無ければ呼び出し先セグメントの所要）。 |
+| 円の枠の色・中の数字 | 枠 = 最も重い状態（OK 緑・Error・Throttle・Fault はシートの状態色）、中 = 平均所要と回数。異常の内訳は種類の行に書く。 |
+| 含めないもの | DB のプール借り受け・物理接続、ローカルのサブセグメント、Lambda の初期化（コンソールも図には出さない）。 |
+
+- 配置: 深さ優先で循環（戻りエッジ）を見つけて除き、最長経路で左から右の層を決める。層の中は呼び出し元の位置の平均（重心）順に並べて交差を減らす。1 層 3 ノードまでは大きな円（直径 50 px・1 ノード 86 px）、4 ノード以上は小さな円（30 px・58 px）にして縦に 4 つまで、超える分は列を分ける。固定表示の高さは最大でおよそ 250 px + 見出し。
+- 位置はシート左上からのピクセルで計算し、保存時に列幅・行の高さからセル + オフセットへ換算する。円と文字枠は左上だけを固定し大きさを EMU で持つ（`oneCellAnchor`）ため、列幅の見積もりが実機と少し違っても円が楕円にならない。図は C 列から右に置き、固定した A〜B 列をまたがない（またぐと横スクロールで図形が分断される）。A〜B 列には凡例とノード数・呼び出し回数を書く。
+- 長い名前は「…」で省略し、全文は図形の代替テキスト（`descr`）に入れる。
+
+### 検証（8 回目）
+
+- 自動テスト: グラフ（合成サンプル・障害サンプル・循環・12 方向への分岐）と、生成した `.xlsx` の図形パーツ（リレーション、コンテンツ タイプ、円と矢印の数、矢じり、ラベル、OK の色、すべての図形が固定行の中かつ C 列以降にあること）、枠固定の行、`-NoTraceMap`、C#/PowerShell の図形 XML 一致を追加。Linux 上の PowerShell 7.4 で、追加分を含めて Windows 固有の 2 件（ファイル ロックとバックスラッシュのパス）以外はすべて成功。CI（Windows PowerShell 5.1 / PowerShell 7）は PR で確認する。
+- 表示: LibreOffice で生成ブックを PDF/PNG に変換し、サンプル 3 トレースと合成の分岐・循環トレースの図を目視で確認した。Microsoft Excel 実機での表示は未確認。
+
 ## 7 回目のレビュー（OpenXML 直接生成への刷新と全体監査）
 
 ### 方式の刷新：Excel COM 廃止 → OpenXML（`.xlsx`）直接生成（`scripts/XRayXlsx.ps1`）
@@ -102,6 +128,7 @@ Raw data の階層は埋め込みの親を優先し、独立ドキュメント�
 | 共通入力・モデル | `XRayCommon.ps1` | 設定、文字コード、JSON パーサー、X-Ray 応答の展開、セグメント ID 検査、階層組み立て、COM とファイル公開を担当。PowerShell 5.1 は JavaScriptSerializer、7 は通常 System.Text.Json を用いる。 |
 | 分類・時間計算 | `XRayAnalysis.ps1` | スパン名・属性と親の分類から App、DB クエリ、借り受け、物理接続、外部／AWS、初期化に分類。所要・自己時間、DB イベント、タイムライン集計を作る。 |
 | 詳細の Excel 化 | `XRayTraceWorkbook.ps1` | タイムライン、DB イベント、エラー、属性、Index を組み立てる。共通の `Write-Rows` がセル範囲にまとめて書き込む。 |
+| トレースマップ | `XRayTraceMap.ps1` | モデルのノードから、コンソールのトレースマップと同じ考え方でサービス間の呼び出しグラフを作り (`New-XRayTraceMapGraph`)、層と並び順を決め (`Set-XRayTraceMapLayers` / `Get-XRayTraceMapLayout`)、図形として詳細シートに描く (`Add-XRayTraceMapShapes`)。図形の XML は `XRayXlsx.ps1` の `Add-XlsxShape` / `Add-XlsxConnector` / `Get-XlsxDrawingXml`。 |
 | 既存ファイルの置換 | `Replace-XRayFile.ps1` | レポートの上書き、Base64 の上書き、ガイド復元に共通の置換処理。既存ガイドの復元時は `-Force` がなければ内容の異なる旧版を退避する。 |
 | 一覧 → 集計レポート | 2種類の `3_FormatTraceList*.bat` / `Format-TraceList.ps1` | ファイルまたはクリップボードを選択。見出し付き CSV／TSV は列名で読み、見出しなしは推定。完全 ID を重複排除し、URL・HTTP メソッドごとに集計する。省略 ID は手元の候補から一意に一致した場合だけリンクを付ける。 |
 | 配布ガイド | `Build-GuideWorkbook.ps1` / `Encode-XlsxToBase64.ps1` / `4_RestoreExcelFromBase64.bat` / `Restore-XlsxFromBase64.ps1` | ガイドを生成し、Base64 に変換または復元する。復元時には ZIP 構造と主要パーツを確認する。今回ガイド本体・生成元は変更していない。 |

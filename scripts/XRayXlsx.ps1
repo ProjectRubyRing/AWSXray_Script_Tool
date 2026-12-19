@@ -559,6 +559,202 @@ namespace XRayTool {
 }
 '@
 
+# ---------------------------------------------------------------- 図形 (DrawingML)
+# 位置はシート左上からのピクセル (96 dpi) で指定し、保存時に列幅・行の高さからセル + オフセットの位置へ換算する。
+# 円や文字枠は左上のセルだけに固定して大きさを EMU で持つ (oneCellAnchor)。列幅の見積もりが実際と少し違っても円が楕円にならない。
+$script:XlsxEmuPerPx = 9525
+$script:XlsxMaxDigitWidth = 7
+
+function Get-XlsxColumnPixels {
+    # 列幅 (文字数) → ピクセル。OOXML の列幅 (表示幅 + 0.71) を Excel と同じ式で換算する (標準の文字幅 7 px の見積もり)
+    param($Sheet, [int]$Col)
+    $mdw = $script:XlsxMaxDigitWidth
+    $w = 8.43
+    if ($Sheet.ColWidths.ContainsKey($Col)) { $w = [double]$Sheet.ColWidths[$Col] + 0.71 }
+    return [double][math]::Truncate(((256.0 * $w + [math]::Truncate(128.0 / $mdw)) / 256.0) * $mdw)
+}
+
+function Get-XlsxRowPixels {
+    param($Sheet, [int]$Row)
+    $pt = 15.0
+    if ($Sheet.RowHeights.ContainsKey($Row)) { $pt = [double]$Sheet.RowHeights[$Row] }
+    return $pt * 96.0 / 72.0
+}
+
+function New-XlsxAnchorGrid {
+    # 列の左端・行の上端のピクセル位置 (見積もり) を、MaxX / MaxY を超えるところまで前もって求める
+    param($Sheet, [double]$MaxX, [double]$MaxY)
+    $cols = [System.Collections.Generic.List[double]]::new(); $cols.Add(0.0)
+    $acc = 0.0; $c = 1
+    while ($acc -le $MaxX -and $c -le 16384) { $acc += Get-XlsxColumnPixels $Sheet $c; $cols.Add($acc); $c++ }
+    $rows = [System.Collections.Generic.List[double]]::new(); $rows.Add(0.0)
+    $acc = 0.0; $r = 1
+    while ($acc -le $MaxY -and $r -le 1048576) { $acc += Get-XlsxRowPixels $Sheet $r; $rows.Add($acc); $r++ }
+    return [pscustomobject]@{ Cols = $cols.ToArray(); Rows = $rows.ToArray() }
+}
+
+function Get-XlsxGridIndex {
+    # Edges (昇順の境界) のうち、Value を含む区間の番号 (0 始まり) を二分探索で求める
+    param([double[]]$Edges, [double]$Value)
+    $lo = 0; $hi = $Edges.Count - 2
+    if ($hi -lt 0) { return 0 }
+    if ($Value -ge $Edges[$hi + 1]) { return $hi }
+    while ($lo -lt $hi) {
+        $mid = [int][math]::Floor(($lo + $hi + 1) / 2)
+        if ($Edges[$mid] -le $Value) { $lo = $mid } else { $hi = $mid - 1 }
+    }
+    return $lo
+}
+
+function ConvertTo-XlsxAnchor {
+    # シート上のピクセル位置 → @(列 0 始まり, 列内オフセット EMU, 行 0 始まり, 行内オフセット EMU)
+    param($Sheet, [double]$X, [double]$Y, $Grid = $null)
+    if ($X -lt 0) { $X = 0 }
+    if ($Y -lt 0) { $Y = 0 }
+    if ($null -eq $Grid) { $Grid = New-XlsxAnchorGrid $Sheet $X $Y }
+    $ci = Get-XlsxGridIndex $Grid.Cols $X
+    $ri = Get-XlsxGridIndex $Grid.Rows $Y
+    $colOff = [long][math]::Round(($X - $Grid.Cols[$ci]) * $script:XlsxEmuPerPx)
+    $rowOff = [long][math]::Round(($Y - $Grid.Rows[$ri]) * $script:XlsxEmuPerPx)
+    return @($ci, $colOff, $ri, $rowOff)
+}
+
+function Get-XlsxColumnLeft {
+    # 列 (1 始まり) の左端のピクセル位置 (見積もり)
+    param($Sheet, [int]$Col)
+    $acc = 0.0
+    for ($c = 1; $c -lt $Col; $c++) { $acc += Get-XlsxColumnPixels $Sheet $c }
+    return $acc
+}
+
+function Get-XlsxRowTop {
+    param($Sheet, [int]$Row)
+    $acc = 0.0
+    for ($r = 1; $r -lt $Row; $r++) { $acc += Get-XlsxRowPixels $Sheet $r }
+    return $acc
+}
+
+function Add-XlsxShape {
+    # 図形 (楕円・四角・角丸四角) を追加する。FillColor / LineColor が $null なら塗り・線なし。
+    # Paragraphs: @{ Text; Size (pt); Bold; Color } の配列 (1 要素 = 1 行)
+    param($Sheet, [double]$X, [double]$Y, [double]$Width, [double]$Height, [string]$Geometry = 'rect',
+        $FillColor = $null, $LineColor = $null, [double]$LineWidth = 1.0, [switch]$LineDash,
+        $Paragraphs = @(), [string]$HAlign = 'ctr', [string]$VAnchor = 'ctr', [string]$FontName = '',
+        [string]$Name = 'Shape', [string]$Description = '')
+    $Sheet.Shapes.Add([pscustomobject]@{
+        Kind = 'Shape'; X = $X; Y = $Y; Width = $Width; Height = $Height; Geometry = $Geometry
+        FillColor = $FillColor; LineColor = $LineColor; LineWidth = $LineWidth; LineDash = [bool]$LineDash
+        Paragraphs = @($Paragraphs); HAlign = $HAlign; VAnchor = $VAnchor; FontName = $FontName
+        Name = $Name; Description = $Description
+    })
+}
+
+function Add-XlsxConnector {
+    # 直線の矢印 (X1,Y1 → X2,Y2。終点に矢じり) を追加する
+    param($Sheet, [double]$X1, [double]$Y1, [double]$X2, [double]$Y2, $LineColor = 0, [double]$LineWidth = 1.0,
+        [switch]$NoArrow, [string]$Name = 'Connector', [string]$Description = '')
+    $Sheet.Shapes.Add([pscustomobject]@{
+        Kind = 'Connector'; X1 = $X1; Y1 = $Y1; X2 = $X2; Y2 = $Y2; LineColor = $LineColor; LineWidth = $LineWidth
+        Arrow = (-not $NoArrow); Name = $Name; Description = $Description
+    })
+}
+
+function Get-XlsxDrawingXml {
+    # シートの図形を DrawingML (xl/drawings/drawingN.xml) にする
+    param($Sheet)
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $emu = $script:XlsxEmuPerPx
+    $sb = [Text.StringBuilder]::new('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
+    [void]$sb.Append('<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">')
+    $id = 2
+    $maxX = 0.0; $maxY = 0.0
+    foreach ($sh in $Sheet.Shapes) {
+        if ($sh.Kind -eq 'Connector') { $mx = [math]::Max($sh.X1, $sh.X2); $my = [math]::Max($sh.Y1, $sh.Y2) }
+        else { $mx = $sh.X; $my = $sh.Y }
+        if ($mx -gt $maxX) { $maxX = $mx }
+        if ($my -gt $maxY) { $maxY = $my }
+    }
+    $grid = New-XlsxAnchorGrid $Sheet $maxX $maxY
+    $writeFrom = {
+        param([string]$Tag, $A)
+        [void]$sb.Append('<xdr:').Append($Tag).Append('><xdr:col>').Append($A[0]).Append('</xdr:col><xdr:colOff>').Append($A[1])
+        [void]$sb.Append('</xdr:colOff><xdr:row>').Append($A[2]).Append('</xdr:row><xdr:rowOff>').Append($A[3]).Append('</xdr:rowOff></xdr:').Append($Tag).Append('>')
+    }
+    $lineXml = {
+        param($Color, [double]$Width, [bool]$Dash, [bool]$Arrow)
+        if ($null -eq $Color) { return '<a:ln><a:noFill/></a:ln>' }
+        $w = [long][math]::Round($Width * 12700)
+        $x = '<a:ln w="' + $w + '"><a:solidFill><a:srgbClr val="' + (ConvertTo-XlsxRgbHex $Color) + '"/></a:solidFill>'
+        if ($Dash) { $x += '<a:prstDash val="dash"/>' }
+        if ($Arrow) { $x += '<a:tailEnd type="triangle" w="med" len="med"/>' }
+        return $x + '</a:ln>'
+    }
+    foreach ($sh in $Sheet.Shapes) {
+        $name = ConvertTo-XlsxXmlText $sh.Name -Attribute
+        $descr = ConvertTo-XlsxXmlText $sh.Description -Attribute
+        if ($sh.Kind -eq 'Connector') {
+            $minX = [math]::Min($sh.X1, $sh.X2); $minY = [math]::Min($sh.Y1, $sh.Y2)
+            $maxX = [math]::Max($sh.X1, $sh.X2); $maxY = [math]::Max($sh.Y1, $sh.Y2)
+            $a1 = ConvertTo-XlsxAnchor $Sheet $minX $minY $grid
+            $a2 = ConvertTo-XlsxAnchor $Sheet $maxX $maxY $grid
+            [void]$sb.Append('<xdr:twoCellAnchor editAs="oneCell">')
+            & $writeFrom 'from' $a1
+            & $writeFrom 'to' $a2
+            [void]$sb.Append('<xdr:cxnSp macro=""><xdr:nvCxnSpPr><xdr:cNvPr id="').Append($id).Append('" name="').Append($name).Append('" descr="').Append($descr).Append('"/><xdr:cNvCxnSpPr/></xdr:nvCxnSpPr>')
+            [void]$sb.Append('<xdr:spPr><a:xfrm')
+            if ($sh.X2 -lt $sh.X1) { [void]$sb.Append(' flipH="1"') }
+            if ($sh.Y2 -lt $sh.Y1) { [void]$sb.Append(' flipV="1"') }
+            [void]$sb.Append('><a:off x="').Append([long][math]::Round($minX * $emu)).Append('" y="').Append([long][math]::Round($minY * $emu))
+            [void]$sb.Append('"/><a:ext cx="').Append([long][math]::Round(($maxX - $minX) * $emu)).Append('" cy="').Append([long][math]::Round(($maxY - $minY) * $emu)).Append('"/></a:xfrm>')
+            [void]$sb.Append('<a:prstGeom prst="straightConnector1"><a:avLst/></a:prstGeom>')
+            [void]$sb.Append((& $lineXml $sh.LineColor $sh.LineWidth $false $sh.Arrow))
+            [void]$sb.Append('</xdr:spPr></xdr:cxnSp><xdr:clientData/></xdr:twoCellAnchor>')
+            $id++
+            continue
+        }
+        $a = ConvertTo-XlsxAnchor $Sheet $sh.X $sh.Y $grid
+        $cx = [long][math]::Round($sh.Width * $emu); $cy = [long][math]::Round($sh.Height * $emu)
+        [void]$sb.Append('<xdr:oneCellAnchor>')
+        & $writeFrom 'from' $a
+        [void]$sb.Append('<xdr:ext cx="').Append($cx).Append('" cy="').Append($cy).Append('"/>')
+        [void]$sb.Append('<xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="').Append($id).Append('" name="').Append($name).Append('" descr="').Append($descr).Append('"/><xdr:cNvSpPr/></xdr:nvSpPr>')
+        [void]$sb.Append('<xdr:spPr><a:xfrm><a:off x="').Append([long][math]::Round($sh.X * $emu)).Append('" y="').Append([long][math]::Round($sh.Y * $emu)).Append('"/><a:ext cx="').Append($cx).Append('" cy="').Append($cy).Append('"/></a:xfrm>')
+        $geom = $sh.Geometry; if ($geom -notin @('rect', 'ellipse', 'roundRect')) { $geom = 'rect' }
+        [void]$sb.Append('<a:prstGeom prst="').Append($geom).Append('"><a:avLst/></a:prstGeom>')
+        if ($null -eq $sh.FillColor) { [void]$sb.Append('<a:noFill/>') }
+        else { [void]$sb.Append('<a:solidFill><a:srgbClr val="').Append((ConvertTo-XlsxRgbHex $sh.FillColor)).Append('"/></a:solidFill>') }
+        [void]$sb.Append((& $lineXml $sh.LineColor $sh.LineWidth $sh.LineDash $false))
+        [void]$sb.Append('</xdr:spPr>')
+        $anchor = $sh.VAnchor; if ($anchor -notin @('t', 'ctr', 'b')) { $anchor = 'ctr' }
+        $algn = $sh.HAlign; if ($algn -notin @('l', 'ctr', 'r')) { $algn = 'ctr' }
+        [void]$sb.Append('<xdr:txBody><a:bodyPr vertOverflow="overflow" horzOverflow="overflow" wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" anchor="').Append($anchor).Append('" anchorCtr="0" rtlCol="0"><a:noAutofit/></a:bodyPr><a:lstStyle/>')
+        $paras = @($sh.Paragraphs)
+        if ($paras.Count -eq 0) { $paras = @(@{ Text = '' }) }
+        foreach ($p in $paras) {
+            [void]$sb.Append('<a:p><a:pPr algn="').Append($algn).Append('"/>')
+            $text = [string]$p.Text
+            $size = 9.0; if ($p.Size) { $size = [double]$p.Size }
+            $rPr = '<a:rPr lang="ja-JP" altLang="en-US" sz="' + [int][math]::Round($size * 100) + '"'
+            if ($p.Bold) { $rPr += ' b="1"' }
+            $rPr += '>'
+            if ($null -ne $p.Color) { $rPr += '<a:solidFill><a:srgbClr val="' + (ConvertTo-XlsxRgbHex $p.Color) + '"/></a:solidFill>' }
+            if ($sh.FontName) {
+                $f = ConvertTo-XlsxXmlText $sh.FontName -Attribute
+                $rPr += '<a:latin typeface="' + $f + '"/><a:ea typeface="' + $f + '"/><a:cs typeface="' + $f + '"/>'
+            }
+            $rPr += '</a:rPr>'
+            if ($text.Length -gt 0) {
+                [void]$sb.Append('<a:r>').Append($rPr).Append('<a:t>').Append((ConvertTo-XlsxXmlText $text)).Append('</a:t></a:r>')
+            }
+            [void]$sb.Append('<a:endParaRPr lang="ja-JP" altLang="en-US" sz="').Append([int][math]::Round($size * 100)).Append('"/></a:p>')
+        }
+        [void]$sb.Append('</xdr:txBody></xdr:sp><xdr:clientData/></xdr:oneCellAnchor>')
+        $id++
+    }
+    [void]$sb.Append('</xdr:wsDr>')
+    return $sb.ToString()
+}
+
 function Initialize-XlsxSerializer {
     param([switch]$ForcePowerShell)
     if ($ForcePowerShell) { return $false }
@@ -663,6 +859,7 @@ function Add-XlsxWorksheet {
         ConditionalFormats = [System.Collections.Generic.List[object]]::new()
         Tables             = [System.Collections.Generic.List[object]]::new()
         AutoFilterRef      = $null
+        Shapes             = [System.Collections.Generic.List[object]]::new()
         MaxRow             = 0
         MaxCol             = 0
     }
@@ -1304,6 +1501,7 @@ function Save-XlsxWorkbook {
 
     $tableOverrides = [System.Collections.Generic.List[string]]::new()
     $nextTableId = 1
+    $nextDrawingId = 1
 
     $fs = [IO.File]::Create($Path)
     try {
@@ -1443,14 +1641,25 @@ function Save-XlsxWorkbook {
 
                     $sw.Write('<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/>')
 
-                    # tableParts
+                    # drawing (図形) と tableParts。シートのリレーションは 1 つの .rels にまとめる
+                    $relsSb = [Text.StringBuilder]::new('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">')
+                    $relCount = 0
+                    if ($ws.Shapes.Count -gt 0) {
+                        $did = $nextDrawingId++
+                        $relCount++
+                        $drid = "rId$relCount"
+                        $sw.Write('<drawing r:id="'); $sw.Write($drid); $sw.Write('"/>')
+                        [void]$relsSb.Append('<Relationship Id="').Append($drid).Append('" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing').Append($did).Append('.xml"/>')
+                        $pendingEntries.Add(@("xl/drawings/drawing$did.xml", (Get-XlsxDrawingXml -Sheet $ws)))
+                        $tableOverrides.Add('<Override PartName="/xl/drawings/drawing' + $did + '.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>')
+                    }
                     if ($ws.Tables.Count -gt 0) {
-                        $relsSb = [Text.StringBuilder]::new('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">')
                         $sw.Write('<tableParts count="'); $sw.Write($ws.Tables.Count); $sw.Write('">')
                         for ($ti = 0; $ti -lt $ws.Tables.Count; $ti++) {
                             $tb = $ws.Tables[$ti]
                             $tid = $nextTableId++
-                            $rid = "rId$($ti + 1)"
+                            $relCount++
+                            $rid = "rId$relCount"
                             $sw.Write('<tablePart r:id="'); $sw.Write($rid); $sw.Write('"/>')
                             [void]$relsSb.Append('<Relationship Id="').Append($rid).Append('" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table').Append($tid).Append('.xml"/>')
 
@@ -1471,6 +1680,8 @@ function Save-XlsxWorkbook {
                             $tableOverrides.Add('<Override PartName="/xl/tables/table' + $tid + '.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>')
                         }
                         $sw.Write('</tableParts>')
+                    }
+                    if ($relCount -gt 0) {
                         [void]$relsSb.Append('</Relationships>')
                         $pendingEntries.Add(@("xl/worksheets/_rels/sheet$sheetNo.xml.rels", $relsSb.ToString()))
                     }

@@ -13,6 +13,10 @@
     # A recorded connect/createConnection subsegment is always shown as an initial connection instead.
     SlowBorrowMs = 50
 
+    # Draw the trace map (X-Ray console style service map of the trace) at the top of each trace sheet
+    # and keep it fixed while the details below scroll ($true / $false)
+    TraceMap = $true
+
     # Open the created workbook in Excel automatically ($true / $false)
     OpenOutput = $true
 

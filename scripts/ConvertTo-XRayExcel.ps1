@@ -6,6 +6,7 @@
   ファイルやフォルダを 2_ConvertJsonToExcel.bat にドラッグ＆ドロップすると、それだけを変換する (-Path)。
   -Clipboard はクリップボードの Raw data だけを変換する。input\json を読み書きしない。
   同じ内容のファイルは 1 回だけ変換する。作成したブックは既定で Excel で開く (config.psd1 の OpenOutput / -NoOpen)。
+  シート上部にトレースマップ (X-Ray コンソールのトレースマップを再現した呼び出し図) を固定表示する (-NoTraceMap / config.psd1 の TraceMap で省略可)。
   シート構成: サマリ / 処理時間の内訳 (自己時間) / DB 接続イベント / セグメント タイムライン / エラー・例外 / 詳細属性
   タイムラインは処理の分類 (Java処理 / DBクエリ / DB借り受け / DB初期接続 / 外部・AWS / 初期化) で色分けする。
   先頭に一覧用 Index シートを付ける (-NoIndex で省略可)。
@@ -25,6 +26,8 @@ param(
     [switch]$Visible,
     [switch]$Force,
     [switch]$NoDetails,
+    # トレース詳細シートの上部にトレースマップ (サービス間の呼び出し図) を描かない
+    [switch]$NoTraceMap,
     [switch]$NoOpen
 )
 
@@ -174,7 +177,7 @@ if ($models.Count -eq 0) { Write-Host '出力可能なトレースがありま�
 
 $OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -WriteWorkbook {
     param($savePath)
-    [void](Export-XRayTraceWorkbook -Models $models -OutputPath $savePath -Buckets $Buckets -NoIndex:$NoIndex -NoDetails:$NoDetails -Region ([string]$cfg.Region))
+    [void](Export-XRayTraceWorkbook -Models $models -OutputPath $savePath -Buckets $Buckets -NoIndex:$NoIndex -NoDetails:$NoDetails -NoTraceMap:($NoTraceMap -or -not [bool]$cfg.TraceMap) -Region ([string]$cfg.Region))
 }
 Write-Host ("完了: {0}" -f $OutputPath) -ForegroundColor Green
 if ($failed.Count -gt 0) { Write-Host ("処理できなかった入力: {0}" -f ($failed -join ', ')) -ForegroundColor Yellow }

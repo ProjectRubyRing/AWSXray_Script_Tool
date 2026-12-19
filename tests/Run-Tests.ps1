@@ -763,6 +763,122 @@ It 'JBoss IronJacamar の各クラス名や引数付きメソッド名でも DB�
     Assert-Equal 1 $m.Analysis.Stats['DbConnect'].Events 'DbConnect counted once'
 }
 
+Write-Host 'トレースマップ (X-Ray コンソールのサービス間の呼び出し図)'
+function Get-MapNode { param($Graph, [string]$Name) return @($Graph.Nodes | Where-Object { $_.Name -eq $Name }) }
+function Get-MapEdge { param($Graph, [string]$From, [string]$To)
+    return @($Graph.Edges | Where-Object { $Graph.Nodes[$_.From].Name -eq $From -and $Graph.Nodes[$_.To].Name -eq $To })
+}
+It 'Java + DB の合成サンプル: サービス・DB・SQS をノードにし、借り受け・初期接続・ローカル処理は図に含めない' {
+    $g = New-XRayTraceMapGraph $syn
+    $names = @($g.Nodes | ForEach-Object { $_.Name })
+    Assert-Equal 'Client' $g.Nodes[0].Name 'client first'
+    Assert-Equal 6 $g.Nodes.Count ('nodes: ' + ($names -join ', '))
+    foreach ($bad in @('WrapperDataSource.getConnection', 'Driver.connect', 'HikariDataSource.getConnection', 'OrderResource.create', 'OrderMapper.toResponse')) {
+        Assert-Equal 0 (Get-MapNode $g $bad).Count ("not on the map: $bad")
+    }
+    $svc = (Get-MapNode $g 'order-service')[0]
+    Assert-Equal 'AWS::EC2::Instance' $svc.Type 'service type = origin'
+    Assert-Equal 'Service' $svc.Kind 'service kind'
+    $db = @($g.Nodes | Where-Object { $_.Name -like 'orderdb@*' })[0]
+    Assert-Equal 'Database::SQL' $db.Type 'SQL inferred type'
+    Assert-Equal 'Inferred' $db.Kind 'inferred kind'
+    Assert-Equal 4 $db.Count 'four queries merged into one node'
+    Assert-Equal 'AWS::SQS::Queue' (Get-MapNode $g 'SQS')[0].Type 'SQS type'
+    $inv = Get-MapNode $g 'inventory-service'
+    Assert-Equal 1 $inv.Count 'downstream segment is a node, not an inferred remote node'
+    Assert-Equal 'AWS::ECS::Container' $inv[0].Type 'downstream type'
+    $e = Get-MapEdge $g 'order-service' 'inventory-service'
+    Assert-Equal 1 $e.Count 'edge to the downstream service'
+    Assert-Equal 194.0 ([math]::Round($e[0].TotalMs, 3)) 'edge time = calling subsegment'
+    $q = Get-MapEdge $g 'order-service' $db.Name
+    Assert-Equal 4 $q[0].Count 'query edge count'
+    Assert-Equal 44.0 ([math]::Round($q[0].TotalMs, 3)) 'query edge total'
+    Assert-Equal 1 (Get-MapEdge $g 'Client' 'order-service').Count 'client edge'
+    Assert-Equal 1 @($g.Edges | Where-Object { $g.Nodes[$_.From].Name -eq 'inventory-service' }).Count 'inventory-service calls only its DB'
+    Assert-Equal 5 $g.Edges.Count 'edge count'
+}
+It '障害サンプル: API Gateway → Lambda → 関数 → DynamoDB / payment-api の連鎖と Fault を再現する' {
+    $m = Get-Model ([IO.File]::ReadAllText((Join-Root 'samples\sample_trace_fault.json')))
+    $g = New-XRayTraceMapGraph $m
+    $chain = @(@('Client', 'orders-api/prod'), @('orders-api/prod', 'orders-fn'))
+    foreach ($c in $chain) { Assert-Equal 1 (Get-MapEdge $g $c[0] $c[1]).Count ('edge ' + ($c -join ' -> ')) }
+    $fns = Get-MapNode $g 'orders-fn'
+    Assert-Equal 2 $fns.Count 'Lambda service and function are separate nodes (name + type)'
+    Assert-Equal 'AWS::Lambda,AWS::Lambda::Function' (@($fns | ForEach-Object { $_.Type }) -join ',') 'lambda types'
+    $dyn = (Get-MapNode $g 'DynamoDB')[0]
+    Assert-Equal 'AWS::DynamoDB::Table' $dyn.Type 'dynamodb type'
+    Assert-Equal 'OK' $dyn.Status 'dynamodb ok'
+    $pay = (Get-MapNode $g 'payment-api')[0]
+    Assert-Equal 'remote' $pay.Type 'remote type'
+    Assert-Equal 'Fault' $pay.Status 'payment fault'
+    Assert-Equal 0 (Get-MapNode $g 'Initialization').Count 'init is local'
+    Assert-Equal 0 (Get-MapNode $g 'connect').Count 'nested local work of a call is not a node'
+    Assert-Equal 'Fault' (Get-MapEdge $g 'orders-fn' 'payment-api')[0].Status 'fault edge'
+    $layout = Get-XRayTraceMapLayout $g
+    Assert-Equal 'Large' $layout.Style 'few nodes per layer: large circles'
+    Assert-Equal '0,1,2,3,4,4' (@($g.Nodes | Sort-Object Layer, Position | ForEach-Object { $_.Layer }) -join ',') 'left to right layers'
+    $dynY = $dyn.Y; $payY = $pay.Y
+    Assert-True ($dynY -ne $payY) 'siblings stacked vertically'
+}
+It '循環する呼び出しは戻りエッジとして扱い、層の計算が止まらない。往復のエッジもそれぞれ残す' {
+    $json = '{"Id":"1-00000000-00000000000000000000c1c1","Segments":[' +
+        '{"Document":{"id":"a1","name":"svc-a","origin":"AWS::ECS::Container","start_time":1000.0,"end_time":1000.5,"subsegments":[{"id":"ca","name":"svc-b","namespace":"remote","start_time":1000.1,"end_time":1000.4}]}},' +
+        '{"Document":{"id":"b1","name":"svc-b","origin":"AWS::ECS::Container","parent_id":"ca","start_time":1000.11,"end_time":1000.39,"subsegments":[{"id":"cb","name":"svc-a","namespace":"remote","start_time":1000.2,"end_time":1000.3}]}},' +
+        '{"Document":{"id":"a2","name":"svc-a","origin":"AWS::ECS::Container","parent_id":"cb","start_time":1000.21,"end_time":1000.29,"error":true}}]}'
+    $m = Get-Model $json
+    $g = New-XRayTraceMapGraph $m
+    Assert-Equal 3 $g.Nodes.Count 'client + 2 services (same name and type merged)'
+    $a = (Get-MapNode $g 'svc-a')[0]
+    Assert-Equal 2 $a.Count 'svc-a twice'
+    Assert-Equal 'Error' $a.Status 'worst status of merged node'
+    Assert-Equal 1 (Get-MapEdge $g 'svc-a' 'svc-b').Count 'forward edge'
+    Assert-Equal 1 (Get-MapEdge $g 'svc-b' 'svc-a').Count 'return edge'
+    $layout = Get-XRayTraceMapLayout $g
+    Assert-Equal 1 @($g.Edges | Where-Object { $_.Back }).Count 'one back edge'
+    Assert-True ((Get-MapNode $g 'svc-b')[0].Layer -gt $a.Layer) 'callee to the right'
+    Assert-True ($layout.Width -gt 0) 'layout width'
+}
+It '1 層に多くの呼び出し先があるときは小さな円にし、図の高さ (固定表示の高さ) を抑える' {
+    $subs = @()
+    for ($k = 0; $k -lt 12; $k++) {
+        $subs += @{ id = ('h{0:x2}' -f $k); name = ('host{0}.internal' -f $k); namespace = 'remote'; start_time = 1000.1; end_time = 1000.2; http = @{ request = @{ url = ('https://host{0}.internal/' -f $k) } } }
+    }
+    $g = New-XRayTraceMapGraph (Get-Model (New-Doc $subs))
+    Assert-Equal 14 $g.Nodes.Count 'client + service + every callee is drawn'
+    $layout = Get-XRayTraceMapLayout $g
+    Assert-Equal 'Compact' $layout.Style 'compact style'
+    Assert-True ($layout.Height -le 260) ("map height {0} px" -f $layout.Height)
+    $ys = @($g.Nodes | Where-Object { $_.Layer -eq 1 } | ForEach-Object { $_.Y } | Sort-Object -Unique)
+    Assert-True ($ys.Count -le 4) 'at most 4 rows per column'
+}
+
+It '呼び出し先が非常に多い層は 23 ノード + 「他 N ノード」にまとめ、図と保存が重くならない' {
+    $subs = @()
+    for ($k = 0; $k -lt 300; $k++) {
+        $st = 1000.1 + $k * 0.001
+        $subs += @{ id = ('m{0:x4}' -f $k); name = ('api{0}.internal' -f $k); namespace = 'remote'; start_time = $st; end_time = ($st + 0.0005); fault = ($k -eq 299) }
+    }
+    $m = Get-Model (New-Doc $subs)
+    $g = New-XRayTraceMapGraph $m
+    Assert-Equal 302 $g.Nodes.Count 'all callees in the graph'
+    $layout = Get-XRayTraceMapLayout $g
+    $shown = $layout.Graph.Nodes
+    Assert-Equal 26 $shown.Count 'client + service + 23 + more'
+    $more = @($shown | Where-Object { $_.Kind -eq 'More' })[0]
+    Assert-Equal '他 277 ノード' $more.Name 'more label'
+    Assert-Equal 277 $more.Count 'more count'
+    Assert-Equal 'Fault' $more.Status 'worst status kept in the merged node'
+    $svcIdx = @($shown | Where-Object { $_.Name -eq 'svc' })[0].Index
+    $toMore = @($layout.Graph.Edges | Where-Object { $_.From -eq $svcIdx -and $_.To -eq $more.Index })
+    Assert-Equal 277 $toMore[0].Count 'edges merged into one'
+    for ($i = 0; $i -lt $shown.Count; $i++) { Assert-Equal $i $shown[$i].Index 'reindexed' }
+    $wb = New-XlsxWorkbook; $ws = Add-XlsxWorksheet -Workbook $wb -Name 'many'
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    [void](Write-TraceSheet $wb $ws $m 20 (Get-XRayTheme))
+    Assert-True ($ws.Shapes.Count -lt 120) ('shape count {0}' -f $ws.Shapes.Count)
+    Assert-True ($sw.Elapsed.TotalSeconds -lt 20) ('trace sheet {0:N1} s' -f $sw.Elapsed.TotalSeconds)
+}
+
 Write-Host '自己時間 / バケット'
 It '自己時間 = 所要 - 子の区間の和集合' {
     Assert-Equal 7.0 ([math]::Round((Get-Node $syn 'a000000000000001').SelfMs, 3)) 'order-service'
@@ -1079,6 +1195,70 @@ try {
             Assert-Equal 0 (Get-XlsxCell $idx $row 5).v 'measured zero'
         }
     }
+    It 'トレース詳細シートの上部にトレースマップを図形で描き、図の行と左 2 列を固定して詳細だけをスクロールさせる' {
+        $models = [System.Collections.Generic.List[object]]::new()
+        $models.Add([pscustomobject]@{ SheetBase = 'map'; Model = $syn })
+        $path = Join-Path $outDir 'tracemap.xlsx'
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $path -Buckets 40 -Region 'ap-northeast-1')
+        $data = Read-XlsxWorkbook $path
+        $sh = $data.sheets[1]
+        $titleRow = @($sh.cells | Where-Object { $_.c -eq 1 -and $_.v -eq 'トレースマップ' })[0].r
+        Assert-Equal 5 $titleRow 'trace map title right under the navigation'
+        $summaryRow = @($sh.cells | Where-Object { $_.c -eq 1 -and $_.v -eq 'サマリ' })[0].r
+        Assert-Equal ($summaryRow - 2) $sh.splitRow 'frozen through the last map row'
+        Assert-Equal 2 $sh.splitCol 'name columns stay frozen'
+        Assert-True $sh.freeze 'frozen panes'
+        Assert-True ((@($sh.cells | Where-Object { $_.c -eq 1 -and $_.v -like '*ノード 5 / 呼び出し 8 回*' })).Count -eq 1) 'legend counts'
+        $fs = [IO.File]::OpenRead($path)
+        try {
+            $zip = [IO.Compression.ZipArchive]::new($fs, [IO.Compression.ZipArchiveMode]::Read)
+            $read = { param($n) $en = $zip.GetEntry($n); if ($null -eq $en) { return $null }; $sr = [IO.StreamReader]::new($en.Open()); try { $sr.ReadToEnd() } finally { $sr.Dispose() } }
+            Assert-True ($null -eq $zip.GetEntry('xl/worksheets/_rels/sheet1.xml.rels')) 'Index has no drawing'
+            $rels = [xml](& $read 'xl/worksheets/_rels/sheet2.xml.rels')
+            Assert-Equal '../drawings/drawing1.xml' $rels.Relationships.Relationship.Target 'drawing relationship'
+            $ws = & $read 'xl/worksheets/sheet2.xml'
+            Assert-True ($ws.IndexOf('<drawing r:id="rId1"/>') -gt $ws.IndexOf('<pageMargins')) 'drawing after pageMargins (schema order)'
+            $ct = & $read '[Content_Types].xml'
+            Assert-True ($ct.Contains('/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"')) 'drawing content type'
+            $dr = [xml](& $read 'xl/drawings/drawing1.xml')
+            $ns = [System.Xml.XmlNamespaceManager]::new($dr.NameTable)
+            $ns.AddNamespace('xdr', 'http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing')
+            $ns.AddNamespace('a', 'http://schemas.openxmlformats.org/drawingml/2006/main')
+            $circles = @($dr.SelectNodes('//xdr:sp[xdr:spPr/a:prstGeom/@prst="ellipse"]', $ns))
+            Assert-Equal 6 $circles.Count 'one circle per node (client + 5)'
+            $arrows = @($dr.SelectNodes('//xdr:cxnSp', $ns))
+            Assert-Equal 5 $arrows.Count 'one arrow per edge'
+            foreach ($ar in $arrows) { Assert-Equal 'triangle' $ar.spPr.ln.tailEnd.type 'arrow head' }
+            $descr = @($dr.SelectNodes('//xdr:cNvPr', $ns) | ForEach-Object { $_.descr })
+            Assert-True ($descr -contains 'inventory-service (AWS::ECS::Container)') 'full name kept as alt text'
+            $texts = @($dr.SelectNodes('//a:t', $ns) | ForEach-Object { $_.InnerText })
+            Assert-True ($texts -contains '4 回 · 平均 11 ms') ('edge label: ' + ($texts -join ' | '))
+            Assert-True ($texts -contains '420 ms') 'node latency'
+            $okColor = ConvertTo-XlsxRgbHex (Get-XRayTheme).MapOk
+            Assert-Equal $okColor $circles[1].spPr.ln.solidFill.srgbClr.val 'OK ring is green'
+            foreach ($anc in @($dr.SelectNodes('//xdr:from | //xdr:to', $ns))) {
+                Assert-True ([int]$anc.row -ge $titleRow -and [int]$anc.row -lt $sh.splitRow) ('shape row {0} inside the frozen map rows' -f $anc.row)
+                Assert-True ([int]$anc.col -ge 2) ('shape col {0} right of the frozen name columns' -f $anc.col)
+            }
+        } finally { $fs.Dispose() }
+    }
+    It 'NoTraceMap ではトレースマップを描かず、従来どおり上部 4 行を固定する。C# と PowerShell の出力は図を含めて同じ' {
+        $models = [System.Collections.Generic.List[object]]::new()
+        $models.Add([pscustomobject]@{ SheetBase = 'nomap'; Model = $syn })
+        $path = Join-Path $outDir 'nomap.xlsx'
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $path -Buckets 20 -Region 'ap-northeast-1' -NoTraceMap)
+        $sh = (Read-XlsxWorkbook $path).sheets[1]
+        Assert-Equal 4 $sh.splitRow 'only navigation frozen'
+        Assert-Equal 'サマリ' (Get-XlsxCell $sh 5 1).v 'summary at row 5'
+        Assert-Equal 0 @($sh.cells | Where-Object { $_.v -eq 'トレースマップ' }).Count 'no map title'
+        $e = Read-XlsxEntries $path
+        Assert-True (-not ($e.Keys | Where-Object { $_ -like 'xl/drawings/*' })) 'no drawing part'
+        $pCs = Join-Path $outDir 'map-cs.xlsx'; $pPs = Join-Path $outDir 'map-ps.xlsx'
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $pCs -Buckets 20 -Region 'ap-northeast-1')
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $pPs -Buckets 20 -Region 'ap-northeast-1' -ForcePowerShell)
+        $a = Read-XlsxEntries $pCs; $b = Read-XlsxEntries $pPs
+        Assert-Equal $a['xl/drawings/drawing1.xml'] $b['xl/drawings/drawing1.xml'] 'same drawing'
+    }
     It 'Pending のみのトレースをエラーなく出力でき、ステータス色・タブ色・枠固定・ナビゲーションリンクが正しく設定される' {
         $m = Get-Model '{"Id":"1-pending","Segments":[{"Document":{"id":"p1","name":"pending-svc","start_time":1000.0,"in_progress":true}}]}'
         $models = [System.Collections.Generic.List[object]]::new()
@@ -1097,7 +1277,8 @@ try {
         Assert-True $statusCell.b 'summary status badge bold'
         $e6 = Get-XlsxCell $idx 6 5
         Assert-True ($null -eq $e6 -or $null -eq $e6.v) 'unknown total'
-        Assert-Equal '算出不可' (Get-XlsxCell $detail 9 3).v 'duration not zero'
+        $durRow = @($detail.cells | Where-Object { $_.c -eq 2 -and $_.v -eq '所要時間 (セグメントから算出)' })[0].r
+        Assert-Equal '算出不可' (Get-XlsxCell $detail $durRow 3).v 'duration not zero'
         Assert-Equal 0 @($detail.cells | Where-Object { $_.v -eq '入口セグメントのステータス' }).Count 'same status is not repeated'
         $g6 = Get-XlsxCell $idx 6 7
         Assert-True ($null -eq $g6 -or $null -eq $g6.v) 'missing App self time in Index'
@@ -1106,7 +1287,9 @@ try {
         $link = $links | Where-Object { $_.sub -eq ("'pending'!A{0}" -f $timeline.r) }
         Assert-Equal 4 $link.r 'timeline navigation at the top'
         Assert-Equal 'タイムライン' $link.text 'link label'
-        Assert-Equal 4 $detail.splitRow 'navigation stays visible'
+        $summaryRow = @($detail.cells | Where-Object { $_.c -eq 1 -and $_.v -eq 'サマリ' })[0].r
+        Assert-Equal ($summaryRow - 2) $detail.splitRow 'navigation and trace map stay visible'
+        Assert-True ($detail.splitRow -gt 4) 'trace map rows are frozen'
         Assert-Equal 2 $detail.splitCol 'name and number stay visible'
         Assert-True $detail.freeze 'freeze panes enabled'
         Assert-True (-not $detail.gridlines) 'gridlines hidden'

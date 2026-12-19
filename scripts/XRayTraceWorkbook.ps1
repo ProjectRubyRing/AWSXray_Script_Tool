@@ -6,6 +6,8 @@
 #  - モノトーン基調 (黒・グレー・白)。色は「分類」と「異常ステータス」だけに使う。
 #  - 範囲単位の書式と条件付き書式で色を付ける。
 
+. (Join-Path $PSScriptRoot 'XRayTraceMap.ps1')
+
 # 列の配置 (トレースシート)
 $script:ColNo = 1; $script:ColName = 2; $script:ColCat = 3; $script:ColStatus = 4; $script:ColHttp = 5
 $script:ColStart = 6; $script:ColDur = 7; $script:ColSelf = 8; $script:ColTimeline = 9
@@ -221,8 +223,50 @@ function Write-XRayTimelineTable {
     return [pscustomobject]@{ First = $first; Last = $last }
 }
 
+function Write-XRayTraceMapSection {
+    # トレースマップの見出し・凡例 (A〜B 列) と図 (C 列から右) を Row から書く。戻り値: @{ FirstRow; LastRow; Layout }
+    # 図は C 列から右に置く。A〜B 列 (名前の列) は横スクロールしても固定のままなので、図が固定列をまたいで切れない。
+    param($Ws, $Model, [int]$Row, [int]$LastCol, $Theme)
+    $T = $Theme
+    Write-XRaySectionTitle -Ws $Ws -Row $Row -Text 'トレースマップ' -Note 'X-Ray コンソールのトレースマップを、このトレースの Raw data から再現 (ノード = サービス、灰色の円 = 記録のない呼び出し先)。DB の借り受け・接続とローカルの処理は含めません。この図は固定表示で、下の詳細だけがスクロールします。' -LastCol $LastCol -Theme $T
+    $graph = New-XRayTraceMapGraph $Model
+    $layout = Get-XRayTraceMapLayout $graph
+    $first = $Row + 1
+    $rowPt = 15.0
+    $rowPx = $rowPt * 96.0 / 72.0
+    $mapRows = [int][math]::Max(9.0, [math]::Ceiling($layout.Height / $rowPx))
+    $last = $first + $mapRows - 1
+    for ($r = $first; $r -le $last; $r++) { Set-XlsxRowHeight -Sheet $Ws -Row $r -Height $rowPt }
+    # 凡例
+    $calls = 0
+    foreach ($e in $graph.Edges) { $calls += $e.Count }
+    $services = 0
+    foreach ($g in $graph.Nodes) { if ($g.Kind -ne 'Client') { $services++ } }
+    $legend = [System.Collections.Generic.List[object]]::new()
+    $legend.Add(@('凡例 (円の枠の色 = 状態)', $T.Sub, $true))
+    $legend.Add(@(([string][char]0x25CF + '  正常 (OK)'), $T.MapOk, $false))
+    $legend.Add(@(([string][char]0x25CF + '  エラー (4xx)'), $T.StatusFill['Error'], $false))
+    $legend.Add(@(([string][char]0x25CF + '  スロットル (429)'), $T.StatusFill['Throttle'], $false))
+    $legend.Add(@(([string][char]0x25CF + '  障害 (5xx)'), $T.StatusFill['Fault'], $false))
+    $legend.Add(@('円の中: 平均所要 / 回数', $T.Sub, $false))
+    $legend.Add(@('矢印: 呼び出し (回数・平均所要)', $T.Sub, $false))
+    $legend.Add(@('灰色の円: 記録のない呼び出し先', $T.Sub, $false))
+    $legend.Add(@(('ノード {0} / 呼び出し {1} 回' -f $services, $calls), $T.Ink, $true))
+    for ($i = 0; $i -lt $legend.Count -and $first + $i -le $last; $i++) {
+        $lr = $first + $i
+        Set-XlsxCell -Sheet $Ws -Row $lr -Col 1 -Value $legend[$i][0] -AsText
+        Set-XlsxStyle -Sheet $Ws -R1 $lr -C1 1 -R2 $lr -C2 1 -FontColor $legend[$i][1] -FontSize 9 -Bold $legend[$i][2] -VAlign 'center'
+    }
+    # 固定表示の下端
+    Set-XlsxBorder -Sheet $Ws -R1 $last -C1 1 -R2 $last -C2 $LastCol -EdgeMask 8 -Style 'thin' -Color $T.Rule
+    $originX = (Get-XlsxColumnLeft $Ws 3) + 6.0
+    $originY = Get-XlsxRowTop $Ws $first
+    Add-XRayTraceMapShapes -Ws $Ws -Layout $layout -OriginX $originX -OriginY $originY -Theme $T
+    return [pscustomobject]@{ FirstRow = $first; LastRow = $last; Layout = $layout }
+}
+
 function Write-TraceSheet {
-    param($Wb, $Ws, $Model, [int]$BucketCount, $Theme, [switch]$NoDetails, [switch]$NoIndex, [string]$Region)
+    param($Wb, $Ws, $Model, [int]$BucketCount, $Theme, [switch]$NoDetails, [switch]$NoIndex, [string]$Region, [switch]$NoTraceMap)
     $T = $Theme
     $NB = $BucketCount
     $nodes = $Model.Nodes.ToArray()
@@ -329,8 +373,16 @@ function Write-TraceSheet {
     Set-XlsxCell -Sheet $Ws -Row 3 -Col 1 -Value ([string](ConvertTo-CellText ($subtitle -join '   ·   ') -SingleLine)) -AsText
     Set-XlsxStyle -Sheet $Ws -R1 3 -C1 1 -FontColor $T.Sub
 
-    # ---- サマリ
+    # ---- トレースマップ (上部に固定表示し、下の詳細だけをスクロールさせる)
     $row = 5
+    $freezeRow = 4
+    if (-not $NoTraceMap) {
+        $map = Write-XRayTraceMapSection -Ws $Ws -Model $Model -Row $row -LastCol $lastCol -Theme $T
+        $freezeRow = $map.LastRow
+        $row = $map.LastRow + 2
+    }
+
+    # ---- サマリ
     Write-XRaySectionTitle -Ws $Ws -Row $row -Text 'サマリ' -LastCol $lastCol -Theme $T
     $row++
     $jsonDur = '(JSON に Duration なし)'
@@ -612,7 +664,7 @@ function Write-TraceSheet {
     if ($overall -ne 'OK' -and $T.StatusFill.ContainsKey($overall)) {
         $Ws.TabColor = ConvertTo-XlsxRgbHex $T.StatusFill[$overall]
     }
-    Set-XlsxView -Sheet $Ws -SplitRow 4 -SplitColumn 2
+    Set-XlsxView -Sheet $Ws -SplitRow $freezeRow -SplitColumn 2
 
     $indexSelfMs = @{}
     foreach ($category in @('App', 'DbQuery', 'DbBorrow', 'Remote')) {
@@ -704,7 +756,7 @@ function Write-IndexSheet {
 
 function Export-XRayTraceWorkbook {
     # Models: @{ SheetBase; Model } の一覧。OpenXML (.xlsx) として OutputPath へ書き出す。
-    param($Models, [string]$OutputPath, [int]$Buckets, [switch]$NoIndex, [switch]$NoDetails, [string]$Region, [switch]$ForcePowerShell)
+    param($Models, [string]$OutputPath, [int]$Buckets, [switch]$NoIndex, [switch]$NoDetails, [string]$Region, [switch]$ForcePowerShell, [switch]$NoTraceMap)
     $T = Get-XRayTheme
     $wb = New-XlsxWorkbook -DefaultFontName $T.Font -DefaultFontSize $T.FontSize
     $used = [System.Collections.Generic.HashSet[string]]::new()
@@ -718,7 +770,7 @@ function Export-XRayTraceWorkbook {
     foreach ($item in $Models) {
         $sheetName = ConvertTo-SafeSheetName -Name $item.SheetBase -Used $used
         $ws = Add-XlsxWorksheet -Workbook $wb -Name $sheetName
-        $info = Write-TraceSheet -Wb $wb -Ws $ws -Model $item.Model -BucketCount $Buckets -Theme $T -NoDetails:$NoDetails -NoIndex:$NoIndex -Region $Region
+        $info = Write-TraceSheet -Wb $wb -Ws $ws -Model $item.Model -BucketCount $Buckets -Theme $T -NoDetails:$NoDetails -NoIndex:$NoIndex -Region $Region -NoTraceMap:$NoTraceMap
         $info | Add-Member -NotePropertyName Sheet -NotePropertyValue $sheetName
         $info | Add-Member -NotePropertyName Source -NotePropertyValue $item.Model.SourceName
         $indexRows.Add($info)

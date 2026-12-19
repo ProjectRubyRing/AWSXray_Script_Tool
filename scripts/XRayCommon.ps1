@@ -20,14 +20,14 @@ function Read-ToolDataFile {
 }
 
 function Get-ToolConfig {
-    $cfg = @{ Region = 'ap-northeast-1'; TimelineBuckets = 40; SlowBorrowMs = 50; TraceListSortBy = 'InputOrder'; OpenOutput = $true; ClipboardSound = $true }
+    $cfg = @{ Region = 'ap-northeast-1'; TimelineBuckets = 40; SlowBorrowMs = 50; TraceListSortBy = 'InputOrder'; OpenOutput = $true; ClipboardSound = $true; TraceMap = $true }
     $path = Join-Path (Get-ToolRoot) 'config.psd1'
     if (Test-Path -LiteralPath $path) {
         $user = Read-ToolDataFile -Path $path
         foreach ($k in $user.psbase.Keys) { $cfg[$k] = $user[$k] }
     }
     # 真偽の設定を 'false' のような文字列で書いても意図どおりにする ([bool]'false' は空でない文字列なので $true になる)
-    foreach ($k in @('OpenOutput', 'ClipboardSound')) { $cfg[$k] = ConvertTo-ToolBool -Value $cfg[$k] -Name $k }
+    foreach ($k in @('OpenOutput', 'ClipboardSound', 'TraceMap')) { $cfg[$k] = ConvertTo-ToolBool -Value $cfg[$k] -Name $k }
     return $cfg
 }
 
@@ -1259,6 +1259,8 @@ function Get-XRayTheme {
         Hair        = (& $c 228 228 228)    # 罫線 (淡)
         Tick        = (& $c 236 236 236)    # タイムラインの目盛り線
         InProgress  = (& $c 222 222 222)
+        MapOk       = (& $c 46 125 50)      # トレースマップの正常 (コンソールの緑の枠に合わせる)
+        MapInferred = (& $c 234 234 234)    # トレースマップの記録のない呼び出し先 (推論ノード) の塗り
         StatusFill  = @{
             'Fault'    = (& $c 158 42 43)
             'Error'    = (& $c 180 105 31)

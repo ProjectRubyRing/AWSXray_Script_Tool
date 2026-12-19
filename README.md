@@ -25,7 +25,7 @@ AWSXray_Script_Tool/
 ├── README.md                          # この説明書
 ├── XRay_Guide.xlsx                    # 使い方・フィルタ式・調査観点をまとめたガイドExcel
 ├── XRay_Guide.xlsx.base64.txt         # 上記ガイドExcelのBase64テキスト版（持ち込み・配布用）
-├── config.psd1                        # 設定ファイル（既定リージョン・タイムライン列数・一覧の並び順・遅い借り受けのしきい値・自動で開くか・取り込み時の通知音）
+├── config.psd1                        # 設定ファイル（既定リージョン・タイムライン列数・一覧の並び順・遅い借り受けのしきい値・トレースマップを描くか・自動で開くか・取り込み時の通知音）
 │
 ├── 1_SaveRawJsonFromClipboard.bat     # [起動用] コピーするだけで Raw data JSON / トレース一覧を自動保存（起動したままにする）
 ├── 2_ConvertJsonToExcel.bat           # [起動用] input\json\*.json を Excel に変換（1トレース=1シート）。ファイルのドロップも可
@@ -48,6 +48,7 @@ AWSXray_Script_Tool/
     ├── XRayCommon.ps1                 # 共通関数（JSON 読み込み・トレースのモデル化・ファイル保存・テーマ）
     ├── XRayAnalysis.ps1               # 処理の分類（Java / DB クエリ / DB 借り受け / DB 初期接続 など）と自己時間
     ├── XRayTraceWorkbook.ps1          # トレース Excel のシート作成
+    ├── XRayTraceMap.ps1               # トレースマップ（サービス間の呼び出し図）の組み立て・配置・図形の作成
     ├── Save-RawJsonFromClipboard.ps1
     ├── ConvertTo-XRayExcel.ps1
     ├── Format-TraceList.ps1
@@ -133,7 +134,32 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\ConvertTo-XRay
 シート名は JSON のファイル名です。1_ で保存したファイル（`<トレースID>.json`）は、トレース ID の末尾 24 桁をシート名にします（シート名は 31 文字までのため、以前は ID の末尾が切れていました。コンソールの一覧で ID が省略表示されるときに見える末尾と同じ部分で探せます）。完全な ID は各シートの 2 行目と Index にあります。Index のトレース ID は、完全な ID のときコンソールの該当トレースへのリンクです。
 配色はモノトーン（黒・グレー・白）が基調で、色は「処理の分類」と「異常ステータス」にだけ使います。
 
-各トレースシートは次の 6 セクションです。上部のリンクでタイムライン・DB 接続・例外・詳細属性へ移動し、Index に戻れます。トレース ID が完全な形式のときは「コンソール」リンクで CloudWatch の該当トレースを開きます（リージョンは `config.psd1`）。上部 4 行と左端 2 列はスクロールしても表示されます。
+各トレースシートは、上部に固定表示する **トレースマップ** と、その下の 6 セクションです。上部のリンクでタイムライン・DB 接続・例外・詳細属性へ移動し、Index に戻れます。トレース ID が完全な形式のときは「コンソール」リンクで CloudWatch の該当トレースを開きます（リージョンは `config.psd1`）。上部（タイトル・リンク・トレースマップ）と左端 2 列は固定表示で、下の詳細だけがスクロールします。
+
+#### トレースマップ（シート上部・固定表示）
+
+X-Ray コンソールのトレース詳細に表示される「トレースマップ」を、そのトレースの Raw data から Excel の図形で再現します。
+
+合成サンプル（`samples/sample_trace_java_db_synthetic.json`）では次の図になります（実際は円と矢印の図形です）。
+
+```text
+Client ──420 ms──▶ order-service ──4 回 · 平均 11 ms──▶ orderdb@orders-proxy…  (Database::SQL)
+                   (AWS::EC2::Instance)
+                                 ──16 ms────────────▶ SQS  (AWS::SQS::Queue)
+                                 ──194 ms───────────▶ inventory-service ──77 ms──▶ inventorydb@inventory…
+                                                      (AWS::ECS::Container)        (Database::SQL)
+```
+
+
+- **ノード（円）**: セグメント（サービス）を「名前 + 種類（origin）」でまとめたものです。入口の前に `Client` を置きます。名前と種類は円の下に書きます。
+- **灰色の円**: 下流のセグメントが記録されていない呼び出し先です。コンソールの推論ノードと同じく、namespace が `aws` / `remote` のサブセグメントと SQL・DB クエリを、呼び出し先ごとに 1 つの円にします（例: `DynamoDB` = `AWS::DynamoDB::Table`、`orderdb@host` = `Database::SQL`、外部 HTTP = `remote`）。下流のセグメントがある呼び出しは、そのサービスへの矢印になります。
+- **矢印**: 呼び出し元 → 呼び出し先。回数と平均所要を添えます（1 回のときは所要だけ）。往復の呼び出しは 2 本を少しずらして描きます。
+- **円の枠の色 = 状態**: 緑 = OK、橙 = Error、黄土 = Throttle、赤 = Fault（処理中は灰色の破線）。円の中は平均所要と回数、異常があれば種類の行に「Fault 1 / 3」のように内訳を書きます。
+- 呼び出しの順に左から右へ並べます。1 列に 3 つまでなら大きな円、4 つ以上なら小さな円にして縦に 4 つずつ並べます（固定表示の高さを抑えるため）。長い名前は「…」で省略し、全文は図形の代替テキストとタイムラインにあります。
+- DB のプール借り受け・物理接続、ローカルのサブセグメントはコンソールと同じく図に含めません（タイムラインと DB 接続イベントで確認します）。
+- 図は C 列から右に置くため、横にスクロールすると一緒に動きます。A〜B 列（凡例・名前の列）は固定のままです。
+- 画面が狭く下の詳細が見づらい場合は、`config.psd1` の `TraceMap` を `$false` にするか、PowerShell で `-NoTraceMap` を付けて実行すると、図を描かず従来どおり上部 4 行だけを固定します。
+- 図の位置は列幅の見積もりから決めています。Excel の表示倍率やフォントによって、矢印の端と円の縁が数ピクセルずれることがあります。
 
 1. **サマリ**  
    トレースID、開始時刻（ローカル / UTC）、所要時間（セグメントから算出・JSON の Duration）、ステータス（ノードのうち最も重い Fault / Throttle / Error / Pending / OK）、セグメント数/サブセグメント数、ルートの HTTP メソッド/URL/ステータス、関与サービス、**DB クエリ / DB プール借り受け / DB 初期接続の件数・合計・最大**、`LimitExceeded`。入口セグメントの結果がこのステータスと違うときだけ「入口セグメントのステータス」を追加します（コンソール一覧のバッジは入口側です）。初期接続が 1 件以上あると紫の太字で表示します。同じ分類の入れ子（例: ラッパー DataSource の `getConnection` の内側の `HikariDataSource.getConnection`、`createPoolEntry` の内側の `Driver.connect`）は外側で 1 回と数え、内側の行には注記を付けます。
@@ -212,6 +238,9 @@ X-Ray コンソールのトレース一覧画面を表ごとコピーしたテ�
     # DB プール借り受けがこのミリ秒以上なら「遅い借り受け (推定)」と注記する
     SlowBorrowMs = 50
 
+    # トレース詳細シートの上部にトレースマップを描き、固定表示する ($true / $false)
+    TraceMap = $true
+
     # 作成したブックを Excel で自動的に開く ($true / $false)
     OpenOutput = $true
 
@@ -220,7 +249,7 @@ X-Ray コンソールのトレース一覧画面を表ごとコピーしたテ�
 }
 ```
 
-真偽の設定（`OpenOutput` / `ClipboardSound`）は `$true` / `$false` で書きます。`'false'` のように引用符で囲んで書いた場合も「無効」として扱い、それ以外の値はエラーで知らせます。
+真偽の設定（`TraceMap` / `OpenOutput` / `ClipboardSound`）は `$true` / `$false` で書きます。`'false'` のように引用符で囲んで書いた場合も「無効」として扱い、それ以外の値はエラーで知らせます。
 
 ---
 
@@ -237,7 +266,7 @@ X-Ray コンソールのトレース一覧画面を表ごとコピーしたテ�
 
 ## 自動テスト（開発者向け）
 
-生成された本物の OpenXML（`.xlsx`）の ZIP / XML 構造・セル値・数式・書式・テーブル・条件付き書式・枠固定・列幅と解析ロジックを自動検証します（Excel の起動は不要です）。
+生成された本物の OpenXML（`.xlsx`）の ZIP / XML 構造・セル値・数式・書式・テーブル・条件付き書式・枠固定・列幅・トレースマップの図形と解析ロジックを自動検証します（Excel の起動は不要です）。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tests\Run-Tests.ps1

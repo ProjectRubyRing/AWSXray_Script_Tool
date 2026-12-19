@@ -768,6 +768,61 @@ function Get-MapNode { param($Graph, [string]$Name) return @($Graph.Nodes | Wher
 function Get-MapEdge { param($Graph, [string]$From, [string]$To)
     return @($Graph.Edges | Where-Object { $Graph.Nodes[$_.From].Name -eq $From -and $Graph.Nodes[$_.To].Name -eq $To })
 }
+function Get-MapPathPoints {
+    # 図の線 (M / L / C) を点の列にする (直線は 8 分割、曲線は 24 分割)
+    param($Path)
+    $pts = [System.Collections.Generic.List[object]]::new()
+    $cur = $null
+    foreach ($c in $Path.Commands) {
+        if ($c[0] -eq 'M') { $cur = @([double]$c[1], [double]$c[2]); $pts.Add($cur); continue }
+        if ($c[0] -eq 'L') {
+            $nx = [double]$c[1]; $ny = [double]$c[2]
+            for ($i = 1; $i -le 8; $i++) { $t = $i / 8.0; $pts.Add(@(($cur[0] + ($nx - $cur[0]) * $t), ($cur[1] + ($ny - $cur[1]) * $t))) }
+            $cur = @($nx, $ny); continue
+        }
+        $seg = [pscustomobject]@{ P0 = $cur; C1 = @([double]$c[1], [double]$c[2]); C2 = @([double]$c[3], [double]$c[4]); P3 = @([double]$c[5], [double]$c[6]) }
+        for ($i = 1; $i -le 24; $i++) { $pts.Add((Get-XRayMapBezierPoint $seg ($i / 24.0))) }
+        $cur = $seg.P3
+    }
+    return , $pts
+}
+function Assert-MapLayoutClean {
+    # 図の線がどの円・名前も横切らない (両端の円の縁で止まる)。ラベルどうし・ラベルと円/名前・円どうし・名前どうしが重ならない。
+    # 図形はすべて図の大きさの内側にある
+    param($Layout, [string]$What)
+    $vis = $Layout.Nodes
+    foreach ($pth in $Layout.Paths) {
+        $pts = Get-MapPathPoints $pth
+        foreach ($p in $pts) {
+            Assert-True ($p[0] -ge 0 -and $p[1] -ge 0 -and $p[0] -le $Layout.Width -and $p[1] -le $Layout.Height) ("{0}: line {1} -> {2} stays inside the map" -f $What, $pth.From.Name, $pth.To.Name)
+            foreach ($vs in $vis) {
+                $dx = $p[0] - $vs.X; $dy = $p[1] - $vs.Y
+                Assert-True (($dx * $dx + $dy * $dy) -gt ($vs.R * $vs.R)) ("{0}: line {1} -> {2} crosses the circle of {3}" -f $What, $pth.From.Name, $pth.To.Name, $vs.Node.Name)
+                if ($vs.Lines.Count -gt 0) {
+                    $inLabel = $p[0] -gt $vs.LabelX + 1 -and $p[0] -lt $vs.LabelX + $vs.LabelW - 1 -and $p[1] -gt $vs.LabelY + 1 -and $p[1] -lt $vs.LabelY + $vs.LabelH - 1
+                    Assert-True (-not $inLabel) ("{0}: line {1} -> {2} crosses the name of {3}" -f $What, $pth.From.Name, $pth.To.Name, $vs.Node.Name)
+                }
+            }
+        }
+    }
+    $boxes = [System.Collections.Generic.List[object]]::new()
+    foreach ($vs in $vis) {
+        $boxes.Add(@(('circle ' + $vs.Node.Name), ($vs.X - $vs.R), ($vs.Y - $vs.R), ($vs.X + $vs.R), ($vs.Y + $vs.R)))
+        if ($vs.Lines.Count -gt 0) { $boxes.Add(@(('name ' + $vs.Node.Name), $vs.LabelX, $vs.LabelY, ($vs.LabelX + $vs.LabelW), ($vs.LabelY + $vs.LabelH))) }
+    }
+    foreach ($lb in $Layout.EdgeLabels) { $boxes.Add(@(('label ' + $lb.Text), $lb.X, $lb.Y, ($lb.X + $lb.Width), ($lb.Y + $lb.Height))) }
+    for ($i = 0; $i -lt $boxes.Count; $i++) {
+        $a = $boxes[$i]
+        Assert-True ($a[1] -ge 0 -and $a[2] -ge 0 -and $a[3] -le $Layout.Width + 0.01 -and $a[4] -le $Layout.Height + 0.01) ("{0}: {1} inside the map" -f $What, $a[0])
+        for ($j = $i + 1; $j -lt $boxes.Count; $j++) {
+            $b = $boxes[$j]
+            # 同じノードの円と名前 (名前は円の下 / 右に接する) は除く
+            if ($a[0] -like 'circle *' -and $b[0] -eq ('name ' + $a[0].Substring(7))) { continue }
+            $ov = $a[1] -lt $b[3] - 0.5 -and $b[1] -lt $a[3] - 0.5 -and $a[2] -lt $b[4] - 0.5 -and $b[2] -lt $a[4] - 0.5
+            Assert-True (-not $ov) ("{0}: {1} overlaps {2}" -f $What, $a[0], $b[0])
+        }
+    }
+}
 It 'Java + DB の合成サンプル: サービス・DB・SQS をノードにし、借り受け・初期接続・ローカル処理は図に含めない' {
     $g = New-XRayTraceMapGraph $syn
     $names = @($g.Nodes | ForEach-Object { $_.Name })
@@ -784,7 +839,7 @@ It 'Java + DB の合成サンプル: サービス・DB・SQS をノードにし�
     Assert-Equal 'Inferred' $db.Kind 'inferred kind'
     Assert-Equal 4 $db.Count 'four queries merged into one node'
     Assert-Equal 'AWS::SQS::Queue' (Get-MapNode $g 'SQS')[0].Type 'SQS type'
-    $inv = Get-MapNode $g 'inventory-service'
+    $inv = @(Get-MapNode $g 'inventory-service')
     Assert-Equal 1 $inv.Count 'downstream segment is a node, not an inferred remote node'
     Assert-Equal 'AWS::ECS::Container' $inv[0].Type 'downstream type'
     $e = Get-MapEdge $g 'order-service' 'inventory-service'
@@ -796,6 +851,11 @@ It 'Java + DB の合成サンプル: サービス・DB・SQS をノードにし�
     Assert-Equal 1 (Get-MapEdge $g 'Client' 'order-service').Count 'client edge'
     Assert-Equal 1 @($g.Edges | Where-Object { $g.Nodes[$_.From].Name -eq 'inventory-service' }).Count 'inventory-service calls only its DB'
     Assert-Equal 5 $g.Edges.Count 'edge count'
+    $layout = Get-XRayTraceMapLayout $g
+    Assert-Equal 'Large' $layout.Style 'few nodes per layer: large circles'
+    Assert-MapLayoutClean $layout 'synthetic'
+    # 矢印の数字は呼び出し先の円と違う値のときだけ (order-service → inventory-service: 呼び出し側 194 ms / 呼び出し先のセグメント 186 ms)
+    Assert-Equal '194 ms' (@($layout.EdgeLabels | ForEach-Object { $_.Text }) -join ' | ') 'only the informative edge label'
 }
 It '障害サンプル: API Gateway → Lambda → 関数 → DynamoDB / payment-api の連鎖と Fault を再現する' {
     $m = Get-Model ([IO.File]::ReadAllText((Join-Root 'samples\sample_trace_fault.json')))
@@ -816,11 +876,14 @@ It '障害サンプル: API Gateway → Lambda → 関数 → DynamoDB / payment
     Assert-Equal 'Fault' (Get-MapEdge $g 'orders-fn' 'payment-api')[0].Status 'fault edge'
     $layout = Get-XRayTraceMapLayout $g
     Assert-Equal 'Large' $layout.Style 'few nodes per layer: large circles'
-    Assert-Equal '0,1,2,3,4,4' (@($g.Nodes | Sort-Object Layer, Position | ForEach-Object { $_.Layer }) -join ',') 'left to right layers'
-    $dynY = $dyn.Y; $payY = $pay.Y
+    $lg = $layout.Graph
+    Assert-Equal '0,1,2,3,4,4' (@($lg.Nodes | Sort-Object Layer, Position | ForEach-Object { $_.Layer }) -join ',') 'left to right layers'
+    $dynY = (Get-MapNode $lg 'DynamoDB')[0].Y; $payY = (Get-MapNode $lg 'payment-api')[0].Y
     Assert-True ($dynY -ne $payY) 'siblings stacked vertically'
+    Assert-MapLayoutClean $layout 'fault sample'
+    Assert-Equal '880 ms' (@($layout.EdgeLabels | ForEach-Object { $_.Text }) -join ' | ') 'calling-side time of the Lambda invocation'
 }
-It '循環する呼び出しは戻りエッジとして扱い、層の計算が止まらない。往復のエッジもそれぞれ残す' {
+It '循環する呼び出しは戻りエッジとして扱い、層の計算が止まらない。往復の 2 本は間を空けて描き、ラベルも重ねない' {
     $json = '{"Id":"1-00000000-00000000000000000000c1c1","Segments":[' +
         '{"Document":{"id":"a1","name":"svc-a","origin":"AWS::ECS::Container","start_time":1000.0,"end_time":1000.5,"subsegments":[{"id":"ca","name":"svc-b","namespace":"remote","start_time":1000.1,"end_time":1000.4}]}},' +
         '{"Document":{"id":"b1","name":"svc-b","origin":"AWS::ECS::Container","parent_id":"ca","start_time":1000.11,"end_time":1000.39,"subsegments":[{"id":"cb","name":"svc-a","namespace":"remote","start_time":1000.2,"end_time":1000.3}]}},' +
@@ -834,25 +897,43 @@ It '循環する呼び出しは戻りエッジとして扱い、層の計算が�
     Assert-Equal 1 (Get-MapEdge $g 'svc-a' 'svc-b').Count 'forward edge'
     Assert-Equal 1 (Get-MapEdge $g 'svc-b' 'svc-a').Count 'return edge'
     $layout = Get-XRayTraceMapLayout $g
-    Assert-Equal 1 @($g.Edges | Where-Object { $_.Back }).Count 'one back edge'
-    Assert-True ((Get-MapNode $g 'svc-b')[0].Layer -gt $a.Layer) 'callee to the right'
-    Assert-True ($layout.Width -gt 0) 'layout width'
+    $lg = $layout.Graph
+    Assert-Equal 1 @($lg.Edges | Where-Object { $_.Back }).Count 'one back edge'
+    Assert-True ((Get-MapNode $lg 'svc-b')[0].Layer -gt (Get-MapNode $lg 'svc-a')[0].Layer) 'callee to the right'
+    $fwd = @($layout.Paths | Where-Object { $_.From.Name -eq 'svc-a' -and $_.To.Name -eq 'svc-b' })[0]
+    $back = @($layout.Paths | Where-Object { $_.From.Name -eq 'svc-b' -and $_.To.Name -eq 'svc-a' })[0]
+    Assert-True $back.Reversed 'return edge is drawn from svc-b back to svc-a'
+    $gapY = [math]::Abs([double]$fwd.Commands[0][2] - [double]$back.Commands[$back.Commands.Count - 1][$back.Commands[$back.Commands.Count - 1].Count - 1])
+    Assert-True ($gapY -ge 16) ('the two lines of a round trip are {0:N1} px apart' -f $gapY)
+    Assert-True ([double]$back.Commands[$back.Commands.Count - 1][$back.Commands[$back.Commands.Count - 1].Count - 2] -lt [double]$back.Commands[0][1]) 'return arrow points left'
+    Assert-MapLayoutClean $layout 'cycle'
+    Assert-Equal 0 @($g.Edges | Where-Object { $_.Back }).Count 'layout does not change the input graph'
 }
-It '1 層に多くの呼び出し先があるときは小さな円にし、図の高さ (固定表示の高さ) を抑える' {
+It '1 層に多くの呼び出し先があるときは小さな円を 1 列に並べ (名前は円の右)、異常な呼び出し先を残して「他 N ノード」にまとめる' {
     $subs = @()
     for ($k = 0; $k -lt 12; $k++) {
-        $subs += @{ id = ('h{0:x2}' -f $k); name = ('host{0}.internal' -f $k); namespace = 'remote'; start_time = 1000.1; end_time = 1000.2; http = @{ request = @{ url = ('https://host{0}.internal/' -f $k) } } }
+        $st = @{ request = @{ url = ('https://host{0}.internal/' -f $k) } }
+        if ($k -eq 9) { $st.response = @{ status = 503 } }
+        $subs += @{ id = ('h{0:x2}' -f $k); name = ('host{0}.internal' -f $k); namespace = 'remote'; start_time = 1000.1; end_time = 1000.2; http = $st }
     }
     $g = New-XRayTraceMapGraph (Get-Model (New-Doc $subs))
-    Assert-Equal 14 $g.Nodes.Count 'client + service + every callee is drawn'
+    Assert-Equal 14 $g.Nodes.Count 'client + service + every callee in the graph'
     $layout = Get-XRayTraceMapLayout $g
     Assert-Equal 'Compact' $layout.Style 'compact style'
     Assert-True ($layout.Height -le 260) ("map height {0} px" -f $layout.Height)
-    $ys = @($g.Nodes | Where-Object { $_.Layer -eq 1 } | ForEach-Object { $_.Y } | Sort-Object -Unique)
-    Assert-True ($ys.Count -le 4) 'at most 4 rows per column'
+    $shown = $layout.Graph.Nodes
+    Assert-Equal 9 $shown.Count 'client + service + 6 callees + more'
+    Assert-Equal 1 @($shown | Where-Object { $_.Name -eq 'host9.internal' }).Count 'the faulted callee stays visible'
+    $more = @($shown | Where-Object { $_.Kind -eq 'More' })[0]
+    Assert-Equal '他 6 ノード' $more.Name 'more label'
+    $calleeX = @($layout.Nodes | Where-Object { $_.Node.Layer -eq 2 } | ForEach-Object { [math]::Round($_.X, 3) } | Sort-Object -Unique)
+    Assert-Equal 1 $calleeX.Count 'all callees in one column (no sub-columns that lines would have to cross)'
+    $moreVis = @($layout.Nodes | Where-Object { $_.Node.Kind -eq 'More' })[0]
+    Assert-Equal ((@($layout.Nodes | Where-Object { $_.Node.Layer -eq 2 } | ForEach-Object { $_.Y }) | Measure-Object -Maximum).Maximum) $moreVis.Y 'more node at the bottom'
+    Assert-MapLayoutClean $layout 'fan-out'
 }
 
-It '呼び出し先が非常に多い層は 23 ノード + 「他 N ノード」にまとめ、図と保存が重くならない' {
+It '呼び出し先が非常に多い層もまとめ、図と保存が重くならない (元のグラフは変えない)' {
     $subs = @()
     for ($k = 0; $k -lt 300; $k++) {
         $st = 1000.1 + $k * 0.001
@@ -863,20 +944,107 @@ It '呼び出し先が非常に多い層は 23 ノード + 「他 N ノード」
     Assert-Equal 302 $g.Nodes.Count 'all callees in the graph'
     $layout = Get-XRayTraceMapLayout $g
     $shown = $layout.Graph.Nodes
-    Assert-Equal 26 $shown.Count 'client + service + 23 + more'
+    Assert-Equal 9 $shown.Count 'client + service + 6 + more'
+    Assert-Equal 1 @($shown | Where-Object { $_.Name -eq 'api299.internal' }).Count 'the faulted callee is kept'
     $more = @($shown | Where-Object { $_.Kind -eq 'More' })[0]
-    Assert-Equal '他 277 ノード' $more.Name 'more label'
-    Assert-Equal 277 $more.Count 'more count'
-    Assert-Equal 'Fault' $more.Status 'worst status kept in the merged node'
+    Assert-Equal '他 294 ノード' $more.Name 'more label'
+    Assert-Equal 294 $more.Count 'more count'
     $svcIdx = @($shown | Where-Object { $_.Name -eq 'svc' })[0].Index
     $toMore = @($layout.Graph.Edges | Where-Object { $_.From -eq $svcIdx -and $_.To -eq $more.Index })
-    Assert-Equal 277 $toMore[0].Count 'edges merged into one'
+    Assert-Equal 294 $toMore[0].Count 'edges merged into one'
     for ($i = 0; $i -lt $shown.Count; $i++) { Assert-Equal $i $shown[$i].Index 'reindexed' }
+    for ($i = 0; $i -lt $g.Nodes.Count; $i++) { Assert-Equal $i $g.Nodes[$i].Index 'input graph untouched' }
+    Assert-MapLayoutClean $layout 'many callees'
     $wb = New-XlsxWorkbook; $ws = Add-XlsxWorksheet -Workbook $wb -Name 'many'
     $sw = [Diagnostics.Stopwatch]::StartNew()
     [void](Write-TraceSheet $wb $ws $m 20 (Get-XRayTheme))
-    Assert-True ($ws.Shapes.Count -lt 120) ('shape count {0}' -f $ws.Shapes.Count)
+    $shapeCount = 0
+    foreach ($s in $ws.Shapes) { $shapeCount++; if ($s.Kind -eq 'Group') { $shapeCount += $s.Shapes.Count } }
+    Assert-True ($shapeCount -lt 120) ('shape count {0}' -f $shapeCount)
     Assert-True ($sw.Elapsed.TotalSeconds -lt 20) ('trace sheet {0:N1} s' -f $sw.Elapsed.TotalSeconds)
+}
+It '2 層以上をまたぐ呼び出しは間の層に通過点を置いて、途中のノードの円や名前を貫かずに描く' {
+    # 連鎖 A → B → … → G。A・C・E・G はそれぞれ S3 を呼ぶ (S3 は G の右の層。A → S3 などは 6 層をまたぐ)
+    $id = '1-00000000-0000000000000000000000d7'
+    $segs = @()
+    for ($k = 0; $k -lt 7; $k++) {
+        $d = @{ id = ('d{0:x15}' -f $k); name = ('service-{0}' -f [char](65 + $k)); origin = 'AWS::ECS::Container'; trace_id = $id; start_time = 1000.0 + $k * 0.01; end_time = 1000.9 - $k * 0.01 }
+        if ($k -gt 0) { $d.parent_id = ('e{0:x15}' -f ($k - 1)) }
+        $s = @()
+        if ($k -lt 6) { $s += @{ id = ('e{0:x15}' -f $k); name = ('service-{0}' -f [char](66 + $k)); namespace = 'remote'; start_time = 1000.005 + $k * 0.01; end_time = 1000.895 - $k * 0.01 } }
+        if ($k % 2 -eq 0) { $s += @{ id = ('f{0:x15}' -f $k); name = 'S3'; namespace = 'aws'; start_time = 1000.5; end_time = 1000.52; aws = @{ operation = 'GetObject'; bucket_name = 'b' } } }
+        if ($s.Count) { $d.subsegments = $s }
+        $segs += @{ Id = $d.id; Document = $d }
+    }
+    $m = Get-Model (@{ Id = $id; Segments = $segs } | ConvertTo-Json -Depth 30)
+    $layout = Get-XRayTraceMapLayout (New-XRayTraceMapGraph $m)
+    Assert-Equal 'Large' $layout.Style 'one node per layer'
+    $s3 = @($layout.Graph.Nodes | Where-Object { $_.Name -eq 'S3' })[0]
+    Assert-Equal 8 $s3.Layer 'S3 right of service-G'
+    Assert-Equal 4 @($layout.Paths | Where-Object { $_.To.Name -eq 'S3' }).Count 'four callers of S3'
+    $ys = @($layout.Graph.Nodes | Where-Object { $_.Name -like 'service-*' } | ForEach-Object { [math]::Round($_.Y, 1) } | Sort-Object -Unique)
+    Assert-Equal 1 $ys.Count ('the call chain stays on one straight line: ' + ($ys -join ', '))
+    Assert-MapLayoutClean $layout 'deep chain'
+    # 呼び出し先に線が集まるときのラベルは呼び出し元の側に置く (4 本の 20 ms が S3 の手前で重ならない)
+    Assert-Equal 4 @($layout.EdgeLabels | Where-Object { $_.Text -eq '20 ms' }).Count 'labels of the converging calls'
+}
+It '推論セグメントのある呼び出しとない呼び出しの同じ呼び出し先は 1 つの円にまとめる' {
+    $id = '1-00000000-0000000000000000000000f1'
+    $doc = @{ id = 'f000000000000001'; name = 'svc'; origin = 'AWS::ECS::Container'; trace_id = $id; start_time = 1000.0; end_time = 1000.5; subsegments = @(
+        @{ id = 'f000000000000011'; name = 'DynamoDB'; namespace = 'aws'; start_time = 1000.1; end_time = 1000.15; aws = @{ operation = 'GetItem'; table_name = 'T' } },
+        @{ id = 'f000000000000012'; name = 'DynamoDB'; namespace = 'aws'; start_time = 1000.2; end_time = 1000.26; aws = @{ operation = 'PutItem'; table_name = 'T' } }
+    ) }
+    $inferred = @{ id = 'f000000000000021'; name = 'DynamoDB'; origin = 'AWS::DynamoDB::Table'; inferred = $true; parent_id = 'f000000000000011'; trace_id = $id; start_time = 1000.1; end_time = 1000.15 }
+    $m = Get-Model (@{ Id = $id; Segments = @(@{ Id = $doc.id; Document = $doc }, @{ Id = $inferred.id; Document = $inferred }) } | ConvertTo-Json -Depth 30)
+    $g = New-XRayTraceMapGraph $m
+    $dyn = @(Get-MapNode $g 'DynamoDB')
+    Assert-Equal 1 $dyn.Count 'one DynamoDB node'
+    Assert-Equal 2 $dyn[0].Count 'both calls counted'
+    Assert-Equal 'Inferred' $dyn[0].Kind 'inferred node'
+    Assert-Equal 2 (Get-MapEdge $g 'svc' 'DynamoDB')[0].Count 'one edge with both calls'
+}
+It '図の文字幅の見積もりと省略: Meiryo UI の字幅表は ASCII 95 文字分あり、省略してもサロゲート ペアを分けない' {
+    Assert-Equal 95 $script:XRayMapGlyphW.Count 'regular width table'
+    Assert-Equal 95 $script:XRayMapGlyphWBold.Count 'bold width table'
+    Assert-True ((Measure-XRayMapText 'あ' 10) -lt (Measure-XRayMapText '漢' 10)) 'kana narrower than kanji (Meiryo UI)'
+    Assert-True ((Measure-XRayMapText 'abc' 10 -Bold) -gt (Measure-XRayMapText 'abc' 10)) 'bold is wider'
+    $long = ('x' * 40) + [char]::ConvertFromUtf32(0x1F600) + ('y' * 40)
+    for ($w = 20; $w -le 200; $w += 7) {
+        $s = Get-XRayMapFitText $long 8 $w
+        Assert-True ((Measure-XRayMapText $s 8) -le $w + 0.01) ("fits {0} px" -f $w)
+        $body = $s.TrimEnd([char]0x2026)
+        if ($body.Length -gt 0) { Assert-True (-not [char]::IsHighSurrogate($body[$body.Length - 1])) 'no lone high surrogate' }
+    }
+}
+It 'PowerShell の変数名は大文字小文字を区別しないため、同じ関数の中で大文字小文字だけ違う変数名を使わない (取り違えの防止)' {
+    $found = [System.Collections.Generic.List[string]]::new()
+    foreach ($f in @(Get-ChildItem -LiteralPath (Join-Root 'scripts') -Filter '*.ps1')) {
+        $tokens = $null; $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
+        Assert-Equal 0 $errors.Count ('parse ' + $f.Name)
+        $scopes = @($ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) + @($ast)
+        foreach ($scope in $scopes) {
+            $seen = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.HashSet[string]]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($va in $scope.FindAll({ param($a) $a -is [System.Management.Automation.Language.VariableExpressionAst] }, $true)) {
+                # 関数の外 (スクリプト本体) を調べるときは、関数の中の変数を含めない
+                if ($scope -is [System.Management.Automation.Language.ScriptBlockAst]) {
+                    $p = $va.Parent; $inFn = $false
+                    while ($null -ne $p) { if ($p -is [System.Management.Automation.Language.FunctionDefinitionAst]) { $inFn = $true; break }; $p = $p.Parent }
+                    if ($inFn) { continue }
+                }
+                $nm = $va.VariablePath.UserPath
+                if (-not $seen.ContainsKey($nm)) { $seen[$nm] = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal) }
+                [void]$seen[$nm].Add($nm)
+            }
+            foreach ($kv in $seen.GetEnumerator()) {
+                if ($kv.Value.Count -gt 1) {
+                    $where = 'script'; if ($scope -is [System.Management.Automation.Language.FunctionDefinitionAst]) { $where = $scope.Name }
+                    $found.Add(('{0} / {1}: {2}' -f $f.Name, $where, (@($kv.Value) -join ' ')))
+                }
+            }
+        }
+    }
+    Assert-Equal '' ($found -join '; ') 'variables differing only in case'
 }
 
 Write-Host '自己時間 / バケット'
@@ -1208,7 +1376,8 @@ try {
         Assert-Equal ($summaryRow - 2) $sh.splitRow 'frozen through the last map row'
         Assert-Equal 2 $sh.splitCol 'name columns stay frozen'
         Assert-True $sh.freeze 'frozen panes'
-        Assert-True ((@($sh.cells | Where-Object { $_.c -eq 1 -and $_.v -like '*ノード 5 / 呼び出し 8 回*' })).Count -eq 1) 'legend counts'
+        $canvas = (Get-XRayTheme).MapCanvas
+        foreach ($cc in 1, 2, 3, 20) { Assert-Equal $canvas (Get-XlsxCell $sh ($titleRow + 1) $cc).fill ('map canvas fill in column {0}' -f $cc) }
         $fs = [IO.File]::OpenRead($path)
         try {
             $zip = [IO.Compression.ZipArchive]::new($fs, [IO.Compression.ZipArchiveMode]::Read)
@@ -1224,23 +1393,127 @@ try {
             $ns = [System.Xml.XmlNamespaceManager]::new($dr.NameTable)
             $ns.AddNamespace('xdr', 'http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing')
             $ns.AddNamespace('a', 'http://schemas.openxmlformats.org/drawingml/2006/main')
-            $circles = @($dr.SelectNodes('//xdr:sp[xdr:spPr/a:prstGeom/@prst="ellipse"]', $ns))
-            Assert-Equal 6 $circles.Count 'one circle per node (client + 5)'
-            $arrows = @($dr.SelectNodes('//xdr:cxnSp', $ns))
-            Assert-Equal 5 $arrows.Count 'one arrow per edge'
-            foreach ($ar in $arrows) { Assert-Equal 'triangle' $ar.spPr.ln.tailEnd.type 'arrow head' }
-            $descr = @($dr.SelectNodes('//xdr:cNvPr', $ns) | ForEach-Object { $_.descr })
-            Assert-True ($descr -contains 'inventory-service (AWS::ECS::Container)') 'full name kept as alt text'
-            $texts = @($dr.SelectNodes('//a:t', $ns) | ForEach-Object { $_.InnerText })
-            Assert-True ($texts -contains '4 回 · 平均 11 ms') ('edge label: ' + ($texts -join ' | '))
-            Assert-True ($texts -contains '420 ms') 'node latency'
-            $okColor = ConvertTo-XlsxRgbHex (Get-XRayTheme).MapOk
-            Assert-Equal $okColor $circles[1].spPr.ln.solidFill.srgbClr.val 'OK ring is green'
-            foreach ($anc in @($dr.SelectNodes('//xdr:from | //xdr:to', $ns))) {
-                Assert-True ([int]$anc.row -ge $titleRow -and [int]$anc.row -lt $sh.splitRow) ('shape row {0} inside the frozen map rows' -f $anc.row)
-                Assert-True ([int]$anc.col -ge 2) ('shape col {0} right of the frozen name columns' -f $anc.col)
+            # 凡例と図はそれぞれ 1 つのグループ。左上の 1 セルにだけ固定し (列幅に引きずられて伸び縮みしない)、凡例は固定列の中、図は C 列から右
+            $anchors = @($dr.wsDr.ChildNodes)
+            Assert-Equal 2 $anchors.Count 'legend group + map group'
+            Assert-Equal 0 @($dr.SelectNodes('//xdr:twoCellAnchor', $ns)).Count 'no shape stretched between two cells'
+            $legendAnc = $anchors[0]; $mapAnc = $anchors[1]
+            foreach ($anc in $anchors) {
+                Assert-Equal 'oneCellAnchor' $anc.LocalName 'anchored at one cell'
+                Assert-Equal $titleRow ([int]$anc.from.row) 'group starts on the first map row (0-based row = title row)'
+                Assert-Equal 1 @($anc.SelectNodes('xdr:grpSp', $ns)).Count 'one group per anchor'
             }
+            Assert-Equal 0 ([int]$legendAnc.from.col) 'legend inside the frozen columns'
+            Assert-Equal 2 ([int]$mapAnc.from.col) 'map right of the frozen name columns (column C)'
+            $legendW = [long]$legendAnc.ext.cx / 9525.0
+            Assert-True ($legendW + [long]$legendAnc.from.colOff / 9525.0 -lt 300) ('legend ({0:N0} px) fits in columns A-B' -f $legendW)
+            # 図の高さは固定する行の中に収まる (行の高さは 15 pt = 20 px)
+            $mapH = [long]$mapAnc.ext.cy / 9525.0
+            Assert-True ($mapH -le ($sh.splitRow - $titleRow) * 20.0 + 0.5) ('map ({0:N0} px) inside the frozen rows' -f $mapH)
+            $grp = $mapAnc.SelectSingleNode('xdr:grpSp', $ns)
+            Assert-Equal 'Trace map' $grp.nvGrpSpPr.cNvPr.name 'map group name'
+            $xfrm = $grp.grpSpPr.xfrm
+            Assert-Equal $xfrm.off.x $xfrm.chOff.x 'child coordinates are not shifted'
+            Assert-Equal $xfrm.ext.cx $xfrm.chExt.cx 'child coordinates are not scaled'
+            $circles = @($grp.SelectNodes('xdr:sp[xdr:spPr/a:prstGeom/@prst="ellipse"]', $ns))
+            Assert-Equal 6 $circles.Count 'one circle per node (client + 5): all OK, so each ring is one ellipse'
+            $arrows = @($grp.SelectNodes('xdr:sp[xdr:spPr/a:custGeom]', $ns))
+            Assert-Equal 5 $arrows.Count 'one line per edge'
+            foreach ($ar in $arrows) {
+                Assert-Equal 'triangle' $ar.spPr.ln.tailEnd.type 'arrow head'
+                Assert-Equal 'none' $ar.spPr.custGeom.pathLst.path.fill 'open path'
+                Assert-Equal $ar.spPr.xfrm.ext.cx $ar.spPr.custGeom.pathLst.path.w 'path coordinates = shape size'
+            }
+            $descr = @($dr.SelectNodes('//xdr:cNvPr', $ns) | ForEach-Object { $_.descr })
+            Assert-True (@($descr | Where-Object { $_ -like 'inventory-service (AWS::ECS::Container)*' }).Count -ge 1) 'full name kept as alt text'
+            Assert-True (@($descr | Where-Object { $_ -like 'orderdb@orders-proxy.proxy-cxxxxxxxxxxx.ap-northeast-1.rds.amazonaws.com (Database::SQL)*4 回*' }).Count -ge 1) 'long DB name kept in full as alt text'
+            $texts = @($dr.SelectNodes('//a:t', $ns) | ForEach-Object { $_.InnerText })
+            Assert-True ($texts -contains '194 ms') ('edge label: ' + ($texts -join ' | '))
+            Assert-True ($texts -notcontains '4 回 · 平均 11 ms') 'no label repeating the value of the callee circle'
+            Assert-True ($texts -contains '420ms') 'node latency'
+            Assert-True ($texts -contains 'ノード 5 / 呼び出し 8 回') 'legend counts'
+            $okColor = ConvertTo-XlsxRgbHex (Get-XRayTheme).MapOk
+            $svcRing = @($circles | Where-Object { $_.nvSpPr.cNvPr.descr -like 'order-service*' })[0]
+            Assert-Equal $okColor $svcRing.spPr.ln.solidFill.srgbClr.val 'OK ring is green'
         } finally { $fs.Dispose() }
+    }
+    It 'トレースマップの円の枠は状態の内訳 (OK・Throttle など) の割合で塗り分ける。図が高すぎるときは固定しない' {
+        # DynamoDB を 3 回呼び、そのうち 1 回がスロットリング
+        $subs = @(
+            @{ id = 's1'; name = 'DynamoDB'; namespace = 'aws'; start_time = 1000.1; end_time = 1000.15; aws = @{ operation = 'GetItem'; table_name = 'T' } },
+            @{ id = 's2'; name = 'DynamoDB'; namespace = 'aws'; start_time = 1000.2; end_time = 1000.25; throttle = $true; error = $true; aws = @{ operation = 'PutItem'; table_name = 'T' } },
+            @{ id = 's3'; name = 'DynamoDB'; namespace = 'aws'; start_time = 1000.3; end_time = 1000.35; aws = @{ operation = 'PutItem'; table_name = 'T' } }
+        )
+        $m = Get-Model (New-Doc $subs)
+        $models = [System.Collections.Generic.List[object]]::new()
+        $models.Add([pscustomobject]@{ SheetBase = 'donut'; Model = $m })
+        $path = Join-Path $outDir 'tracemap-donut.xlsx'
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $path -Buckets 20 -Region 'ap-northeast-1')
+        $dr = [xml]((Read-XlsxEntries $path)['xl/drawings/drawing1.xml'])
+        $ns = [System.Xml.XmlNamespaceManager]::new($dr.NameTable)
+        $ns.AddNamespace('xdr', 'http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing')
+        $ns.AddNamespace('a', 'http://schemas.openxmlformats.org/drawingml/2006/main')
+        $arcs = @($dr.SelectNodes('//xdr:sp[xdr:spPr/a:prstGeom/@prst="blockArc"]', $ns))
+        Assert-Equal 2 $arcs.Count 'OK segment + Throttle segment'
+        $theme = Get-XRayTheme
+        $adj = { param($sp, $n) [long](@($sp.spPr.prstGeom.avLst.gd | Where-Object { $_.name -eq $n })[0].fmla -replace '^val ', '') }
+        # 12 時 (270 度) から時計回り: OK 2/3 (270 → 150 度)、Throttle 1/3 (150 → 270 度)
+        Assert-Equal (ConvertTo-XlsxRgbHex $theme.MapOk) $arcs[0].spPr.solidFill.srgbClr.val 'first segment OK'
+        Assert-Equal 16200000 (& $adj $arcs[0] 'adj1') 'OK starts at 12 o''clock'
+        Assert-Equal 9000000 (& $adj $arcs[0] 'adj2') 'OK covers two thirds'
+        Assert-Equal (ConvertTo-XlsxRgbHex $theme.StatusFill['Throttle']) $arcs[1].spPr.solidFill.srgbClr.val 'second segment Throttle'
+        Assert-Equal 9000000 (& $adj $arcs[1] 'adj1') 'Throttle starts where OK ends'
+        Assert-Equal 16200000 (& $adj $arcs[1] 'adj2') 'Throttle ends at 12 o''clock'
+        Assert-True ((& $adj $arcs[0] 'adj3') -gt 0) 'ring thickness'
+        $texts = @($dr.SelectNodes('//a:t', $ns) | ForEach-Object { $_.InnerText })
+        Assert-True ($texts -contains 'Throttle 1 / 3') ('status breakdown under the name: ' + ($texts -join ' | '))
+        # 固定する高さの上限を超える図は固定しない (上部 4 行だけを固定する)
+        $saved = $script:XRayMapMaxFrozenPx
+        try {
+            $script:XRayMapMaxFrozenPx = 50.0
+            $path2 = Join-Path $outDir 'tracemap-tall.xlsx'
+            [void](Export-XRayTraceWorkbook -Models $models -OutputPath $path2 -Buckets 20 -Region 'ap-northeast-1')
+            Assert-Equal 4 (Read-XlsxWorkbook $path2).sheets[1].splitRow 'a very tall map is not frozen'
+        } finally { $script:XRayMapMaxFrozenPx = $saved }
+    }
+    It 'OpenXML の図形: グループ・自由曲線 (矢じり付き)・円弧の帯の調整値・塗りの透明度・1 行に複数の色の文字を書き出す' {
+        $wb = New-XlsxWorkbook; $ws = Add-XlsxWorksheet -Workbook $wb -Name 'shapes'
+        $g = Add-XlsxShapeGroup -Sheet $ws -Col 3 -Row 2 -OffsetX 4 -OffsetY 1 -Width 300 -Height 120 -Name 'G' -Description 'group'
+        $cmds = [System.Collections.Generic.List[object]]::new()
+        $cmds.Add(@('M', 10, 20)); $cmds.Add(@('L', 40, 20)); $cmds.Add(@('C', 80, 20, 80, 90, 120, 90))
+        Add-XlsxPath -Sheet $g -Commands $cmds -LineColor (ConvertTo-ExcelColor 140 140 140) -LineWidth 1.25 -Name 'P'
+        Add-XlsxShape -Sheet $g -X 150 -Y 10 -Width 40 -Height 40 -Geometry 'blockArc' -FillColor 0x0000FF -Adjust @{ adj3 = 10000; adj2 = 0; adj1 = 16200000 } -Name 'Arc'
+        Add-XlsxShape -Sheet $g -X 200 -Y 10 -Width 60 -Height 14 -FillColor 0xFFFFFF -FillAlpha 0.8 -Paragraphs @(@{ Runs = @(@{ Text = 'a'; Size = 7; Color = 0x000000 }, @{ Text = 'b'; Size = 7; Bold = $true; Color = 0x0000FF }) }) -Name 'Label'
+        Assert-True ($(try { Add-XlsxPath -Sheet $g -Commands @(,@('L', 1, 2)); $false } catch { $true })) 'a line must start with M'
+        Assert-True ($(try { Add-XlsxShapeGroup -Sheet $g -Width 1 -Height 1; $false } catch { $true })) 'no nested groups'
+        $path = Join-Path $outDir 'shapes.xlsx'
+        Save-XlsxWorkbook -Workbook $wb -Path $path
+        $dr = [xml]((Read-XlsxEntries $path)['xl/drawings/drawing1.xml'])
+        $ns = [System.Xml.XmlNamespaceManager]::new($dr.NameTable)
+        $ns.AddNamespace('xdr', 'http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing')
+        $ns.AddNamespace('a', 'http://schemas.openxmlformats.org/drawingml/2006/main')
+        $anc = $dr.wsDr.oneCellAnchor
+        Assert-Equal '2' $anc.from.col 'anchored at column C'
+        Assert-Equal '1' $anc.from.row 'anchored at row 2'
+        Assert-Equal ([string](4 * 9525)) $anc.from.colOff 'column offset'
+        Assert-Equal ([string](300 * 9525)) $anc.ext.cx 'group width'
+        $path0 = $dr.SelectSingleNode('//a:path', $ns)
+        Assert-Equal 'moveTo,lnTo,cubicBezTo' (@($path0.ChildNodes | ForEach-Object { $_.LocalName }) -join ',') 'path commands'
+        $sp = $dr.SelectSingleNode('//xdr:sp[xdr:nvSpPr/xdr:cNvPr/@name="P"]', $ns)
+        Assert-Equal $sp.spPr.xfrm.ext.cx $path0.w 'path width = shape width'
+        Assert-Equal 'triangle' $sp.spPr.ln.tailEnd.type 'arrow head at the end'
+        # 開始点 (10, 20) は線の外接矩形の左上 (線の太さの分の余白) からの位置
+        $pad = [math]::Max(2.0, 1.25 * 96.0 / 72.0)
+        Assert-Equal ([string][long][math]::Round($pad * 9525)) $path0.moveTo.pt.x 'start x relative to the bounds'
+        $arc = $dr.SelectSingleNode('//xdr:sp[xdr:nvSpPr/xdr:cNvPr/@name="Arc"]', $ns)
+        Assert-Equal 'adj1,adj2,adj3' (@($arc.spPr.prstGeom.avLst.gd | ForEach-Object { $_.name }) -join ',') 'adjust values in a fixed order'
+        Assert-Equal 'val 16200000' @($arc.spPr.prstGeom.avLst.gd)[0].fmla 'start angle'
+        $lbl = $dr.SelectSingleNode('//xdr:sp[xdr:nvSpPr/xdr:cNvPr/@name="Label"]', $ns)
+        Assert-Equal '80000' $lbl.spPr.solidFill.srgbClr.alpha.val 'fill opacity'
+        $runs = @($lbl.txBody.p.r)
+        Assert-Equal 2 $runs.Count 'two runs in one paragraph'
+        Assert-Equal '1' $runs[1].rPr.b 'second run bold'
+        Assert-Equal 'FF0000' $runs[1].rPr.solidFill.srgbClr.val 'second run color'
     }
     It 'NoTraceMap ではトレースマップを描かず、従来どおり上部 4 行を固定する。C# と PowerShell の出力は図を含めて同じ' {
         $models = [System.Collections.Generic.List[object]]::new()

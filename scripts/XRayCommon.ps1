@@ -74,16 +74,16 @@ function Read-ToolTextFile {
 function ConvertFrom-ToolTextBytes {
     param([byte[]]$Bytes, [string]$Path, [System.Text.Encoding]$Fallback)
     $n = $Bytes.Length
-    if ($n -ge 4 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE -and $bytes[2] -eq 0x00 -and $bytes[3] -eq 0x00) { return [System.Text.Encoding]::UTF32.GetString($bytes, 4, $n - 4) }
-    if ($n -ge 4 -and $bytes[0] -eq 0x00 -and $bytes[1] -eq 0x00 -and $bytes[2] -eq 0xFE -and $bytes[3] -eq 0xFF) { return ([System.Text.UTF32Encoding]::new($true, $true)).GetString($bytes, 4, $n - 4) }
-    if ($n -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { return [System.Text.Encoding]::UTF8.GetString($bytes, 3, $n - 3) }
-    if ($n -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) { return [System.Text.Encoding]::Unicode.GetString($bytes, 2, $n - 2) }
-    if ($n -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) { return [System.Text.Encoding]::BigEndianUnicode.GetString($bytes, 2, $n - 2) }
+    if ($n -ge 4 -and $Bytes[0] -eq 0xFF -and $Bytes[1] -eq 0xFE -and $Bytes[2] -eq 0x00 -and $Bytes[3] -eq 0x00) { return [System.Text.Encoding]::UTF32.GetString($Bytes, 4, $n - 4) }
+    if ($n -ge 4 -and $Bytes[0] -eq 0x00 -and $Bytes[1] -eq 0x00 -and $Bytes[2] -eq 0xFE -and $Bytes[3] -eq 0xFF) { return ([System.Text.UTF32Encoding]::new($true, $true)).GetString($Bytes, 4, $n - 4) }
+    if ($n -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF) { return [System.Text.Encoding]::UTF8.GetString($Bytes, 3, $n - 3) }
+    if ($n -ge 2 -and $Bytes[0] -eq 0xFF -and $Bytes[1] -eq 0xFE) { return [System.Text.Encoding]::Unicode.GetString($Bytes, 2, $n - 2) }
+    if ($n -ge 2 -and $Bytes[0] -eq 0xFE -and $Bytes[1] -eq 0xFF) { return [System.Text.Encoding]::BigEndianUnicode.GetString($Bytes, 2, $n - 2) }
     $strict = [System.Text.UTF8Encoding]::new($false, $true)
-    try { return $strict.GetString($bytes) } catch [System.Text.DecoderFallbackException] { Write-Verbose $_.Exception.Message }
+    try { return $strict.GetString($Bytes) } catch [System.Text.DecoderFallbackException] { Write-Verbose $_.Exception.Message }
     if ($null -eq $Fallback) { $Fallback = Get-ToolAnsiEncoding }
     Write-Warning ('{0} は UTF-8 ではないため {1} として読み込みました。文字化けする場合は UTF-8 で保存し直してください。' -f $Path, $Fallback.WebName)
-    return $Fallback.GetString($bytes)
+    return $Fallback.GetString($Bytes)
 }
 
 $script:JsonParserKind = $null
@@ -1261,6 +1261,8 @@ function Get-XRayTheme {
         InProgress  = (& $c 222 222 222)
         MapOk       = (& $c 46 125 50)      # トレースマップの正常 (コンソールの緑の枠に合わせる)
         MapInferred = (& $c 234 234 234)    # トレースマップの記録のない呼び出し先 (推論ノード) の塗り
+        MapCanvas   = (& $c 248 248 248)    # トレースマップの地 (固定表示する行の背景。名前やラベルの背景も同じ色)
+        MapEdge     = (& $c 140 140 140)    # トレースマップの矢印 (正常)
         StatusFill  = @{
             'Fault'    = (& $c 158 42 43)
             'Error'    = (& $c 180 105 31)

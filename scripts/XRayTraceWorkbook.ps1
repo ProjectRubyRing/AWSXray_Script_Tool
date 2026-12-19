@@ -11,6 +11,8 @@
 # 列の配置 (トレースシート)
 $script:ColNo = 1; $script:ColName = 2; $script:ColCat = 3; $script:ColStatus = 4; $script:ColHttp = 5
 $script:ColStart = 6; $script:ColDur = 7; $script:ColSelf = 8; $script:ColTimeline = 9
+# トレースマップを固定表示する高さの上限 (ピクセル。倍率 100%)。これより高い図は固定しない
+$script:XRayMapMaxFrozenPx = 400.0
 
 function Get-OverallStatus {
     # トレース全体の状態: Fault > Throttle > Error > Pending > OK の順で最も重いもの (ノードを 1 回だけ走査する)
@@ -224,45 +226,46 @@ function Write-XRayTimelineTable {
 }
 
 function Write-XRayTraceMapSection {
-    # トレースマップの見出し・凡例 (A〜B 列) と図 (C 列から右) を Row から書く。戻り値: @{ FirstRow; LastRow; Layout }
-    # 図は C 列から右に置く。A〜B 列 (名前の列) は横スクロールしても固定のままなので、図が固定列をまたいで切れない。
+    # トレースマップの見出しと図を Row から書く。戻り値: @{ FirstRow; LastRow; Layout; Services; Calls; Height (図の行の高さ。ピクセル) }
+    # 図形は 2 つのグループに分ける: 凡例は固定列 (A〜B 列) の中、図は C 列から右 (横にスクロールすると下の詳細と一緒に動く)。
+    # 固定列の境界をまたぐ図形は横スクロールで分断されるため、どちらのグループも境界をまたがない。
+    # 図の円・矢印・名前は 1 つのグループの中で位置を決めるため、列幅の見積もりや表示倍率が実際と違っても互いにずれない。
     param($Ws, $Model, [int]$Row, [int]$LastCol, $Theme)
     $T = $Theme
-    Write-XRaySectionTitle -Ws $Ws -Row $Row -Text 'トレースマップ' -Note 'X-Ray コンソールのトレースマップを、このトレースの Raw data から再現 (ノード = サービス、灰色の円 = 記録のない呼び出し先)。DB の借り受け・接続とローカルの処理は含めません。この図は固定表示で、下の詳細だけがスクロールします。' -LastCol $LastCol -Theme $T
+    Write-XRaySectionTitle -Ws $Ws -Row $Row -Text 'トレースマップ' -Note 'X-Ray コンソールのトレースマップを、このトレースの Raw data から再現 (円 = サービス、円の枠 = 状態の内訳、灰色の円 = 記録のない呼び出し先)。DB の借り受け・接続とローカルの処理は含めません。図は固定表示で、下の詳細だけがスクロールします。' -LastCol $LastCol -Theme $T
     $graph = New-XRayTraceMapGraph $Model
     $layout = Get-XRayTraceMapLayout $graph
-    $first = $Row + 1
-    $rowPt = 15.0
-    $rowPx = $rowPt * 96.0 / 72.0
-    $mapRows = [int][math]::Max(9.0, [math]::Ceiling($layout.Height / $rowPx))
-    $last = $first + $mapRows - 1
-    for ($r = $first; $r -le $last; $r++) { Set-XlsxRowHeight -Sheet $Ws -Row $r -Height $rowPt }
-    # 凡例
     $calls = 0
     foreach ($e in $graph.Edges) { $calls += $e.Count }
     $services = 0
     foreach ($g in $graph.Nodes) { if ($g.Kind -ne 'Client') { $services++ } }
-    $legend = [System.Collections.Generic.List[object]]::new()
-    $legend.Add(@('凡例 (円の枠の色 = 状態)', $T.Sub, $true))
-    $legend.Add(@(([string][char]0x25CF + '  正常 (OK)'), $T.MapOk, $false))
-    $legend.Add(@(([string][char]0x25CF + '  エラー (4xx)'), $T.StatusFill['Error'], $false))
-    $legend.Add(@(([string][char]0x25CF + '  スロットル (429)'), $T.StatusFill['Throttle'], $false))
-    $legend.Add(@(([string][char]0x25CF + '  障害 (5xx)'), $T.StatusFill['Fault'], $false))
-    $legend.Add(@('円の中: 平均所要 / 回数', $T.Sub, $false))
-    $legend.Add(@('矢印: 呼び出し (回数・平均所要)', $T.Sub, $false))
-    $legend.Add(@('灰色の円: 記録のない呼び出し先', $T.Sub, $false))
-    $legend.Add(@(('ノード {0} / 呼び出し {1} 回' -f $services, $calls), $T.Ink, $true))
-    for ($i = 0; $i -lt $legend.Count -and $first + $i -le $last; $i++) {
-        $lr = $first + $i
-        Set-XlsxCell -Sheet $Ws -Row $lr -Col 1 -Value $legend[$i][0] -AsText
-        Set-XlsxStyle -Sheet $Ws -R1 $lr -C1 1 -R2 $lr -C2 1 -FontColor $legend[$i][1] -FontSize 9 -Bold $legend[$i][2] -VAlign 'center'
-    }
+    $first = $Row + 1
+    $rowPt = 15.0
+    $rowPx = $rowPt * 96.0 / 72.0
+    # 凡例 (固定列の中。A 列の左端から。A〜B 列の幅は最小でも約 310 px あり、凡例の幅 240 px が収まる)
+    $legend = Add-XlsxShapeGroup -Sheet $Ws -Col 1 -Row $first -OffsetX 6 -OffsetY 2 -Width 240 -Height 120 -Name 'Trace map legend' -Description 'トレースマップの凡例'
+    $legendH = Add-XRayTraceMapLegend -Target $legend -Layout $layout -Theme $T -Services $services -Calls $calls
+    $legend.Height = $legendH
+    $mapRows = [int][math]::Max([math]::Ceiling(($legendH + 6.0) / $rowPx), [math]::Ceiling(($layout.Height + 2.0) / $rowPx))
+    $last = $first + $mapRows - 1
+    for ($r = $first; $r -le $last; $r++) { Set-XlsxRowHeight -Sheet $Ws -Row $r -Height $rowPt }
+    # 図の地: 固定表示する行を淡いグレーで塗る (図が詳細の列より広いときは図の右端まで)
+    $mapLeft = (Get-XlsxColumnLeft $Ws 3) + 6.0
+    $canvasCol = $LastCol
+    $acc = Get-XlsxColumnLeft $Ws ($LastCol + 1)
+    while ($acc -lt $mapLeft + $layout.Width + 8.0 -and $canvasCol -lt 16384) { $canvasCol++; $acc += Get-XlsxColumnPixels $Ws $canvasCol }
+    Set-XlsxStyle -Sheet $Ws -R1 $first -C1 1 -R2 $last -C2 $canvasCol -FillColor $T.MapCanvas
     # 固定表示の下端
-    Set-XlsxBorder -Sheet $Ws -R1 $last -C1 1 -R2 $last -C2 $LastCol -EdgeMask 8 -Style 'thin' -Color $T.Rule
-    $originX = (Get-XlsxColumnLeft $Ws 3) + 6.0
-    $originY = Get-XlsxRowTop $Ws $first
-    Add-XRayTraceMapShapes -Ws $Ws -Layout $layout -OriginX $originX -OriginY $originY -Theme $T
-    return [pscustomobject]@{ FirstRow = $first; LastRow = $last; Layout = $layout }
+    Set-XlsxBorder -Sheet $Ws -R1 $last -C1 1 -R2 $last -C2 $canvasCol -EdgeMask 8 -Style 'thin' -Color $T.Rule
+    if ($layout.Nodes.Count -gt 0) {
+        $map = Add-XlsxShapeGroup -Sheet $Ws -Col 3 -Row $first -OffsetX 6 -OffsetY 0 -Width $layout.Width -Height $layout.Height -Name 'Trace map' -Description ('トレースマップ: ノード {0} / 呼び出し {1} 回' -f $services, $calls)
+        Add-XRayTraceMapShapes -Target $map -Layout $layout -Theme $T
+    } else {
+        # 図にできるノードがない (空のグループは Excel が修復対象にするため作らない)
+        Set-XlsxCell -Sheet $Ws -Row $first -Col 3 -Value '図にできる呼び出しがありません (タイムラインを参照)' -AsText
+        Set-XlsxStyle -Sheet $Ws -R1 $first -C1 3 -FontColor $T.Sub -FontSize 9
+    }
+    return [pscustomobject]@{ FirstRow = $first; LastRow = $last; Layout = $layout; Services = $services; Calls = $calls; Height = $mapRows * $rowPx }
 }
 
 function Write-TraceSheet {
@@ -374,11 +377,12 @@ function Write-TraceSheet {
     Set-XlsxStyle -Sheet $Ws -R1 3 -C1 1 -FontColor $T.Sub
 
     # ---- トレースマップ (上部に固定表示し、下の詳細だけをスクロールさせる)
+    # 長い呼び出しが多いなどで図が非常に高いときは固定しない (固定すると下の詳細を読む範囲がほとんど残らない。図はシートの上部にある)
     $row = 5
     $freezeRow = 4
     if (-not $NoTraceMap) {
         $map = Write-XRayTraceMapSection -Ws $Ws -Model $Model -Row $row -LastCol $lastCol -Theme $T
-        $freezeRow = $map.LastRow
+        if ($map.Height -le $script:XRayMapMaxFrozenPx) { $freezeRow = $map.LastRow }
         $row = $map.LastRow + 2
     }
 

@@ -102,15 +102,14 @@ function Get-XRayNodeCategory {
     # トレースに書かれている事実 (サブセグメント名・sql 属性・db.* 属性・namespace) だけで判定し、推測で DB 処理を作り出さない。
     param($Node, $Attr)
     $doc = $Node.Doc
-    $attr = $Attr
-    if ($null -eq $attr) { $attr = Get-XRayAttributeIndex $doc }
+    if ($null -eq $Attr) { $Attr = Get-XRayAttributeIndex $doc }
     # 名前の候補 (Get-XRayNameCandidates と同じ): サブセグメント名、code.function、code.namespace + '.' + code.function
     # 性能: ノードごとに呼ぶため、候補作り・正規表現の照合で関数を呼ばない
     $name = [string]$Node.Name
-    $cns = [string]$attr['code.namespace']
+    $cns = [string]$Attr['code.namespace']
     $cands = [System.Collections.Generic.List[string]]::new(3)
     if ($name) { $cands.Add($name.Trim()) }
-    $fn = [string]$attr['code.function']
+    $fn = [string]$Attr['code.function']
     if ($fn) { $cands.Add($fn); if ($cns) { $cands.Add($cns + '.' + $fn) } }
     # 性能: Get-Val (関数呼び出し) ではなく辞書を直接引く (存在しないキーは $null)
     $sql = $doc['sql']
@@ -119,8 +118,8 @@ function Get-XRayNodeCategory {
     if ($hasSql) { $sqlText = [string]$sql['sanitized_query'] }
     # X-Ray の sql 属性 (本文または preparation) と、文そのもの (db.statement / db.query.text) はクエリ。
     # db.operation だけの getConnection は借り受けのままにする (操作名が SELECT とは限らない)。
-    $hasQueryText = $sqlText.Trim().Length -gt 0 -or ($hasSql -and $sql['preparation']) -or $attr.ContainsKey('db.statement') -or $attr.ContainsKey('db.query.text')
-    $hasDbAttr = $hasQueryText -or $hasSql -or $attr.ContainsKey('db.system') -or $attr.ContainsKey('db.system.name') -or $attr.ContainsKey('db.operation')
+    $hasQueryText = $sqlText.Trim().Length -gt 0 -or ($hasSql -and $sql['preparation']) -or $Attr.ContainsKey('db.statement') -or $Attr.ContainsKey('db.query.text')
+    $hasDbAttr = $hasQueryText -or $hasSql -or $Attr.ContainsKey('db.system') -or $Attr.ContainsKey('db.system.name') -or $Attr.ContainsKey('db.operation')
     $ns = [string]$doc['namespace']
     $aws = $doc['aws']; if ($aws -isnot [System.Collections.IDictionary]) { $aws = $null }
     $httpRequest = $doc['http']
@@ -222,10 +221,9 @@ function Get-XRayQuerySignature {
     $sqlDoc = $Doc['sql']
     if ($sqlDoc -is [System.Collections.IDictionary]) { $sql = [string]$sqlDoc['sanitized_query'] }
     if (-not $sql) {
-        $attr = $Attr
-        if ($null -eq $attr) { $attr = Get-XRayAttributeIndex $Doc }
-        $sql = [string]$attr['db.query.text']
-        if (-not $sql) { $sql = [string]$attr['db.statement'] }
+        if ($null -eq $Attr) { $Attr = Get-XRayAttributeIndex $Doc }
+        $sql = [string]$Attr['db.query.text']
+        if (-not $sql) { $sql = [string]$Attr['db.statement'] }
     }
     if ($sql.Trim()) { return 'sql:' + $sql.Trim() }
     $aws = $Doc['aws']

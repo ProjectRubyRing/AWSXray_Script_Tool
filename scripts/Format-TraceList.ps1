@@ -471,14 +471,14 @@ $parsedEntries = if ($useClipboard) {
     foreach ($f in $fileList) {
         Write-Host ("入力: {0}" -f $f.FullName)
         try {
-            $t = Read-ToolTextFile -Path $f.FullName
-            if ((Get-ClipboardContentKind $t) -eq 'json') {
+            $fileText = Read-ToolTextFile -Path $f.FullName
+            if ((Get-ClipboardContentKind $fileText) -eq 'json') {
                 $rawJsonInputs++
                 $failedFiles++
                 Write-Warning ('{0} は Raw data (JSON) のようです。input\json に置いて 2_ConvertJsonToExcel.bat で変換してください。' -f $f.Name)
                 continue
             }
-            $fileEntries = Read-TraceListEntries -Text $t -Source $f.Name -Csv:($f.Extension -eq '.csv')
+            $fileEntries = Read-TraceListEntries -Text $fileText -Source $f.Name -Csv:($f.Extension -eq '.csv')
             if ($null -eq $fileEntries) {
                 $failedFiles++
                 Write-Warning ('{0} に有効な行がありません。トレース ID を含む範囲をコピーしてください。' -f $f.Name)

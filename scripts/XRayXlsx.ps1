@@ -634,16 +634,46 @@ function Get-XlsxRowTop {
     return $acc
 }
 
+function Add-XlsxShapeGroup {
+    # 図形のグループを追加する。グループ全体を 1 つのセル (Col, Row: 1 始まり) の左上 + オフセット (ピクセル) に固定し、大きさを EMU で持つ。
+    # 子の図形は -Sheet にこのグループを渡して Add-XlsxShape / Add-XlsxPath / Add-XlsxConnector で追加し、位置はグループの左上からのピクセルで指定する。
+    # 子どうしの位置関係は列幅・行の高さの見積もりに左右されない (Excel の実際の列幅・表示倍率・DPI が見積もりと違っても、円と矢印がずれない)。
+    param($Sheet, [int]$Col = 1, [int]$Row = 1, [double]$OffsetX = 0, [double]$OffsetY = 0, [double]$Width = 0, [double]$Height = 0,
+        [string]$Name = 'Group', [string]$Description = '')
+    if ($Sheet.Kind -eq 'Group') { throw 'グループの入れ子には対応していません。' }
+    if ($Col -lt 1 -or $Col -gt 16384 -or $Row -lt 1 -or $Row -gt 1048576) { throw ('Excel のセル範囲外です: ({0},{1})' -f $Row, $Col) }
+    $g = [pscustomobject]@{
+        Kind = 'Group'; Col = $Col; Row = $Row; OffsetX = [math]::Max(0.0, $OffsetX); OffsetY = [math]::Max(0.0, $OffsetY)
+        Width = $Width; Height = $Height; Name = $Name; Description = $Description
+        Shapes = [System.Collections.Generic.List[object]]::new()
+    }
+    $Sheet.Shapes.Add($g)
+    return $g
+}
+
 function Add-XlsxShape {
-    # 図形 (楕円・四角・角丸四角) を追加する。FillColor / LineColor が $null なら塗り・線なし。
-    # Paragraphs: @{ Text; Size (pt); Bold; Color } の配列 (1 要素 = 1 行)
+    # 図形 (楕円・四角・角丸四角・円弧の帯) を追加する。Sheet はシート、または Add-XlsxShapeGroup のグループ (位置はグループの左上から)。
+    # FillColor / LineColor が $null なら塗り・線なし。FillAlpha: 塗りの不透明度 (0〜1)。
+    # Adjust: 図形の調整値 (名前 → 値)。例: blockArc (円弧の帯) は adj1 = 開始角、adj2 = 終了角 (1/60000 度。3 時の方向が 0 で時計回り)、
+    #   adj3 = 帯の太さ (図形の短辺に対する割合 × 100000)。
+    # Paragraphs: 1 要素 = 1 行。@{ Text; Size (pt); Bold; Color }、または 1 行に色や太さの違う文字を並べる @{ Runs = @(@{ Text; Size; Bold; Color }, ...) }
     param($Sheet, [double]$X, [double]$Y, [double]$Width, [double]$Height, [string]$Geometry = 'rect',
-        $FillColor = $null, $LineColor = $null, [double]$LineWidth = 1.0, [switch]$LineDash,
+        $FillColor = $null, [double]$FillAlpha = 1.0, $LineColor = $null, [double]$LineWidth = 1.0, [switch]$LineDash,
+        $Adjust = $null,
         $Paragraphs = @(), [string]$HAlign = 'ctr', [string]$VAnchor = 'ctr', [string]$FontName = '',
         [string]$Name = 'Shape', [string]$Description = '')
+    $adj = $null
+    if ($null -ne $Adjust) {
+        # 保存する XML の順序を決定的にする (Hashtable の列挙順に依存しない)
+        $keys = [string[]]@($Adjust.Keys)
+        [Array]::Sort($keys, [StringComparer]::Ordinal)
+        $adj = [System.Collections.Generic.List[object]]::new()
+        foreach ($k in $keys) { $adj.Add(@($k, [long]$Adjust[$k])) }
+    }
     $Sheet.Shapes.Add([pscustomobject]@{
         Kind = 'Shape'; X = $X; Y = $Y; Width = $Width; Height = $Height; Geometry = $Geometry
-        FillColor = $FillColor; LineColor = $LineColor; LineWidth = $LineWidth; LineDash = [bool]$LineDash
+        FillColor = $FillColor; FillAlpha = $FillAlpha; LineColor = $LineColor; LineWidth = $LineWidth; LineDash = [bool]$LineDash
+        Adjust = $adj
         Paragraphs = @($Paragraphs); HAlign = $HAlign; VAnchor = $VAnchor; FontName = $FontName
         Name = $Name; Description = $Description
     })
@@ -659,96 +689,231 @@ function Add-XlsxConnector {
     })
 }
 
+function Add-XlsxPath {
+    # 開いた線 (直線と 3 次ベジェ曲線の連なり) を追加する。終点に矢じりを付ける (-NoArrow で付けない)。
+    # Commands: @('M', x, y) / @('L', x, y) / @('C', x1, y1, x2, y2, x, y) の並び (ピクセル。先頭は M)。List[object] などの入れ物に入れて渡す。
+    param($Sheet, $Commands, $LineColor = 0, [double]$LineWidth = 1.0, [switch]$NoArrow, [switch]$LineDash,
+        [string]$Name = 'Path', [string]$Description = '')
+    $cmds = [System.Collections.Generic.List[object]]::new()
+    foreach ($c in $Commands) {
+        $op = [string]$c[0]
+        $n = switch ($op) { 'M' { 2 } 'L' { 2 } 'C' { 6 } default { -1 } }
+        if ($n -lt 0 -or $c.Count -ne $n + 1) { throw ('線の指定が正しくありません: {0}' -f ($c -join ' ')) }
+        if ($cmds.Count -eq 0 -and $op -ne 'M') { throw '線の指定は M (始点) から始めてください。' }
+        $pts = [double[]]::new($n)
+        for ($i = 0; $i -lt $n; $i++) { $pts[$i] = [double]$c[$i + 1] }
+        $cmds.Add([pscustomobject]@{ Op = $op; Pts = $pts })
+    }
+    if ($cmds.Count -lt 2) { throw '線には始点と 1 つ以上の線分が必要です。' }
+    $Sheet.Shapes.Add([pscustomobject]@{
+        Kind = 'Path'; Commands = $cmds.ToArray(); LineColor = $LineColor; LineWidth = $LineWidth
+        Arrow = (-not $NoArrow); LineDash = [bool]$LineDash; Name = $Name; Description = $Description
+    })
+}
+
+function Get-XlsxShapeBounds {
+    # 図形の外接矩形 @(左, 上, 右, 下) (入れ物の左上からのピクセル)。線は制御点も含める (曲線は制御点の凸包の内側にある)
+    param($Shape)
+    switch ($Shape.Kind) {
+        'Connector' {
+            return @([math]::Min($Shape.X1, $Shape.X2), [math]::Min($Shape.Y1, $Shape.Y2), [math]::Max($Shape.X1, $Shape.X2), [math]::Max($Shape.Y1, $Shape.Y2))
+        }
+        'Path' {
+            $l = [double]::MaxValue; $t = [double]::MaxValue; $r = [double]::MinValue; $b = [double]::MinValue
+            foreach ($c in $Shape.Commands) {
+                for ($i = 0; $i -lt $c.Pts.Count; $i += 2) {
+                    $x = $c.Pts[$i]; $y = $c.Pts[$i + 1]
+                    if ($x -lt $l) { $l = $x }; if ($x -gt $r) { $r = $x }
+                    if ($y -lt $t) { $t = $y }; if ($y -gt $b) { $b = $y }
+                }
+            }
+            # 水平・垂直の線でも大きさが 0 にならないよう、線の太さの分だけ広げる
+            $pad = [math]::Max(2.0, [double]$Shape.LineWidth * 96.0 / 72.0)
+            return @(($l - $pad), ($t - $pad), ($r + $pad), ($b + $pad))
+        }
+        default { return @($Shape.X, $Shape.Y, ($Shape.X + $Shape.Width), ($Shape.Y + $Shape.Height)) }
+    }
+}
+
+function Get-XlsxLineXml {
+    param($Color, [double]$Width, [bool]$Dash, [bool]$Arrow, [bool]$Round)
+    if ($null -eq $Color) { return '<a:ln><a:noFill/></a:ln>' }
+    $w = [long][math]::Round($Width * 12700)
+    $x = '<a:ln w="' + $w + '"'
+    if ($Round) { $x += ' cap="rnd"' }
+    $x += '><a:solidFill><a:srgbClr val="' + (ConvertTo-XlsxRgbHex $Color) + '"/></a:solidFill>'
+    if ($Dash) { $x += '<a:prstDash val="dash"/>' }
+    if ($Round) { $x += '<a:round/>' }
+    if ($Arrow) { $x += '<a:tailEnd type="triangle" w="med" len="med"/>' }
+    return $x + '</a:ln>'
+}
+
+function Get-XlsxFillXml {
+    param($Color, [double]$Alpha = 1.0)
+    if ($null -eq $Color) { return '<a:noFill/>' }
+    $x = '<a:solidFill><a:srgbClr val="' + (ConvertTo-XlsxRgbHex $Color) + '"'
+    if ($Alpha -lt 1.0) {
+        $a = [int][math]::Round([math]::Max(0.0, $Alpha) * 100000)
+        return $x + '><a:alpha val="' + $a + '"/></a:srgbClr></a:solidFill>'
+    }
+    return $x + '/></a:solidFill>'
+}
+
+function Add-XlsxAnchorFromXml {
+    param([Text.StringBuilder]$Sb, [string]$Tag, $A)
+    [void]$Sb.Append('<xdr:').Append($Tag).Append('><xdr:col>').Append($A[0]).Append('</xdr:col><xdr:colOff>').Append($A[1])
+    [void]$Sb.Append('</xdr:colOff><xdr:row>').Append($A[2]).Append('</xdr:row><xdr:rowOff>').Append($A[3]).Append('</xdr:rowOff></xdr:').Append($Tag).Append('>')
+}
+
+function Add-XlsxShapeXml {
+    # 図形 1 つ (xdr:sp / xdr:cxnSp) の XML を Sb に追加する。
+    # BaseX / BaseY: 図形の座標の原点 (シートまたはグループの左上) のシート上のピクセル位置 (a:xfrm の値にだけ使う)
+    param([Text.StringBuilder]$Sb, $Shape, [double]$BaseX, [double]$BaseY, [int]$Id)
+    $emu = $script:XlsxEmuPerPx
+    $name = ConvertTo-XlsxXmlText ([string]$Shape.Name) -Attribute
+    $descr = ConvertTo-XlsxXmlText ([string]$Shape.Description) -Attribute
+    if ($Shape.Kind -eq 'Connector') {
+        $minX = [math]::Min($Shape.X1, $Shape.X2); $minY = [math]::Min($Shape.Y1, $Shape.Y2)
+        $maxX = [math]::Max($Shape.X1, $Shape.X2); $maxY = [math]::Max($Shape.Y1, $Shape.Y2)
+        [void]$Sb.Append('<xdr:cxnSp macro=""><xdr:nvCxnSpPr><xdr:cNvPr id="').Append($Id).Append('" name="').Append($name).Append('" descr="').Append($descr).Append('"/><xdr:cNvCxnSpPr/></xdr:nvCxnSpPr>')
+        [void]$Sb.Append('<xdr:spPr><a:xfrm')
+        if ($Shape.X2 -lt $Shape.X1) { [void]$Sb.Append(' flipH="1"') }
+        if ($Shape.Y2 -lt $Shape.Y1) { [void]$Sb.Append(' flipV="1"') }
+        [void]$Sb.Append('><a:off x="').Append([long][math]::Round(($BaseX + $minX) * $emu)).Append('" y="').Append([long][math]::Round(($BaseY + $minY) * $emu))
+        [void]$Sb.Append('"/><a:ext cx="').Append([long][math]::Round(($maxX - $minX) * $emu)).Append('" cy="').Append([long][math]::Round(($maxY - $minY) * $emu)).Append('"/></a:xfrm>')
+        [void]$Sb.Append('<a:prstGeom prst="straightConnector1"><a:avLst/></a:prstGeom>')
+        [void]$Sb.Append((Get-XlsxLineXml $Shape.LineColor $Shape.LineWidth $false $Shape.Arrow $false))
+        [void]$Sb.Append('</xdr:spPr></xdr:cxnSp>')
+        return
+    }
+    if ($Shape.Kind -eq 'Path') {
+        $bd = Get-XlsxShapeBounds $Shape
+        $cx = [long][math]::Round(($bd[2] - $bd[0]) * $emu); $cy = [long][math]::Round(($bd[3] - $bd[1]) * $emu)
+        [void]$Sb.Append('<xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="').Append($Id).Append('" name="').Append($name).Append('" descr="').Append($descr).Append('"/><xdr:cNvSpPr/></xdr:nvSpPr>')
+        [void]$Sb.Append('<xdr:spPr><a:xfrm><a:off x="').Append([long][math]::Round(($BaseX + $bd[0]) * $emu)).Append('" y="').Append([long][math]::Round(($BaseY + $bd[1]) * $emu))
+        [void]$Sb.Append('"/><a:ext cx="').Append($cx).Append('" cy="').Append($cy).Append('"/></a:xfrm>')
+        # 線の座標は外接矩形の左上からの EMU (パスの座標系 = 図形の大きさ)
+        [void]$Sb.Append('<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="l" t="t" r="r" b="b"/><a:pathLst><a:path w="').Append($cx).Append('" h="').Append($cy).Append('" fill="none">')
+        foreach ($c in $Shape.Commands) {
+            $tag = switch ($c.Op) { 'M' { 'moveTo' } 'L' { 'lnTo' } default { 'cubicBezTo' } }
+            [void]$Sb.Append('<a:').Append($tag).Append('>')
+            for ($i = 0; $i -lt $c.Pts.Count; $i += 2) {
+                [void]$Sb.Append('<a:pt x="').Append([long][math]::Round(($c.Pts[$i] - $bd[0]) * $emu)).Append('" y="').Append([long][math]::Round(($c.Pts[$i + 1] - $bd[1]) * $emu)).Append('"/>')
+            }
+            [void]$Sb.Append('</a:').Append($tag).Append('>')
+        }
+        [void]$Sb.Append('</a:path></a:pathLst></a:custGeom><a:noFill/>')
+        [void]$Sb.Append((Get-XlsxLineXml $Shape.LineColor $Shape.LineWidth $Shape.LineDash $Shape.Arrow $true))
+        [void]$Sb.Append('</xdr:spPr></xdr:sp>')
+        return
+    }
+    $cx = [long][math]::Round($Shape.Width * $emu); $cy = [long][math]::Round($Shape.Height * $emu)
+    [void]$Sb.Append('<xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="').Append($Id).Append('" name="').Append($name).Append('" descr="').Append($descr).Append('"/><xdr:cNvSpPr/></xdr:nvSpPr>')
+    [void]$Sb.Append('<xdr:spPr><a:xfrm><a:off x="').Append([long][math]::Round(($BaseX + $Shape.X) * $emu)).Append('" y="').Append([long][math]::Round(($BaseY + $Shape.Y) * $emu)).Append('"/><a:ext cx="').Append($cx).Append('" cy="').Append($cy).Append('"/></a:xfrm>')
+    $geom = $Shape.Geometry; if ($geom -notin @('rect', 'ellipse', 'roundRect', 'blockArc')) { $geom = 'rect' }
+    [void]$Sb.Append('<a:prstGeom prst="').Append($geom).Append('"><a:avLst>')
+    if ($null -ne $Shape.Adjust) {
+        foreach ($av in $Shape.Adjust) { [void]$Sb.Append('<a:gd name="').Append($av[0]).Append('" fmla="val ').Append($av[1]).Append('"/>') }
+    }
+    [void]$Sb.Append('</a:avLst></a:prstGeom>')
+    $alpha = 1.0; if ($null -ne $Shape.FillAlpha) { $alpha = [double]$Shape.FillAlpha }
+    [void]$Sb.Append((Get-XlsxFillXml $Shape.FillColor $alpha))
+    [void]$Sb.Append((Get-XlsxLineXml $Shape.LineColor $Shape.LineWidth $Shape.LineDash $false $false))
+    [void]$Sb.Append('</xdr:spPr>')
+    $paras = @($Shape.Paragraphs)
+    if ($paras.Count -gt 0) {
+        $anchor = $Shape.VAnchor; if ($anchor -notin @('t', 'ctr', 'b')) { $anchor = 'ctr' }
+        $algn = $Shape.HAlign; if ($algn -notin @('l', 'ctr', 'r')) { $algn = 'ctr' }
+        [void]$Sb.Append('<xdr:txBody><a:bodyPr vertOverflow="overflow" horzOverflow="overflow" wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" anchor="').Append($anchor).Append('" anchorCtr="0" rtlCol="0"><a:noAutofit/></a:bodyPr><a:lstStyle/>')
+        $font = ''
+        if ($Shape.FontName) {
+            $f = ConvertTo-XlsxXmlText $Shape.FontName -Attribute
+            $font = '<a:latin typeface="' + $f + '"/><a:ea typeface="' + $f + '"/><a:cs typeface="' + $f + '"/>'
+        }
+        foreach ($p in $paras) {
+            [void]$Sb.Append('<a:p><a:pPr algn="').Append($algn).Append('"/>')
+            # 1 行の文字の並び。Runs が無ければ行そのものを 1 つの並びとみなす
+            $runs = @($p)
+            if ($null -ne $p.Runs) { $runs = @($p.Runs) }
+            $size = 9.0
+            foreach ($r in $runs) {
+                $text = [string]$r.Text
+                $rs = 9.0; if ($r.Size) { $rs = [double]$r.Size } elseif ($p.Size) { $rs = [double]$p.Size }
+                $size = $rs
+                if ($text.Length -eq 0) { continue }
+                [void]$Sb.Append('<a:r><a:rPr lang="ja-JP" altLang="en-US" sz="').Append([int][math]::Round($rs * 100)).Append('"')
+                if ($r.Bold) { [void]$Sb.Append(' b="1"') }
+                [void]$Sb.Append('>')
+                if ($null -ne $r.Color) { [void]$Sb.Append('<a:solidFill><a:srgbClr val="').Append((ConvertTo-XlsxRgbHex $r.Color)).Append('"/></a:solidFill>') }
+                [void]$Sb.Append($font).Append('</a:rPr><a:t>').Append((ConvertTo-XlsxXmlText $text)).Append('</a:t></a:r>')
+            }
+            [void]$Sb.Append('<a:endParaRPr lang="ja-JP" altLang="en-US" sz="').Append([int][math]::Round($size * 100)).Append('"/></a:p>')
+        }
+        [void]$Sb.Append('</xdr:txBody>')
+    }
+    [void]$Sb.Append('</xdr:sp>')
+}
+
 function Get-XlsxDrawingXml {
     # シートの図形を DrawingML (xl/drawings/drawingN.xml) にする
     param($Sheet)
-    $inv = [Globalization.CultureInfo]::InvariantCulture
     $emu = $script:XlsxEmuPerPx
     $sb = [Text.StringBuilder]::new('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
     [void]$sb.Append('<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">')
     $id = 2
+    # グループ以外の図形は、シート上のピクセル位置を列幅・行の高さの見積もりからセル + オフセットへ換算する
     $maxX = 0.0; $maxY = 0.0
     foreach ($sh in $Sheet.Shapes) {
-        if ($sh.Kind -eq 'Connector') { $mx = [math]::Max($sh.X1, $sh.X2); $my = [math]::Max($sh.Y1, $sh.Y2) }
-        else { $mx = $sh.X; $my = $sh.Y }
-        if ($mx -gt $maxX) { $maxX = $mx }
-        if ($my -gt $maxY) { $maxY = $my }
+        if ($sh.Kind -eq 'Group') { continue }
+        $bd = Get-XlsxShapeBounds $sh
+        if ($bd[2] -gt $maxX) { $maxX = $bd[2] }
+        if ($bd[3] -gt $maxY) { $maxY = $bd[3] }
     }
     $grid = New-XlsxAnchorGrid $Sheet $maxX $maxY
-    $writeFrom = {
-        param([string]$Tag, $A)
-        [void]$sb.Append('<xdr:').Append($Tag).Append('><xdr:col>').Append($A[0]).Append('</xdr:col><xdr:colOff>').Append($A[1])
-        [void]$sb.Append('</xdr:colOff><xdr:row>').Append($A[2]).Append('</xdr:row><xdr:rowOff>').Append($A[3]).Append('</xdr:rowOff></xdr:').Append($Tag).Append('>')
-    }
-    $lineXml = {
-        param($Color, [double]$Width, [bool]$Dash, [bool]$Arrow)
-        if ($null -eq $Color) { return '<a:ln><a:noFill/></a:ln>' }
-        $w = [long][math]::Round($Width * 12700)
-        $x = '<a:ln w="' + $w + '"><a:solidFill><a:srgbClr val="' + (ConvertTo-XlsxRgbHex $Color) + '"/></a:solidFill>'
-        if ($Dash) { $x += '<a:prstDash val="dash"/>' }
-        if ($Arrow) { $x += '<a:tailEnd type="triangle" w="med" len="med"/>' }
-        return $x + '</a:ln>'
-    }
     foreach ($sh in $Sheet.Shapes) {
-        $name = ConvertTo-XlsxXmlText $sh.Name -Attribute
-        $descr = ConvertTo-XlsxXmlText $sh.Description -Attribute
-        if ($sh.Kind -eq 'Connector') {
-            $minX = [math]::Min($sh.X1, $sh.X2); $minY = [math]::Min($sh.Y1, $sh.Y2)
-            $maxX = [math]::Max($sh.X1, $sh.X2); $maxY = [math]::Max($sh.Y1, $sh.Y2)
-            $a1 = ConvertTo-XlsxAnchor $Sheet $minX $minY $grid
-            $a2 = ConvertTo-XlsxAnchor $Sheet $maxX $maxY $grid
+        if ($sh.Kind -eq 'Group') {
+            # グループは左上のセルにだけ固定する (oneCellAnchor)。子の座標系 (chOff / chExt) はグループの大きさと同じにして拡大縮小しない
+            $w = [double]$sh.Width; $h = [double]$sh.Height
+            foreach ($child in $sh.Shapes) {
+                $bd = Get-XlsxShapeBounds $child
+                if ($bd[2] -gt $w) { $w = $bd[2] }
+                if ($bd[3] -gt $h) { $h = $bd[3] }
+            }
+            $gx = (Get-XlsxColumnLeft $Sheet $sh.Col) + $sh.OffsetX
+            $gy = (Get-XlsxRowTop $Sheet $sh.Row) + $sh.OffsetY
+            $cx = [long][math]::Round($w * $emu); $cy = [long][math]::Round($h * $emu)
+            $ox = [long][math]::Round($gx * $emu); $oy = [long][math]::Round($gy * $emu)
+            [void]$sb.Append('<xdr:oneCellAnchor>')
+            Add-XlsxAnchorFromXml $sb 'from' @(($sh.Col - 1), [long][math]::Round($sh.OffsetX * $emu), ($sh.Row - 1), [long][math]::Round($sh.OffsetY * $emu))
+            [void]$sb.Append('<xdr:ext cx="').Append($cx).Append('" cy="').Append($cy).Append('"/>')
+            [void]$sb.Append('<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="').Append($id).Append('" name="').Append((ConvertTo-XlsxXmlText ([string]$sh.Name) -Attribute))
+            [void]$sb.Append('" descr="').Append((ConvertTo-XlsxXmlText ([string]$sh.Description) -Attribute)).Append('"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr>')
+            [void]$sb.Append('<xdr:grpSpPr><a:xfrm><a:off x="').Append($ox).Append('" y="').Append($oy).Append('"/><a:ext cx="').Append($cx).Append('" cy="').Append($cy)
+            [void]$sb.Append('"/><a:chOff x="').Append($ox).Append('" y="').Append($oy).Append('"/><a:chExt cx="').Append($cx).Append('" cy="').Append($cy).Append('"/></a:xfrm></xdr:grpSpPr>')
+            $id++
+            foreach ($child in $sh.Shapes) {
+                Add-XlsxShapeXml -Sb $sb -Shape $child -BaseX $gx -BaseY $gy -Id $id
+                $id++
+            }
+            [void]$sb.Append('</xdr:grpSp><xdr:clientData/></xdr:oneCellAnchor>')
+            continue
+        }
+        if ($sh.Kind -eq 'Connector' -or $sh.Kind -eq 'Path') {
+            $bd = Get-XlsxShapeBounds $sh
             [void]$sb.Append('<xdr:twoCellAnchor editAs="oneCell">')
-            & $writeFrom 'from' $a1
-            & $writeFrom 'to' $a2
-            [void]$sb.Append('<xdr:cxnSp macro=""><xdr:nvCxnSpPr><xdr:cNvPr id="').Append($id).Append('" name="').Append($name).Append('" descr="').Append($descr).Append('"/><xdr:cNvCxnSpPr/></xdr:nvCxnSpPr>')
-            [void]$sb.Append('<xdr:spPr><a:xfrm')
-            if ($sh.X2 -lt $sh.X1) { [void]$sb.Append(' flipH="1"') }
-            if ($sh.Y2 -lt $sh.Y1) { [void]$sb.Append(' flipV="1"') }
-            [void]$sb.Append('><a:off x="').Append([long][math]::Round($minX * $emu)).Append('" y="').Append([long][math]::Round($minY * $emu))
-            [void]$sb.Append('"/><a:ext cx="').Append([long][math]::Round(($maxX - $minX) * $emu)).Append('" cy="').Append([long][math]::Round(($maxY - $minY) * $emu)).Append('"/></a:xfrm>')
-            [void]$sb.Append('<a:prstGeom prst="straightConnector1"><a:avLst/></a:prstGeom>')
-            [void]$sb.Append((& $lineXml $sh.LineColor $sh.LineWidth $false $sh.Arrow))
-            [void]$sb.Append('</xdr:spPr></xdr:cxnSp><xdr:clientData/></xdr:twoCellAnchor>')
+            Add-XlsxAnchorFromXml $sb 'from' (ConvertTo-XlsxAnchor $Sheet $bd[0] $bd[1] $grid)
+            Add-XlsxAnchorFromXml $sb 'to' (ConvertTo-XlsxAnchor $Sheet $bd[2] $bd[3] $grid)
+            Add-XlsxShapeXml -Sb $sb -Shape $sh -BaseX 0 -BaseY 0 -Id $id
+            [void]$sb.Append('<xdr:clientData/></xdr:twoCellAnchor>')
             $id++
             continue
         }
-        $a = ConvertTo-XlsxAnchor $Sheet $sh.X $sh.Y $grid
         $cx = [long][math]::Round($sh.Width * $emu); $cy = [long][math]::Round($sh.Height * $emu)
         [void]$sb.Append('<xdr:oneCellAnchor>')
-        & $writeFrom 'from' $a
+        Add-XlsxAnchorFromXml $sb 'from' (ConvertTo-XlsxAnchor $Sheet $sh.X $sh.Y $grid)
         [void]$sb.Append('<xdr:ext cx="').Append($cx).Append('" cy="').Append($cy).Append('"/>')
-        [void]$sb.Append('<xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="').Append($id).Append('" name="').Append($name).Append('" descr="').Append($descr).Append('"/><xdr:cNvSpPr/></xdr:nvSpPr>')
-        [void]$sb.Append('<xdr:spPr><a:xfrm><a:off x="').Append([long][math]::Round($sh.X * $emu)).Append('" y="').Append([long][math]::Round($sh.Y * $emu)).Append('"/><a:ext cx="').Append($cx).Append('" cy="').Append($cy).Append('"/></a:xfrm>')
-        $geom = $sh.Geometry; if ($geom -notin @('rect', 'ellipse', 'roundRect')) { $geom = 'rect' }
-        [void]$sb.Append('<a:prstGeom prst="').Append($geom).Append('"><a:avLst/></a:prstGeom>')
-        if ($null -eq $sh.FillColor) { [void]$sb.Append('<a:noFill/>') }
-        else { [void]$sb.Append('<a:solidFill><a:srgbClr val="').Append((ConvertTo-XlsxRgbHex $sh.FillColor)).Append('"/></a:solidFill>') }
-        [void]$sb.Append((& $lineXml $sh.LineColor $sh.LineWidth $sh.LineDash $false))
-        [void]$sb.Append('</xdr:spPr>')
-        $anchor = $sh.VAnchor; if ($anchor -notin @('t', 'ctr', 'b')) { $anchor = 'ctr' }
-        $algn = $sh.HAlign; if ($algn -notin @('l', 'ctr', 'r')) { $algn = 'ctr' }
-        [void]$sb.Append('<xdr:txBody><a:bodyPr vertOverflow="overflow" horzOverflow="overflow" wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" anchor="').Append($anchor).Append('" anchorCtr="0" rtlCol="0"><a:noAutofit/></a:bodyPr><a:lstStyle/>')
-        $paras = @($sh.Paragraphs)
-        if ($paras.Count -eq 0) { $paras = @(@{ Text = '' }) }
-        foreach ($p in $paras) {
-            [void]$sb.Append('<a:p><a:pPr algn="').Append($algn).Append('"/>')
-            $text = [string]$p.Text
-            $size = 9.0; if ($p.Size) { $size = [double]$p.Size }
-            $rPr = '<a:rPr lang="ja-JP" altLang="en-US" sz="' + [int][math]::Round($size * 100) + '"'
-            if ($p.Bold) { $rPr += ' b="1"' }
-            $rPr += '>'
-            if ($null -ne $p.Color) { $rPr += '<a:solidFill><a:srgbClr val="' + (ConvertTo-XlsxRgbHex $p.Color) + '"/></a:solidFill>' }
-            if ($sh.FontName) {
-                $f = ConvertTo-XlsxXmlText $sh.FontName -Attribute
-                $rPr += '<a:latin typeface="' + $f + '"/><a:ea typeface="' + $f + '"/><a:cs typeface="' + $f + '"/>'
-            }
-            $rPr += '</a:rPr>'
-            if ($text.Length -gt 0) {
-                [void]$sb.Append('<a:r>').Append($rPr).Append('<a:t>').Append((ConvertTo-XlsxXmlText $text)).Append('</a:t></a:r>')
-            }
-            [void]$sb.Append('<a:endParaRPr lang="ja-JP" altLang="en-US" sz="').Append([int][math]::Round($size * 100)).Append('"/></a:p>')
-        }
-        [void]$sb.Append('</xdr:txBody></xdr:sp><xdr:clientData/></xdr:oneCellAnchor>')
+        Add-XlsxShapeXml -Sb $sb -Shape $sh -BaseX 0 -BaseY 0 -Id $id
+        [void]$sb.Append('<xdr:clientData/></xdr:oneCellAnchor>')
         $id++
     }
     [void]$sb.Append('</xdr:wsDr>')

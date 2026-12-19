@@ -466,11 +466,14 @@ function Add-XRayTraceMapShapes {
         $label = Format-XRayMapMs $avg
         if ($e.Count -gt 1) { $label = '{0} 回 · 平均 {1}' -f $e.Count, $label }
         $lw = [math]::Ceiling((Get-XRayTextWidth $label) * 5.4 + 10)
-        # 呼び出し先の手前 (矢印の少し手前) に置く。1 つの呼び出し元から多くの先へ分かれるときもラベルが重なりにくい
+        # 大きな円では線の中央、小さな円 (多くの先へ分かれる図) では呼び出し先の手前に置き、ラベルどうしが重ならないようにする
         $sx = $x2 - $x1; $sy = $y2 - $y1
         $sl = [math]::Sqrt($sx * $sx + $sy * $sy)
-        $back = [math]::Min($sl * 0.5, 22.0 + $lw / 2.0)
+        $back = $sl * 0.6
+        if (-not $large) { $back = [math]::Min($sl * 0.5, 22.0 + $lw / 2.0) }
         $mx = $x2 - $sx / $sl * $back; $my = $y2 - $sy / $sl * $back
+        # 線の上側 (進行方向の左) へ少し離し、線と矢印を隠さない
+        $mx += $sy / $sl * 8.0; $my += -$sx / $sl * 8.0
         $labelShapes.Add(@(($mx - $lw / 2.0), ($my - 7.0), $lw, 14.0, $label, $color, $desc))
     }
     foreach ($ls in $labelShapes) {

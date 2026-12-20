@@ -6,7 +6,7 @@
   ファイルやフォルダを 2_ConvertJsonToExcel.bat にドラッグ＆ドロップすると、それだけを変換する (-Path)。
   -Clipboard はクリップボードの Raw data だけを変換する。input\json を読み書きしない。
   同じ内容のファイルは 1 回だけ変換する。作成したブックは既定で Excel で開く (config.psd1 の OpenOutput / -NoOpen)。
-  シート上部にトレースマップ (X-Ray コンソールのトレースマップを再現した呼び出し図) を固定表示する (-NoTraceMap / config.psd1 の TraceMap で省略可)。
+  シート上部にトレースマップ (X-Ray コンソールのトレースマップを再現した呼び出し図) を描く (-NoTraceMap / config.psd1 の TraceMap で省略可)。
   シート構成: サマリ / 処理時間の内訳 (自己時間) / DB 接続イベント / セグメント タイムライン / エラー・例外 / 詳細属性
   タイムラインは処理の分類 (アプリ処理 / DBクエリ / DB借り受け / DB初期接続 / 外部・AWS / 初期化) で色分けする。
   アプリ処理はサービス自身の処理 (Java に限らない。Lambda の関数セグメントを含む。API Gateway や Lambda サービス自体は外部/AWS)。

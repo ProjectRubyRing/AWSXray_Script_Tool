@@ -16,7 +16,7 @@
 #  2. 2 層以上をまたぐエッジは、間の層に通過点 (ダミー) を置く。線が途中のノードを貫かず、通過点の位置で迂回する。
 #  3. 層の中の並びは、隣の層の位置の平均 (重心) で上下に何度か並べ替え、交差の最も少ない並びを使う。
 #  4. 縦の位置は、つながる相手の位置の平均に近づけながら、重ならない間隔と図の高さの範囲を守る (線をなるべく水平にする)。
-#  5. 線は、ノードの列の中では水平に進み、列と列の間の空きだけで滑らかに曲がる (3 次ベジェ曲線)。円や名前を横切らない。
+#  5. 線はノードの列の中では水平に進み、列の間で曲げる。名前の高さを超えて分岐するときは、名前の右に縦線を引いて各矢印をつなぐ。
 
 # 状態の重さ (状態の定義 XRayStatusDefs の Rank。OK < Pending < Error < Throttle < Fault)
 $script:XRayMapStatusRank = @{}
@@ -205,7 +205,7 @@ function Copy-XRayTraceMapGraph {
     foreach ($x in $Graph.Nodes) { $nodes.Add($x.PSObject.Copy()) }
     $edges = [System.Collections.Generic.List[object]]::new()
     foreach ($e in $Graph.Edges) { $edges.Add($e.PSObject.Copy()) }
-    return [pscustomobject]@{ Nodes = $nodes; Edges = $edges }
+    return [pscustomobject]@{ Nodes = $nodes; Edges = $edges; Layers = @() }
 }
 
 function Set-XRayTraceMapLayers {
@@ -282,83 +282,6 @@ function Set-XRayTraceMapLayers {
     return , $layers
 }
 
-function Compress-XRayTraceMapLayers {
-    # 1 層のノードが MaxPerLayer を超えるときは、重要なもの (異常 → 所要の合計 → 回数 → 出現順) を (MaxPerLayer - 1) 個残し、
-    # 残りを「他 N ノード」1 つにまとめる。呼び出し先が数百あるトレースでも図が縦に伸び続けない (全ノードはタイムラインにある)。
-    # 戻り値: @{ Nodes; Edges; Layers }。Nodes は層の順に並べ直し、Index = Nodes での位置。Edges の From / To もその位置。
-    param($Graph, $Layers, [int]$MaxPerLayer)
-    if ($MaxPerLayer -lt 2) { $MaxPerLayer = 2 }
-    $nodes = $Graph.Nodes
-    $mapTo = [int[]]::new($nodes.Count)
-    $newNodes = [System.Collections.Generic.List[object]]::new()
-    $newLayers = [System.Collections.Generic.List[object]]::new()
-    foreach ($ly in $Layers) {
-        $items = $ly.ToArray()
-        $keep = [bool[]]::new($items.Count)
-        if ($items.Count -le $MaxPerLayer) {
-            for ($i = 0; $i -lt $items.Count; $i++) { $keep[$i] = $true }
-        } else {
-            $rank = [object[]]::new($items.Count)
-            $idx = [int[]]::new($items.Count)
-            for ($i = 0; $i -lt $items.Count; $i++) {
-                $x = $items[$i]
-                $sev = $script:XRayMapStatusRank[[string]$x.Status]
-                $rank[$i] = [System.Tuple[int, double, int, int]]::new(-$sev, -[double]$x.TotalMs, -[int]$x.Count, $i)
-                $idx[$i] = $i
-            }
-            [Array]::Sort($rank, $idx)
-            for ($i = 0; $i -lt $MaxPerLayer - 1; $i++) { $keep[$idx[$i]] = $true }
-        }
-        $layerList = [System.Collections.Generic.List[object]]::new()
-        $more = $null
-        for ($i = 0; $i -lt $items.Count; $i++) {
-            if (-not $keep[$i]) { continue }
-            $x = $items[$i]
-            $mapTo[$x.Index] = $newNodes.Count
-            $x.Index = $newNodes.Count
-            $newNodes.Add($x); $layerList.Add($x)
-        }
-        for ($i = 0; $i -lt $items.Count; $i++) {
-            if ($keep[$i]) { continue }
-            $x = $items[$i]
-            if ($null -eq $more) {
-                $more = [pscustomobject]@{
-                    Index = $newNodes.Count; Key = 'M|' + $x.Layer; Name = ''; Type = 'タイムラインを参照'; Kind = 'More'; FirstOrder = $x.FirstOrder
-                    Count = 0; TotalMs = 0.0; TimedCount = 0; Faults = 0; Errors = 0; Throttles = 0; Pendings = 0; Status = 'OK'
-                    Layer = $x.Layer; Position = $layerList.Count; X = 0.0; Y = 0.0; Members = 0
-                    MemberNames = [System.Collections.Generic.List[string]]::new()
-                }
-                $newNodes.Add($more); $layerList.Add($more)
-            }
-            $mapTo[$x.Index] = $more.Index
-            $more.Members++
-            $more.MemberNames.Add([string]$x.Name)
-            $more.Count += $x.Count; $more.TotalMs += $x.TotalMs; $more.TimedCount += $x.TimedCount
-            $more.Faults += $x.Faults; $more.Errors += $x.Errors; $more.Throttles += $x.Throttles; $more.Pendings += $x.Pendings
-            $more.Status = Get-XRayMapWorseStatus $more.Status $x.Status
-        }
-        if ($null -ne $more) { $more.Name = '他 {0} ノード' -f $more.Members }
-        for ($i = 0; $i -lt $layerList.Count; $i++) { $layerList[$i].Position = $i }
-        $newLayers.Add($layerList)
-    }
-    $edges = [System.Collections.Generic.List[object]]::new()
-    $byKey = @{}
-    foreach ($e in $Graph.Edges) {
-        $f = $mapTo[$e.From]; $t = $mapTo[$e.To]
-        if ($f -eq $t) { continue }
-        $key = '{0}>{1}' -f $f, $t
-        $ne = $byKey[$key]
-        if ($null -eq $ne) {
-            $ne = [pscustomobject]@{ From = $f; To = $t; Count = 0; TotalMs = 0.0; TimedCount = 0; Faults = 0; Errors = 0; Throttles = 0; Pendings = 0; Status = 'OK'; Back = $e.Back }
-            $edges.Add($ne); $byKey[$key] = $ne
-        }
-        $ne.Count += $e.Count; $ne.TotalMs += $e.TotalMs; $ne.TimedCount += $e.TimedCount
-        $ne.Faults += $e.Faults; $ne.Errors += $e.Errors; $ne.Throttles += $e.Throttles; $ne.Pendings += $e.Pendings
-        $ne.Status = Get-XRayMapWorseStatus $ne.Status $e.Status
-    }
-    return [pscustomobject]@{ Nodes = $newNodes; Edges = $edges; Layers = $newLayers.ToArray() }
-}
-
 # ---------------------------------------------------------------- 文字の幅
 # Meiryo UI の文字幅 (1 em = 1000。ASCII 0x20〜0x7E)。図のラベルの省略位置と文字枠の大きさを決めるための見積もり。
 # かなは約 0.82 em (太字 0.9 em)、漢字・全角記号は 1 em。実際の表示幅は Excel の描画で数 % 変わるため、文字枠には余白を持たせる。
@@ -394,9 +317,9 @@ function Measure-XRayMapText {
 }
 
 function Get-XRayMapLineHeight {
-    # Meiryo UI の 1 行の高さ (ピクセル)。行の高さは文字の大きさの 1.27 倍
+    # Excel 16.0 の Meiryo UI で 7.5 pt の 1 行は約 12.4 pt。折り返し行にも行間を含めてからピクセルに換算する。
     param([double]$Size)
-    return $Size * 4.0 / 3.0 * 1.27
+    return $Size * 4.0 / 3.0 * 1.7
 }
 
 function Get-XRayMapFitText {
@@ -487,7 +410,7 @@ function Get-XRayMapStyle {
     }
     return @{
         Style = 'Compact'; R = 11.0; Ring = 3.0; ClientR = 11.0; NameSize = 7.5; SubSize = 6.5; InnerSize = 0.0; CountSize = 0.0; ClientSize = 7.5
-        NameMaxW = 150.0; SubMaxW = 260.0; LabelGap = 5.0; Sep = 6.0; DummyHalf = 4.0; DummySep = 4.0; DummyW = 14.0
+        NameMaxW = 200.0; SubMaxW = 260.0; LabelGap = 5.0; Sep = 6.0; DummyHalf = 4.0; DummySep = 4.0; DummyW = 14.0
         Gap = 52.0; PadX = 10.0; PadY = 8.0; PortStep = 4.0; PairStep = 16.0
     }
 }
@@ -518,6 +441,12 @@ function New-XRayMapNodeVisual {
     $inner = [System.Collections.Generic.List[object]]::new()
     $lines = [System.Collections.Generic.List[object]]::new()
     $statusText = Get-XRayMapStatusText $Node
+    if (-not $isClient) {
+        $name = ConvertTo-CellText $Node.Name -SingleLine
+        foreach ($part in (Split-XRayMapText $name $P.NameSize $P.NameMaxW -Bold)) {
+            $lines.Add(@(New-XRayMapRun $part $P.NameSize $true 'Ink'))
+        }
+    }
     if ($isClient) {
         if ($compact) { $lines.Add(@(New-XRayMapRun 'Client' $P.ClientSize $true 'Sub')) }
         else { $inner.Add((New-XRayMapRun 'Client' $P.ClientSize $true 'Sub')) }
@@ -526,22 +455,27 @@ function New-XRayMapNodeVisual {
         $innerW = 0.9 * 2.0 * ($r - $P.Ring)
         $inner.Add((New-XRayMapInnerRun (Format-XRayMapMs (Get-XRayMapAverage $Node)).Replace(' ', '') $P.InnerSize $true 'Ink' $innerW))
         $inner.Add((New-XRayMapInnerRun ('{0} 回' -f $Node.Count) $P.CountSize $false 'Sub' $innerW))
-        $lines.Add(@(New-XRayMapRun (Get-XRayMapFitText $Node.Name $P.NameSize $P.NameMaxW -Bold) $P.NameSize $true 'Ink'))
-        if ($Node.Type) { $lines.Add(@(New-XRayMapRun (Get-XRayMapFitText $Node.Type $P.SubSize $P.SubMaxW) $P.SubSize $false 'Sub')) }
-        if ($statusText) { $lines.Add(@(New-XRayMapRun (Get-XRayMapFitText $statusText $P.SubSize $P.SubMaxW) $P.SubSize $true 'Status')) }
+        foreach ($part in (Split-XRayMapText (ConvertTo-CellText $Node.Type -SingleLine) $P.SubSize $P.SubMaxW)) {
+            $lines.Add(@(New-XRayMapRun $part $P.SubSize $false 'Sub'))
+        }
+        foreach ($part in (Split-XRayMapText $statusText $P.SubSize $P.SubMaxW -Bold)) {
+            $lines.Add(@(New-XRayMapRun $part $P.SubSize $true 'Status'))
+        }
     } else {
-        $lines.Add(@(New-XRayMapRun (Get-XRayMapFitText $Node.Name $P.NameSize $P.NameMaxW -Bold) $P.NameSize $true 'Ink'))
-        # 2 行目: 種類 · 回数 · 平均所要 (· 異常の内訳)。幅が足りないときは種類から省略する
+        # 名前の下に種類・回数・平均所要・異常の内訳。種類が長いときは独立した行に折り返す。
         $stats = Get-XRayMapStatsText $Node
         $tail = ''; if ($statusText) { $tail = ' · ' + $statusText }
         $fixedW = (Measure-XRayMapText $stats $P.SubSize) + (Measure-XRayMapText $tail $P.SubSize -Bold)
         $head = ''
         if ($Node.Type) {
-            # 種類が入りきらないときは、意味の分かる長さ (7 割以上) が残る場合だけ省略して書き、それ以外は書かない
-            $room = $P.SubMaxW - $fixedW - (Measure-XRayMapText ' · ' $P.SubSize)
-            $typeW = Measure-XRayMapText $Node.Type $P.SubSize
-            if ($typeW -le $room) { $head = $Node.Type + ' · ' }
-            elseif ($room -ge [math]::Max(40.0, $typeW * 0.7)) { $head = (Get-XRayMapFitText $Node.Type $P.SubSize $room) + ' · ' }
+            $type = ConvertTo-CellText $Node.Type -SingleLine
+            if ($fixedW + (Measure-XRayMapText ($type + ' · ') $P.SubSize) -le $P.SubMaxW) {
+                $head = $type + ' · '
+            } else {
+                foreach ($part in (Split-XRayMapText $type $P.SubSize $P.SubMaxW)) {
+                    $lines.Add(@(New-XRayMapRun $part $P.SubSize $false 'Sub'))
+                }
+            }
         }
         $runs = [System.Collections.Generic.List[object]]::new()
         $runs.Add((New-XRayMapRun ($head + $stats) $P.SubSize $false 'Sub'))
@@ -559,7 +493,7 @@ function New-XRayMapNodeVisual {
         if ($w -gt $labelW) { $labelW = $w }
         $labelH += $h
     }
-    if ($lines.Count -gt 0) { $labelW = [math]::Ceiling($labelW + 6.0); $labelH = [math]::Ceiling($labelH + 2.0) }
+    if ($lines.Count -gt 0) { $labelW = Get-XRayMapTextBoxWidth $labelW; $labelH = [math]::Ceiling($labelH + 2.0) }
     if ($compact) {
         $half = [math]::Max($r, $labelH / 2.0) + 1.0
         $up = $half; $down = $half
@@ -580,8 +514,8 @@ function New-XRayMapNodeVisual {
 
 function Set-XRayMapLayerOrder {
     # 層の並びを、隣の層 (Nb: 前の層または次の層のつながり) の位置の平均 (重心) の順にする。
-    # 隣のないノードは今の位置を保ち、「他 N ノード」は一番下に置く。同じ値は今の並びを保つ (結果を決定的にする)。
-    param($Ids, $Nb, [int[]]$Pos, [bool[]]$IsMore)
+    # 隣のないノードは今の位置を保つ。同じ値は今の並びを保つ (結果を決定的にする)。
+    param($Ids, $Nb, [int[]]$Pos)
     $k = $Ids.Count
     if ($k -le 1) { return }
     $arr = $Ids.ToArray()
@@ -589,8 +523,7 @@ function Set-XRayMapLayerOrder {
     for ($i = 0; $i -lt $k; $i++) {
         $v = $arr[$i]
         $key = [double]$Pos[$v]
-        if ($IsMore[$v]) { $key = [double]::MaxValue }
-        elseif ($Nb[$v].Count -gt 0) {
+        if ($Nb[$v].Count -gt 0) {
             $s = 0.0
             foreach ($w in $Nb[$v]) { $s += $Pos[$w] }
             $key = $s / $Nb[$v].Count
@@ -607,6 +540,8 @@ function Get-XRayMapCrossings {
     param($Order, $Succ, [int[]]$Pos)
     $total = 0
     for ($l = 0; $l -lt $Order.Count - 1; $l++) {
+        # 片側が 1 点なら全ての線が端点を共有し、交差しない。
+        if ($Order[$l].Count -le 1 -or $Order[$l + 1].Count -le 1) { continue }
         $su = [System.Collections.Generic.List[int]]::new(); $sv = [System.Collections.Generic.List[int]]::new()
         foreach ($u in $Order[$l]) { foreach ($w in $Succ[$u]) { $su.Add($Pos[$u]); $sv.Add($Pos[$w]) } }
         for ($i = 0; $i -lt $su.Count; $i++) {
@@ -679,19 +614,16 @@ function Get-XRayMapBezierPoint {
 
 function Get-XRayTraceMapLayout {
     # 図の配置 (ピクセル。図の左上が 0,0)。コンソールと同じく左から右へ呼び出しの順に並べる。
-    # 1 層のノードが LargeRows (3) 個までなら大きな円 (名前は円の下)。それより多ければ小さな円 (名前は円の右) にして縦に並べ、
-    # 1 層 MaxRows 個を超える分は「他 N ノード」にまとめる (固定表示する図の高さを抑え、下の詳細をスクロールして読める範囲を残す)。
+    # 1 層 LargeRows 個までなら大きな円 (名前は円の下)。それより多ければ小さな円 (名前は円の右) で全ノードを縦に並べる。
     # 戻り値: @{ Graph (図に描くグラフ。ノードに Layer / Position / X / Y); Style; Width; Height; Nodes (円・名前の位置); Paths (線); EdgeLabels }
-    param($Graph, [int]$MaxRows = 7, [int]$LargeRows = 3)
-    if ($MaxRows -lt 2) { $MaxRows = 2 }
+    param($Graph, [int]$LargeRows = 3)
     if ($LargeRows -lt 1) { $LargeRows = 1 }
-    $work = Copy-XRayTraceMapGraph $Graph
-    $layers0 = Set-XRayTraceMapLayers $work
+    $g = Copy-XRayTraceMapGraph $Graph
+    $g.Layers = Set-XRayTraceMapLayers $g
     $maxCount = 0
-    foreach ($ly in $layers0) { if ($ly.Count -gt $maxCount) { $maxCount = $ly.Count } }
+    foreach ($ly in $g.Layers) { if ($ly.Count -gt $maxCount) { $maxCount = $ly.Count } }
     $styleName = 'Large'
     if ($maxCount -gt $LargeRows) { $styleName = 'Compact' }
-    $g = Compress-XRayTraceMapLayers $work $layers0 $MaxRows
     $P = Get-XRayMapStyle $styleName
     $compact = $styleName -eq 'Compact'
     $nodes = $g.Nodes; $edges = $g.Edges
@@ -700,6 +632,7 @@ function Get-XRayTraceMapLayout {
     $layout = [pscustomobject]@{
         Graph = $g; Layers = $g.Layers; Style = $styleName; Params = $P; Width = 200.0; Height = 2 * $P.PadY + 2 * $P.R
         Diameter = 2 * $P.R; Nodes = [object[]]@()
+        Branches = [System.Collections.Generic.List[object]]::new()
         Paths = [System.Collections.Generic.List[object]]::new(); EdgeLabels = [System.Collections.Generic.List[object]]::new()
     }
     if ($n -eq 0) { return $layout }
@@ -743,8 +676,6 @@ function Get-XRayTraceMapLayout {
     $vn = $vLayer.Count
     $isDummy = [bool[]]::new($vn)
     for ($v = $n; $v -lt $vn; $v++) { $isDummy[$v] = $true }
-    $isMore = [bool[]]::new($vn)
-    for ($i = 0; $i -lt $n; $i++) { $isMore[$i] = ($nodes[$i].Kind -eq 'More') }
 
     # ---- 層の中の並び: ノードは層の出現順、ダミーはその後ろから始め、重心で上下に並べ替えて交差の最も少ない並びを使う
     $order = [object[]]::new($nLayers)
@@ -758,12 +689,12 @@ function Get-XRayTraceMapLayout {
         for ($l = 0; $l -lt $nLayers; $l++) { $snap[$l] = $order[$l].ToArray() }
         return , $snap
     }
-    for ($l = 1; $l -lt $nLayers; $l++) { Set-XRayMapLayerOrder $order[$l] $vPred $pos $isMore }
+    for ($l = 1; $l -lt $nLayers; $l++) { Set-XRayMapLayerOrder $order[$l] $vPred $pos }
     $best = & $saveOrder
     $bestCross = Get-XRayMapCrossings $order $vSucc $pos
     for ($it = 0; $it -lt 7 -and $bestCross -gt 0; $it++) {
-        if ($it % 2 -eq 0) { for ($l = $nLayers - 2; $l -ge 0; $l--) { Set-XRayMapLayerOrder $order[$l] $vSucc $pos $isMore } }
-        else { for ($l = 1; $l -lt $nLayers; $l++) { Set-XRayMapLayerOrder $order[$l] $vPred $pos $isMore } }
+        if ($it % 2 -eq 0) { for ($l = $nLayers - 2; $l -ge 0; $l--) { Set-XRayMapLayerOrder $order[$l] $vSucc $pos } }
+        else { for ($l = 1; $l -lt $nLayers; $l++) { Set-XRayMapLayerOrder $order[$l] $vPred $pos } }
         $c = Get-XRayMapCrossings $order $vSucc $pos
         if ($c -lt $bestCross) { $bestCross = $c; $best = & $saveOrder }
     }
@@ -775,6 +706,7 @@ function Get-XRayTraceMapLayout {
     # ---- 接続点の縦の広がり: 名前の右端から出る接続点 (小さな円の右側) は、並べた幅がノードの帯 (Up / Down) に収まるよう、帯を先に広げる。
     # 縦の位置と隣との間隔は広げた帯で決めるので、接続点から出る線が同じ列の他のノードの名前や円を横切らない。
     # 並べる順は縦の位置が決まってから相手の高さで決めるが、同じ相手の 2 本は必ず隣り合うので、並べた幅は順序によらない
+    $branchOffset = [double[]]::new($n)
     $rightPartners = [object[]]::new($n)
     for ($i = 0; $i -lt $n; $i++) { $rightPartners[$i] = [System.Collections.Generic.List[int]]::new() }
     foreach ($ch in $chains) {
@@ -788,8 +720,10 @@ function Get-XRayTraceMapLayout {
         [Array]::Sort($parr)
         $offs = Get-XRayMapPortOffsets $parr $P.PortStep $P.PairStep
         $need = $offs[$offs.Count - 1] + 2.0   # 端の接続点 + 線の太さの分の余白
-        if ($need -gt $vis[$i].Up) { $vis[$i].Up = $need }
-        if ($need -gt $vis[$i].Down) { $vis[$i].Down = $need }
+        if ($need -gt $vis[$i].Up) {
+            $branchOffset[$i] = $P.Gap / 4.0
+            $vis[$i].Up = $need; $vis[$i].Down = $need
+        }
     }
 
     # ---- 縦の位置: 各層を積み上げた高さの最大を図の高さにし、つながる相手の位置の平均に近づける (上下の掃引を繰り返す)
@@ -875,9 +809,10 @@ function Get-XRayTraceMapLayout {
         $nearTarget = $inDeg[$e.To] -lt 2
         if ($ch.Reversed) { $nearTarget = -not $nearTarget }   # 戻りエッジは層の小さい側が呼び出し先
         if ($nearTarget) { $gi = $hi - 1 } else { $gi = $lo }
-        if ($gi -lt 0) { $gi = 0 }
-        if ($gi -lt $gapNeed.Count -and $w + 24 -gt $gapNeed[$gi]) { $gapNeed[$gi] = $w + 24 }
-        $ch.Label = [pscustomobject]@{ Text = $text; Status = $status; Width = $w; Height = 14.0; Gap = $gi }
+        $labelGap = $w + 24
+        if ($gi -eq $lo) { $labelGap += $branchOffset[$ch.Ids[0]] }
+        if ($labelGap -gt $gapNeed[$gi]) { $gapNeed[$gi] = $labelGap }
+        $ch.Label = [pscustomobject]@{ Text = $text; Status = $status; Width = $w; Height = [math]::Ceiling((Get-XRayMapLineHeight 7.0)); Gap = $gi }
     }
 
     # ---- 横の位置: 列の幅 (名前の幅) と列の間隔 (曲がる場所。ラベルがあれば広げる)
@@ -943,11 +878,32 @@ function Get-XRayTraceMapLayout {
             $partners = [int[]]::new($k)
             for ($j = 0; $j -lt $k; $j++) { $partners[$j] = [int]$arr[$j][3] }
             $offs = Get-XRayMapPortOffsets $partners $step $P.PairStep $maxHalf
+            if ($rightOnLabel) {
+                $labelEnd = $vis[$i].LabelX + $vis[$i].LabelW + 2.0
+                $px = $labelEnd + $branchOffset[$i]
+            }
+            if ($rightOnLabel -and $branchOffset[$i] -gt 0) {
+                # 1 つの呼び出し元から各宛先に 1 本ずつなら、縦線から水平に分岐して密集を避ける。
+                # 他の線や往復がある場合は、同じ列の隣のノードを避けるため、確保した帯の中で分岐する。
+                $align = $order[$vLayer[$i]].Count -eq 1
+                foreach ($item in $arr) {
+                    if ($vPred[$item[3]].Count -ne 1 -or $chains[$item[1]].Reversed) { $align = $false; break }
+                }
+                if ($align) {
+                    for ($j = 0; $j -lt $k; $j++) { $offs[$j] = $arr[$j][0] - $Y[$i] }
+                }
+                $layout.Branches.Add([pscustomobject]@{
+                    From = $nodes[$i]
+                    Commands = @(
+                        @('M', $labelEnd, $Y[$i]), @('L', $px, $Y[$i]),
+                        @('M', $px, ($Y[$i] + [math]::Min(0.0, $offs[0]))),
+                        @('L', $px, ($Y[$i] + [math]::Max(0.0, $offs[$k - 1])))
+                    )
+                })
+            }
             for ($j = 0; $j -lt $k; $j++) {
                 $dy = $offs[$j]
-                if ($rightOnLabel) {
-                    $px = $vis[$i].LabelX + $vis[$i].LabelW + 2.0
-                } else {
+                if (-not $rightOnLabel) {
                     $dxc = [math]::Sqrt([math]::Max(0.0, $r * $r - $dy * $dy))
                     if ($side -eq 1) { $px = $X[$i] + $dxc + 1.5 } else { $px = $X[$i] - $dxc - 1.5 }
                 }
@@ -1146,16 +1102,11 @@ function ConvertTo-XRayMapParagraphs {
 function Get-XRayMapNodeDescription {
     param($Node)
     $d = $Node.Name
-    if ($Node.Type -and $Node.Kind -ne 'More') { $d = '{0} ({1})' -f $Node.Name, $Node.Type }
+    if ($Node.Type) { $d = '{0} ({1})' -f $Node.Name, $Node.Type }
     if ($Node.Kind -eq 'Client') { return 'Client (トレースの入口への呼び出し元)' }
     $d += ' — ' + (Get-XRayMapStatsText $Node)
     $st = Get-XRayMapStatusText $Node
     if ($st) { $d += ' · ' + $st }
-    if ($Node.Kind -eq 'More' -and $null -ne $Node.MemberNames) {
-        $names = ($Node.MemberNames -join ', ')
-        if ($names.Length -gt 600) { $names = (Get-XRayTextPrefix $names 600) + '…' }
-        $d += ' — ' + $names
-    }
     return $d
 }
 
@@ -1178,7 +1129,7 @@ function Add-XRayMapRing {
         return
     }
     $fill = $T.White
-    if ($g.Kind -eq 'Inferred' -or $g.Kind -eq 'More') { $fill = $T.MapInferred }
+    if ($g.Kind -eq 'Inferred') { $fill = $T.MapInferred }
     # 状態ごとの回数 (塗り分けの順は状態の定義 XRayStatusDefs の順)
     $counts = @{ 'Error' = $g.Errors; 'Throttle' = $g.Throttles; 'Fault' = $g.Faults; 'Pending' = $g.Pendings }
     $counts['OK'] = [math]::Max(0, $g.Count - $g.Faults - $g.Errors - $g.Throttles - $g.Pendings)
@@ -1191,10 +1142,8 @@ function Add-XRayMapRing {
     if ($parts.Count -le 1) {
         $st = 'OK'; if ($parts.Count -eq 1) { $st = $parts[0][1] }
         $gr = $R - $w / 2.0
-        # 破線: 処理中だけの円 (状態の定義の Dash) と「他 N ノード」
-        $dash = $g.Kind -eq 'More'
         $sdef = Get-XRayStatusDef $st
-        if ($null -ne $sdef -and $sdef.Dash) { $dash = $true }
+        $dash = $null -ne $sdef -and $sdef.Dash
         Add-XlsxShape -Sheet $Target -X ($cx - $gr) -Y ($cy - $gr) -Width (2 * $gr) -Height (2 * $gr) -Geometry 'ellipse' -FillColor $fill -LineColor (Get-XRayMapStatusColor $st $T) -LineWidth ($w * 0.75) -LineDash:$dash -Paragraphs $paras -FontName $T.Font -Name $name -Description $desc
         return
     }
@@ -1223,6 +1172,9 @@ function Add-XRayTraceMapShapes {
     $edgeGray = $T.MapEdge; if ($null -eq $edgeGray) { $edgeGray = ConvertTo-ExcelColor 140 140 140 }
     $compact = $Layout.Style -eq 'Compact'
     # 線 (円・名前の下に描く)
+    foreach ($branch in $Layout.Branches) {
+        Add-XlsxPath -Sheet $Target -Commands $branch.Commands -LineColor $edgeGray -LineWidth 1.25 -NoArrow -Name ('Branch {0}' -f $branch.From.Index) -Description ($branch.From.Name + ' からの分岐')
+    }
     foreach ($pth in $Layout.Paths) {
         $color = $edgeGray
         if ($pth.Status -ne 'OK' -and $pth.Status -ne 'Pending') { $color = Get-XRayMapStatusColor $pth.Status $T }
@@ -1256,13 +1208,16 @@ function Get-XRayMapTextBoxWidth {
 }
 
 function Split-XRayMapText {
-    # 文字列を、文字枠の幅 (余白込み) が MaxBoxWidth (ピクセル) 以下になる行に分ける。空白・読点・句点・コロンの後か「(」の前で改行する
+    # 文字枠の幅 (余白込み) に合わせ、句読点やホスト名・サービス名の区切りで折り返す。
     # (区切りが行の後半に無いときは文字の途中で改行する。サロゲート ペアは分けない)
     param([string]$Text, [double]$Size, [double]$MaxBoxWidth, [switch]$Bold)
     $lines = [System.Collections.Generic.List[string]]::new()
     $rest = $Text
+    if ((Get-XRayMapTextBoxWidth (Measure-XRayMapText $rest $Size -Bold:$Bold)) -le $MaxBoxWidth) {
+        if ($rest.Length -gt 0) { $lines.Add($rest) }
+        return , $lines.ToArray()
+    }
     while ($rest.Length -gt 0) {
-        if ((Get-XRayMapTextBoxWidth (Measure-XRayMapText $rest $Size -Bold:$Bold)) -le $MaxBoxWidth) { $lines.Add($rest); break }
         # 収まる最長の文字数
         $i = 0; $w = 0.0
         while ($i -lt $rest.Length) {
@@ -1272,10 +1227,11 @@ function Split-XRayMapText {
             if ($i -gt 0 -and (Get-XRayMapTextBoxWidth ($w + $cw)) -gt $MaxBoxWidth) { break }
             $w += $cw; $i += $len
         }
+        if ($i -eq $rest.Length) { $lines.Add($rest); break }
         $cut = $i
         for ($j = $i; $j -gt [math]::Floor($i / 2) -and $j -gt 1; $j--) {
             $prev = $rest[$j - 1]
-            if ($prev -eq ' ' -or $prev -eq [char]0x3001 -or $prev -eq [char]0x3002 -or $prev -eq ':') { $cut = $j; break }
+            if (' 、。:.-_@/'.Contains([string]$prev)) { $cut = $j; break }
             if ($j -lt $rest.Length -and $rest[$j] -eq '(') { $cut = $j; break }
         }
         if ($cut -lt $rest.Length -and [char]::IsLowSurrogate($rest[$cut])) { $cut-- }
@@ -1294,19 +1250,23 @@ function New-XRayMapLegendText {
         $bw = Get-XRayMapTextBoxWidth (Measure-XRayMapText $ln $Size -Bold:$Bold)
         if ($bw -gt $w) { $w = $bw }
     }
-    $extra = ($lines.Count - 1) * [math]::Ceiling((Get-XRayMapLineHeight $Size))
+    $lineHeight = [math]::Ceiling((Get-XRayMapLineHeight $Size))
+    $MinHeight = [math]::Max($MinHeight, $lineHeight)
+    $extra = ($lines.Count - 1) * $lineHeight
     return [pscustomobject]@{ Kind = 'Text'; X = $X; Y = $Y; Width = $w; Height = ($MinHeight + $extra); Extra = $extra; Lines = $lines; Size = $Size; Bold = $Bold; Color = $Color; Name = $Name }
 }
 
 function Get-XRayTraceMapLegendLayout {
-    # 凡例 (円の枠の状態・灰色の円・他 N ノード・円の中・矢印の数字・ノード数) の図形の位置と大きさ (左上が 0,0。ピクセル)。
+    # 凡例 (円の枠の状態・灰色の円・円の中・矢印の数字・ノード数) の図形の位置と大きさ (左上が 0,0。ピクセル)。
     # 状態の項目は状態の定義 (XRayStatusDefs) の順。文字枠の幅は文字の幅の見積もり + 余白 (Get-XRayMapTextBoxWidth) で、固定の幅にしない。
     # 凡例は固定列 (A〜B 列) の中に置くため、幅 MaxWidth を超えないよう状態の 2 列を 1 列にし、長い文は折り返す (行を増やす)。
     # 戻り値: @{ Width; Height; Items }。Items: @{ Kind = 'Ring'; X; Y; Fill; Line; Dash; Name } / @{ Kind = 'Text'; X; Y; Width; Height; Lines; Size; Bold; Color; Name }
     param($Layout, $Theme, [int]$Services, [int]$Calls, [double]$MaxWidth = 300.0)
     $T = $Theme
     $items = [System.Collections.Generic.List[object]]::new()
-    $lineH = 17.0
+    $textH = [math]::Ceiling((Get-XRayMapLineHeight 7.5))
+    $lineH = $textH + 3.0
+    $ringTop = ($textH - 10.0) / 2.0
     $ringW = 15.0   # 円 (10 px) と文字の間
     $y = 4.0
     $title = New-XRayMapLegendText 0.0 $y '凡例 (円の枠 = 状態の内訳)' 7.5 $true $T.Sub 'Legend title' $MaxWidth 14.0
@@ -1334,28 +1294,22 @@ function Get-XRayTraceMapLegendLayout {
         $x0 = 2.0; if ($col -eq 1) { $x0 = $x1 }
         $y0 = $y + $row * $lineH
         $sd = $texts[$i].Def
-        $items.Add([pscustomobject]@{ Kind = 'Ring'; X = $x0; Y = ($y0 + 1.5); Fill = $T.White; Line = (Get-XRayMapStatusColor $sd.Key $T); Dash = [bool]$sd.Dash; Name = ('Legend ' + $sd.Key) })
+        $items.Add([pscustomobject]@{ Kind = 'Ring'; X = $x0; Y = ($y0 + $ringTop); Fill = $T.White; Line = (Get-XRayMapStatusColor $sd.Key $T); Dash = [bool]$sd.Dash; Name = ('Legend ' + $sd.Key) })
         $items.Add((New-XRayMapLegendText ($x0 + $ringW) $y0 $texts[$i].Text 7.5 $false $texts[$i].Color ('Legend text ' + $sd.Key) $MaxWidth))
     }
     $y += [math]::Ceiling($texts.Count / $cols) * $lineH
 
-    # 灰色の円 (推論ノード) と「他 N ノード」(灰色の塗り + 破線の枠) は、状態とは別の行
-    $marks = @(
-        @('inferred', $false, '灰色の円: 記録のない呼び出し先 (推論)'),
-        @('more', $true, '灰色・破線の円: 他 N ノード (内訳はタイムライン)')
-    )
-    foreach ($mk in $marks) {
-        $items.Add([pscustomobject]@{ Kind = 'Ring'; X = 2.0; Y = ($y + 1.5); Fill = $T.MapInferred; Line = $T.MapOk; Dash = [bool]$mk[1]; Name = ('Legend ' + $mk[0]) })
-        $tb = New-XRayMapLegendText (2.0 + $ringW) $y $mk[2] 7.5 $false $T.Sub ('Legend ' + $mk[0] + ' text') $MaxWidth
-        $items.Add($tb)
-        $y += $lineH + $tb.Extra
-    }
+    # 灰色の円 (推論ノード) は状態とは別の行
+    $items.Add([pscustomobject]@{ Kind = 'Ring'; X = 2.0; Y = ($y + $ringTop); Fill = $T.MapInferred; Line = $T.MapOk; Dash = $false; Name = 'Legend inferred' })
+    $tb = New-XRayMapLegendText (2.0 + $ringW) $y '灰色の円: 記録のない呼び出し先 (推論)' 7.5 $false $T.Sub 'Legend inferred text' $MaxWidth
+    $items.Add($tb)
+    $y += $lineH + $tb.Extra
     $how = '円の中: 平均所要と回数'
-    if ($Layout.Style -eq 'Compact') { $how = '名前の 2 行目: 種類 · 回数 · 平均所要' }
+    if ($Layout.Style -eq 'Compact') { $how = '名前の下: 種類 · 回数 · 平均所要' }
     foreach ($note in @($how, '矢印の数字: 呼び出し側から見た値 (円と同じなら省略)')) {
         $tb = New-XRayMapLegendText 2.0 $y $note 7.0 $false $T.Sub 'Legend note' $MaxWidth
         $items.Add($tb)
-        $y += ($lineH - 2) + $tb.Extra
+        $y += $tb.Height + 3.0
     }
     $counts = New-XRayMapLegendText 2.0 ($y + 2) ('ノード {0} / 呼び出し {1} 回' -f $Services, $Calls) 7.5 $true $T.Ink 'Legend counts' $MaxWidth 14.0
     $items.Add($counts)

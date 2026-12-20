@@ -2,3 +2,5 @@
 # (no conversion on checkout, git archive or the GitHub ZIP download).
 *.bat -text whitespace=cr-at-eol
 *.xlsx binary
+# Encode-XlsxToBase64.ps1 wraps the distribution copy with CRLF.
+XRay_Guide.xlsx.base64.txt -text whitespace=cr-at-eol

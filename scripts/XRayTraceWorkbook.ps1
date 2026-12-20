@@ -11,8 +11,6 @@
 # 列の配置 (トレースシート)
 $script:ColNo = 1; $script:ColName = 2; $script:ColCat = 3; $script:ColStatus = 4; $script:ColHttp = 5
 $script:ColStart = 6; $script:ColDur = 7; $script:ColSelf = 8; $script:ColTimeline = 9
-# トレースマップを固定表示する高さの上限 (ピクセル。倍率 100%)。これより高い図は固定しない
-$script:XRayMapMaxFrozenPx = 400.0
 # 詳細属性の長いキーを折り返すときの行数の上限と、折り返した 1 行の高さ (ポイント。Meiryo UI 10 pt)
 $script:XRayDetailKeyMaxLines = 6
 $script:XRayWrapLinePt = 14.4
@@ -239,7 +237,6 @@ function Write-XRayTraceMapSection {
     # 図形は 2 つのグループに分ける: 凡例は固定列 (A〜B 列) の中、図は C 列から右 (横にスクロールすると下の詳細と一緒に動く)。
     # 固定列の境界をまたぐ図形は横スクロールで分断されるため、どちらのグループも境界をまたがない。
     # 図の円・矢印・名前は 1 つのグループの中で位置を決めるため、列幅の見積もりや表示倍率が実際と違っても互いにずれない。
-    # 図の行の高さが XRayMapMaxFrozenPx 以下なら固定表示にする (Frozen。呼び出し側がこの値で枠を固定する)。注記も固定するかどうかに合わせて書く。
     param($Ws, $Model, [int]$Row, [int]$LastCol, $Theme)
     $T = $Theme
     $graph = New-XRayTraceMapGraph $Model
@@ -256,23 +253,20 @@ function Write-XRayTraceMapSection {
     $legendSpec = Get-XRayTraceMapLegendLayout -Layout $layout -Theme $T -Services $services -Calls $calls -MaxWidth $legendMaxW
     $mapRows = [int][math]::Max([math]::Ceiling(($legendSpec.Height + 6.0) / $rowPx), [math]::Ceiling(($layout.Height + 2.0) / $rowPx))
     $height = $mapRows * $rowPx
-    $frozen = $height -le $script:XRayMapMaxFrozenPx
     $note = 'X-Ray コンソールのトレースマップを、このトレースの Raw data から再現 (円 = サービス、円の枠 = 状態の内訳、灰色の円 = 記録のない呼び出し先)。DB の借り受け・接続とローカルの処理は含めません。' +
         '円の中と矢印の数字は概数 (10 ms 以上は整数ミリ秒、1 秒以上は秒) で、正確な値はタイムラインにあります。'
-    if ($frozen) { $note += '図は固定表示で、下の詳細だけがスクロールします。' }
-    else { $note += '図が高いため固定していません。シート上部に図があります。' }
     Write-XRaySectionTitle -Ws $Ws -Row $Row -Text 'トレースマップ' -Note $note -LastCol $LastCol -Theme $T
     $legend = Add-XlsxShapeGroup -Sheet $Ws -Col 1 -Row $first -OffsetX 6 -OffsetY 2 -Width $legendSpec.Width -Height $legendSpec.Height -Name 'Trace map legend' -Description 'トレースマップの凡例'
     Add-XRayTraceMapLegend -Target $legend -Legend $legendSpec -Theme $T
     $last = $first + $mapRows - 1
     for ($r = $first; $r -le $last; $r++) { Set-XlsxRowHeight -Sheet $Ws -Row $r -Height $rowPt }
-    # 図の地: 固定表示する行を淡いグレーで塗る (図が詳細の列より広いときは図の右端まで)
+    # 図の地: 図と凡例の領域を淡いグレーで塗る (図が詳細の列より広いときは図の右端まで)
     $mapLeft = (Get-XlsxColumnLeft $Ws 3) + 6.0
     $canvasCol = $LastCol
     $acc = Get-XlsxColumnLeft $Ws ($LastCol + 1)
     while ($acc -lt $mapLeft + $layout.Width + 8.0 -and $canvasCol -lt 16384) { $canvasCol++; $acc += Get-XlsxColumnPixels $Ws $canvasCol }
     Set-XlsxStyle -Sheet $Ws -R1 $first -C1 1 -R2 $last -C2 $canvasCol -FillColor $T.MapCanvas
-    # 固定表示の下端
+    # 図の領域の下端
     Set-XlsxBorder -Sheet $Ws -R1 $last -C1 1 -R2 $last -C2 $canvasCol -EdgeMask 8 -Style 'thin' -Color $T.Rule
     if ($layout.Nodes.Count -gt 0) {
         $map = Add-XlsxShapeGroup -Sheet $Ws -Col 3 -Row $first -OffsetX 6 -OffsetY 0 -Width $layout.Width -Height $layout.Height -Name 'Trace map' -Description ('トレースマップ: ノード {0} / 呼び出し {1} 回' -f $services, $calls)
@@ -282,7 +276,7 @@ function Write-XRayTraceMapSection {
         Set-XlsxCell -Sheet $Ws -Row $first -Col 3 -Value '図にできる呼び出しがありません (タイムラインを参照)' -AsText
         Set-XlsxStyle -Sheet $Ws -R1 $first -C1 3 -FontColor $T.Sub -FontSize 9
     }
-    return [pscustomobject]@{ FirstRow = $first; LastRow = $last; Layout = $layout; Services = $services; Calls = $calls; Height = $height; Frozen = $frozen }
+    return [pscustomobject]@{ FirstRow = $first; LastRow = $last; Layout = $layout; Services = $services; Calls = $calls; Height = $height }
 }
 
 function Write-TraceSheet {
@@ -400,13 +394,10 @@ function Write-TraceSheet {
     Set-XlsxCell -Sheet $Ws -Row 3 -Col 1 -Value ([string](ConvertTo-CellText ($subtitle -join '   ·   ') -SingleLine)) -AsText
     Set-XlsxStyle -Sheet $Ws -R1 3 -C1 1 -FontColor $T.Sub
 
-    # ---- トレースマップ (上部に固定表示し、下の詳細だけをスクロールさせる)
-    # 長い呼び出しが多いなどで図が非常に高いときは固定しない (固定すると下の詳細を読む範囲がほとんど残らない。図はシートの上部にある)
+    # ---- トレースマップ (図と凡例の下に 1 行空けてサマリを置く)
     $row = 5
-    $freezeRow = 4
     if (-not $NoTraceMap) {
         $map = Write-XRayTraceMapSection -Ws $Ws -Model $Model -Row $row -LastCol $lastCol -Theme $T
-        if ($map.Frozen) { $freezeRow = $map.LastRow }
         $row = $map.LastRow + 2
     }
 
@@ -716,7 +707,7 @@ function Write-TraceSheet {
     if ($overall -ne 'OK' -and $T.StatusFill.ContainsKey($overall)) {
         $Ws.TabColor = ConvertTo-XlsxRgbHex $T.StatusFill[$overall]
     }
-    Set-XlsxView -Sheet $Ws -SplitRow $freezeRow -SplitColumn 2
+    Set-XlsxView -Sheet $Ws -SplitColumn 2
 
     # Index の分類ごとの自己時間 (3 桁に丸める)。ノードが 0 件の分類は 0、ノードはあるが自己時間を算出できない分類は空欄 ($null)
     $indexSelfMs = @{}

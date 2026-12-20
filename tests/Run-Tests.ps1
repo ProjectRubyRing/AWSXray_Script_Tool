@@ -815,11 +815,13 @@ function Assert-MapLayoutClean {
     # 図形はすべて図の大きさの内側にある
     param($Layout, [string]$What)
     $vis = $Layout.Nodes
-    foreach ($pth in $Layout.Paths) {
+    foreach ($pth in ($Layout.Paths.ToArray() + $Layout.Branches.ToArray())) {
         $pts = Get-MapPathPoints $pth
         foreach ($p in $pts) {
             Assert-True ($p[0] -ge 0 -and $p[1] -ge 0 -and $p[0] -le $Layout.Width -and $p[1] -le $Layout.Height) ("{0}: line {1} -> {2} stays inside the map" -f $What, $pth.From.Name, $pth.To.Name)
             foreach ($vs in $vis) {
+                # 大きな図でも全経路を検査する。点が円と名前の上下の範囲外なら交差しない。
+                if ($p[1] -lt $vs.Y - $vs.Up -or $p[1] -gt $vs.Y + $vs.Down) { continue }
                 $dx = $p[0] - $vs.X; $dy = $p[1] - $vs.Y
                 Assert-True (($dx * $dx + $dy * $dy) -gt ($vs.R * $vs.R)) ("{0}: line {1} -> {2} crosses the circle of {3}" -f $What, $pth.From.Name, $pth.To.Name, $vs.Node.Name)
                 if ($vs.Lines.Count -gt 0) {
@@ -843,7 +845,7 @@ function Assert-MapLayoutClean {
             # 同じノードの円と名前 (名前は円の下 / 右に接する) は除く
             if ($a[0] -like 'circle *' -and $b[0] -eq ('name ' + $a[0].Substring(7))) { continue }
             $ov = $a[1] -lt $b[3] - 0.5 -and $b[1] -lt $a[3] - 0.5 -and $a[2] -lt $b[4] - 0.5 -and $b[2] -lt $a[4] - 0.5
-            Assert-True (-not $ov) ("{0}: {1} overlaps {2}" -f $What, $a[0], $b[0])
+            if ($ov) { throw ("{0}: {1} overlaps {2}" -f $What, $a[0], $b[0]) }
         }
     }
 }
@@ -933,31 +935,35 @@ It '循環する呼び出しは戻りエッジとして扱い、層の計算が�
     Assert-MapLayoutClean $layout 'cycle'
     Assert-Equal 0 @($g.Edges | Where-Object { $_.Back }).Count 'layout does not change the input graph'
 }
-It '1 層に多くの呼び出し先があるときは小さな円を 1 列に並べ (名前は円の右)、異常な呼び出し先を残して「他 N ノード」にまとめる' {
+It '1 層に 12 件の呼び出し先があっても小さな円を縦 1 列に並べ、長い名前も折り返してすべて表示する' {
     $subs = @()
     for ($k = 0; $k -lt 12; $k++) {
         $st = @{ request = @{ url = ('https://host{0}.internal/' -f $k) } }
         if ($k -eq 9) { $st.response = @{ status = 503 } }
         $subs += @{ id = ('h{0:x2}' -f $k); name = ('host{0}.internal' -f $k); namespace = 'remote'; start_time = 1000.1; end_time = 1000.2; http = $st }
     }
+    $longName = ('長いサービス名' * 5) + [char]::ConvertFromUtf32(0x1F600) + '-example.net'
+    $subs[11].name = $longName
     $g = New-XRayTraceMapGraph (Get-Model (New-Doc $subs))
     Assert-Equal 14 $g.Nodes.Count 'client + service + every callee in the graph'
     $layout = Get-XRayTraceMapLayout $g
     Assert-Equal 'Compact' $layout.Style 'compact style'
-    Assert-True ($layout.Height -le 260) ("map height {0} px" -f $layout.Height)
-    $shown = $layout.Graph.Nodes
-    Assert-Equal 9 $shown.Count 'client + service + 6 callees + more'
-    Assert-Equal 1 @($shown | Where-Object { $_.Name -eq 'host9.internal' }).Count 'the faulted callee stays visible'
-    $more = @($shown | Where-Object { $_.Kind -eq 'More' })[0]
-    Assert-Equal '他 6 ノード' $more.Name 'more label'
+    $callees = @($layout.Nodes | Where-Object { $_.Node.Layer -eq 2 })
+    Assert-Equal 12 $callees.Count 'every callee has a circle'
+    Assert-Equal 13 $layout.Paths.Count 'all calls including Client'
+    Assert-Equal 'Fault' (Get-MapNode $layout.Graph 'host9.internal')[0].Status 'faulted callee'
+    $long = @($callees | Where-Object { $_.Node.Name -eq $longName })[0]
+    Assert-True ($long.Lines.Count -gt 2) 'name wraps above the stats'
+    $parts = @($long.Lines | ForEach-Object { if ($_[0].Role -eq 'Ink') { $_[0].Text } })
+    Assert-Equal $longName ($parts -join '') 'no truncated name'
+    # Excel 16.0 で計測した Meiryo UI の高さ (名前 7.5 pt、補足 6.5 pt) を下回らない
+    Assert-True ($long.LabelH * 0.75 -ge $parts.Count * 12.4 + 10.74) 'box fits all lines in Excel'
     $calleeX = @($layout.Nodes | Where-Object { $_.Node.Layer -eq 2 } | ForEach-Object { [math]::Round($_.X, 3) } | Sort-Object -Unique)
     Assert-Equal 1 $calleeX.Count 'all callees in one column (no sub-columns that lines would have to cross)'
-    $moreVis = @($layout.Nodes | Where-Object { $_.Node.Kind -eq 'More' })[0]
-    Assert-Equal ((@($layout.Nodes | Where-Object { $_.Node.Layer -eq 2 } | ForEach-Object { $_.Y }) | Measure-Object -Maximum).Maximum) $moreVis.Y 'more node at the bottom'
     Assert-MapLayoutClean $layout 'fan-out'
 }
 
-It '呼び出し先が非常に多い層もまとめ、図と保存が重くならない (元のグラフは変えない)' {
+It '300 件の呼び出し先と矢印をすべて描き、元のグラフを変更しない' {
     $subs = @()
     for ($k = 0; $k -lt 300; $k++) {
         $st = 1000.1 + $k * 0.001
@@ -968,23 +974,31 @@ It '呼び出し先が非常に多い層もまとめ、図と保存が重くな�
     Assert-Equal 302 $g.Nodes.Count 'all callees in the graph'
     $layout = Get-XRayTraceMapLayout $g
     $shown = $layout.Graph.Nodes
-    Assert-Equal 9 $shown.Count 'client + service + 6 + more'
-    Assert-Equal 1 @($shown | Where-Object { $_.Name -eq 'api299.internal' }).Count 'the faulted callee is kept'
-    $more = @($shown | Where-Object { $_.Kind -eq 'More' })[0]
-    Assert-Equal '他 294 ノード' $more.Name 'more label'
-    Assert-Equal 294 $more.Count 'more count'
-    $svcIdx = @($shown | Where-Object { $_.Name -eq 'svc' })[0].Index
-    $toMore = @($layout.Graph.Edges | Where-Object { $_.From -eq $svcIdx -and $_.To -eq $more.Index })
-    Assert-Equal 294 $toMore[0].Count 'edges merged into one'
-    for ($i = 0; $i -lt $shown.Count; $i++) { Assert-Equal $i $shown[$i].Index 'reindexed' }
+    Assert-Equal 302 $shown.Count 'client + service + all callees'
+    Assert-Equal 302 $layout.Nodes.Count 'all nodes placed'
+    Assert-Equal 301 $layout.Paths.Count 'all calls drawn'
+    Assert-Equal 'Fault' (Get-MapNode $layout.Graph 'api299.internal')[0].Status 'last callee status'
+    $targets = @($layout.Paths | Where-Object { $_.From.Name -eq 'svc' } | ForEach-Object { $_.To.Name })
+    Assert-Equal 300 $targets.Count 'one arrow per callee'
+    foreach ($sub in $subs) { Assert-True ($targets -contains $sub.name) ('arrow to ' + $sub.name) }
+    for ($i = 0; $i -lt $shown.Count; $i++) { Assert-Equal $i $shown[$i].Index 'node index' }
     for ($i = 0; $i -lt $g.Nodes.Count; $i++) { Assert-Equal $i $g.Nodes[$i].Index 'input graph untouched' }
+    Assert-Equal 1 $layout.Branches.Count 'common branch for the 300 arrows'
+    $branch = $layout.Branches[0].Commands
+    foreach ($pth in $layout.Paths) {
+        if ($pth.From.Name -ne 'svc') { continue }
+        $start = $pth.Commands[0]
+        Assert-Equal $branch[1][1] $start[1] 'arrow starts on the vertical line'
+        Assert-True ($start[2] -ge $branch[2][2] -and $start[2] -le $branch[3][2]) 'branch spans the arrow'
+        Assert-Equal $pth.To.Y $start[2] 'horizontal arrow'
+    }
     Assert-MapLayoutClean $layout 'many callees'
     $wb = New-XlsxWorkbook; $ws = Add-XlsxWorksheet -Workbook $wb -Name 'many'
     $sw = [Diagnostics.Stopwatch]::StartNew()
     [void](Write-TraceSheet $wb $ws $m 20 (Get-XRayTheme))
-    $shapeCount = 0
-    foreach ($s in $ws.Shapes) { $shapeCount++; if ($s.Kind -eq 'Group') { $shapeCount += $s.Shapes.Count } }
-    Assert-True ($shapeCount -lt 120) ('shape count {0}' -f $shapeCount)
+    $map = @($ws.Shapes | Where-Object { $_.Name -eq 'Trace map' })[0]
+    Assert-Equal 302 @($map.Shapes | Where-Object { $_.Geometry -eq 'ellipse' }).Count 'all node shapes'
+    Assert-Equal 301 @($map.Shapes | Where-Object { $_.Arrow }).Count 'all arrows'
     Assert-True ($sw.Elapsed.TotalSeconds -lt 20) ('trace sheet {0:N1} s' -f $sw.Elapsed.TotalSeconds)
 }
 It '2 層以上をまたぐ呼び出しは間の層に通過点を置いて、途中のノードの円や名前を貫かずに描く' {
@@ -1027,13 +1041,20 @@ It '推論セグメントのある呼び出しとない呼び出しの同じ呼�
     Assert-Equal 'Inferred' $dyn[0].Kind 'inferred node'
     Assert-Equal 2 (Get-MapEdge $g 'svc' 'DynamoDB')[0].Count 'one edge with both calls'
 }
-It '図の文字幅の見積もりと省略: Meiryo UI の字幅表は ASCII 95 文字分あり、省略してもサロゲート ペアを分けない' {
+It '図の文字幅の見積もりと折り返し: Meiryo UI の字幅表は ASCII 95 文字分あり、省略してもサロゲート ペアを分けない' {
     Assert-Equal 95 $script:XRayMapGlyphW.Count 'regular width table'
     Assert-Equal 95 $script:XRayMapGlyphWBold.Count 'bold width table'
     Assert-True ((Measure-XRayMapText 'あ' 10) -lt (Measure-XRayMapText '漢' 10)) 'kana narrower than kanji (Meiryo UI)'
     Assert-True ((Measure-XRayMapText 'abc' 10 -Bold) -gt (Measure-XRayMapText 'abc' 10)) 'bold is wider'
+    $wrapped = Split-XRayMapText 'inventory-api-002.example.com' 7.5 150 -Bold
+    Assert-Equal 'inventory-api-002.|example.com' ($wrapped -join '|') 'break at a domain separator'
     $long = ('x' * 40) + [char]::ConvertFromUtf32(0x1F600) + ('y' * 40)
     for ($w = 20; $w -le 200; $w += 7) {
+        $wrapped = Split-XRayMapText $long 8 $w
+        Assert-Equal $long ($wrapped -join '') 'all characters retained'
+        foreach ($part in $wrapped) {
+            Assert-True (-not [char]::IsHighSurrogate($part[$part.Length - 1])) 'no surrogate split at a line break'
+        }
         $s = Get-XRayMapFitText $long 8 $w
         Assert-True ((Measure-XRayMapText $s 8) -le $w + 0.01) ("fits {0} px" -f $w)
         $body = $s.TrimEnd([char]0x2026)
@@ -1107,12 +1128,13 @@ It '円の中の長い所要は円の内側に収め (文字を小さくし、�
     Assert-True ((Measure-XRayMapText $run.Text $run.Size -Bold) -le $limit + 0.01) 'truncated text fits'
     Assert-Equal '100000 s' (Format-XRayMapMs 100000000) 'notation unchanged (seconds, not minutes)'
 }
-It '凡例: 状態 (処理中は破線)・灰色の円・他 N ノード (灰色の塗りと破線) を書き、文字枠は文字の幅 + 余白。A〜B 列に入らなければ 1 列にして折り返す' {
+It '凡例: 状態 (処理中は破線)・灰色の円を書き、文字枠は文字の幅 + 余白。A〜B 列に入らなければ 1 列にして折り返す' {
     $T = Get-XRayTheme
     $layout = Get-XRayTraceMapLayout (New-XRayTraceMapGraph $syn)
     $spec = Get-XRayTraceMapLegendLayout -Layout $layout -Theme $T -Services 5 -Calls 8 -MaxWidth 400
     $texts = @($spec.Items | Where-Object { $_.Kind -eq 'Text' })
     foreach ($tb in $texts) {
+        Assert-True ($tb.Height * 0.75 -ge $tb.Size * 1.65 * $tb.Lines.Count) 'legend fits the line height in Excel'
         foreach ($ln in $tb.Lines) {
             $tw = Measure-XRayMapText $ln $tb.Size -Bold:$tb.Bold
             Assert-True ($tb.Width -ge $tw + [math]::Max(12.0, $tw * 0.08) - 0.01) ('text box of "{0}" ({1} px) has room for {2:N1} px' -f $ln, $tb.Width, $tw)
@@ -1122,12 +1144,12 @@ It '凡例: 状態 (処理中は破線)・灰色の円・他 N ノード (灰色
     foreach ($sd in (Get-XRayStatusDefs)) { Assert-True ($all.Contains($sd.Legend)) ('status in the legend: ' + $sd.Legend) }
     Assert-True ($all -like '*処理中 (破線)*') 'pending'
     Assert-True ($all -like '*記録のない呼び出し先*') 'inferred node'
-    Assert-True ($all -like '*他 N ノード*タイムライン*') 'more node and where its content is'
+    Assert-True ($all -notlike '*他 N ノード*') 'no collapsed nodes in legend'
     $ring = @{}
     foreach ($it in @($spec.Items | Where-Object { $_.Kind -eq 'Ring' })) { $ring[$it.Name] = $it }
     Assert-True $ring['Legend Pending'].Dash 'pending ring is dashed'
     Assert-True (-not $ring['Legend OK'].Dash) 'OK ring is solid'
-    Assert-True ($ring['Legend more'].Dash -and $ring['Legend more'].Fill -eq $T.MapInferred) 'more: gray fill and dashed ring'
+    Assert-True (-not $ring.ContainsKey('Legend more')) 'no extra ring for collapsed nodes'
     Assert-True ((-not $ring['Legend inferred'].Dash) -and $ring['Legend inferred'].Fill -eq $T.MapInferred) 'inferred: gray fill, solid ring'
     Assert-Equal 0 @($texts | Where-Object { $_.Lines.Count -gt 1 }).Count 'no wrapping when columns A-B are wide enough'
     # 狭い A〜B 列: 状態は 1 列、長い文は折り返して高くする。どの図形も幅の中
@@ -1662,7 +1684,7 @@ try {
             Assert-Equal 0 (Get-XlsxCell $idx $row 5).v 'measured zero'
         }
     }
-    It 'トレース詳細シートの上部にトレースマップを図形で描き、図の行と左 2 列を固定して詳細だけをスクロールさせる' {
+    It 'トレース詳細シートの上部にトレースマップを描き、行は固定せず左 2 列だけを固定する' {
         $models = [System.Collections.Generic.List[object]]::new()
         $models.Add([pscustomobject]@{ SheetBase = 'map'; Model = $syn })
         $path = Join-Path $outDir 'tracemap.xlsx'
@@ -1672,14 +1694,14 @@ try {
         $titleRow = @($sh.cells | Where-Object { $_.c -eq 1 -and $_.v -eq 'トレースマップ' })[0].r
         Assert-Equal 5 $titleRow 'trace map title right under the navigation'
         $summaryRow = @($sh.cells | Where-Object { $_.c -eq 1 -and $_.v -eq 'サマリ' })[0].r
-        Assert-Equal ($summaryRow - 2) $sh.splitRow 'frozen through the last map row'
+        Assert-Equal 0 $sh.splitRow 'all rows scroll'
+        Assert-Equal 5 $data.sheets[0].splitRow 'Index header still frozen'
         Assert-Equal 2 $sh.splitCol 'name columns stay frozen'
         Assert-True $sh.freeze 'frozen panes'
         $canvas = (Get-XRayTheme).MapCanvas
         foreach ($cc in 1, 2, 3, 20) { Assert-Equal $canvas (Get-XlsxCell $sh ($titleRow + 1) $cc).fill ('map canvas fill in column {0}' -f $cc) }
-        # 注記: 固定表示したときだけ「固定表示」と書く。円の中と矢印の数字は概数
         $mapNote = [string](Get-XlsxCell $sh $titleRow $script:ColTimeline).v
-        Assert-True ($mapNote -like '*図は固定表示で、下の詳細だけがスクロールします。*') ('frozen note: ' + $mapNote)
+        Assert-True ($mapNote -notlike '*固定*') ('obsolete freeze note: ' + $mapNote)
         Assert-True ($mapNote -like '*円の中と矢印の数字は概数 (10 ms 以上は整数ミリ秒、1 秒以上は秒)*正確な値はタイムライン*') 'approximate numbers'
         $fs = [IO.File]::OpenRead($path)
         try {
@@ -1710,9 +1732,11 @@ try {
             Assert-Equal 2 ([int]$mapAnc.from.col) 'map right of the frozen name columns (column C)'
             $legendW = [long]$legendAnc.ext.cx / 9525.0
             Assert-True ($legendW + [long]$legendAnc.from.colOff / 9525.0 -lt 300) ('legend ({0:N0} px) fits in columns A-B' -f $legendW)
-            # 図の高さは固定する行の中に収まる (行の高さは 15 pt = 20 px)
-            $mapH = [long]$mapAnc.ext.cy / 9525.0
-            Assert-True ($mapH -le ($sh.splitRow - $titleRow) * 20.0 + 0.5) ('map ({0:N0} px) inside the frozen rows' -f $mapH)
+            # 図と凡例はサマリの前の空白行より上に収まる (行の高さは 15 pt = 20 px)
+            foreach ($anc in $anchors) {
+                $bottom = ([long]$anc.from.rowOff + [long]$anc.ext.cy) / 9525.0
+                Assert-True ($bottom -le ($summaryRow - 2 - $titleRow) * 20.0) 'group fits above the summary'
+            }
             $grp = $mapAnc.SelectSingleNode('xdr:grpSp', $ns)
             Assert-Equal 'Trace map' $grp.nvGrpSpPr.cNvPr.name 'map group name'
             $xfrm = $grp.grpSpPr.xfrm
@@ -1740,7 +1764,7 @@ try {
             Assert-Equal $okColor $svcRing.spPr.ln.solidFill.srgbClr.val 'OK ring is green'
         } finally { $fs.Dispose() }
     }
-    It 'トレースマップの円の枠は状態の内訳 (OK・Throttle など) の割合で塗り分ける。図が高すぎるときは固定しない' {
+    It 'トレースマップの円の枠は状態の内訳 (OK・Throttle など) の割合で塗り分ける' {
         # DynamoDB を 3 回呼び、そのうち 1 回がスロットリング
         $subs = @(
             @{ id = 's1'; name = 'DynamoDB'; namespace = 'aws'; start_time = 1000.1; end_time = 1000.15; aws = @{ operation = 'GetItem'; table_name = 'T' } },
@@ -1770,18 +1794,32 @@ try {
         Assert-True ((& $adj $arcs[0] 'adj3') -gt 0) 'ring thickness'
         $texts = @($dr.SelectNodes('//a:t', $ns) | ForEach-Object { $_.InnerText })
         Assert-True ($texts -contains 'Throttle 1 / 3') ('status breakdown under the name: ' + ($texts -join ' | '))
-        # 固定する高さの上限を超える図は固定しない (上部 4 行だけを固定する)
-        $saved = $script:XRayMapMaxFrozenPx
-        try {
-            $script:XRayMapMaxFrozenPx = 50.0
-            $path2 = Join-Path $outDir 'tracemap-tall.xlsx'
-            [void](Export-XRayTraceWorkbook -Models $models -OutputPath $path2 -Buckets 20 -Region 'ap-northeast-1')
-            $tall = (Read-XlsxWorkbook $path2).sheets[1]
-            Assert-Equal 4 $tall.splitRow 'a very tall map is not frozen'
-            $tallNote = [string](Get-XlsxCell $tall 5 $script:ColTimeline).v
-            Assert-True ($tallNote -like '*図が高いため固定していません。シート上部に図があります。*') ('not-frozen note: ' + $tallNote)
-            Assert-True ($tallNote -notlike '*固定表示*') 'does not claim the map is frozen'
-        } finally { $script:XRayMapMaxFrozenPx = $saved }
+    }
+    It '高さが 400 px を超える図でもすべての呼び出し先を出力し、サマリとタイムラインを図の下に置く' {
+        $subs = @(1..24 | ForEach-Object {
+            @{ id = "s$_"; name = "api-$_"; namespace = 'remote'; start_time = 1000.1; end_time = 1000.2 }
+        })
+        $models = @([pscustomobject]@{ SheetBase = 'tall'; Model = Get-Model (New-Doc $subs) })
+        $path = Join-Path $outDir 'tracemap-tall.xlsx'
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $path -Buckets 20 -NoIndex)
+        $sh = (Read-XlsxWorkbook $path).sheets[0]
+        Assert-Equal 0 $sh.splitRow 'no frozen rows'
+        Assert-Equal 2 $sh.splitCol 'name columns stay frozen'
+        $dr = [xml]((Read-XlsxEntries $path)['xl/drawings/drawing1.xml'])
+        $anc = @($dr.wsDr.oneCellAnchor | Where-Object { $_.grpSp.nvGrpSpPr.cNvPr.name -eq 'Trace map' })[0]
+        $height = [long]$anc.ext.cy / 9525.0
+        Assert-True ($height -gt 400) 'map grows with the number of callees'
+        $names = @($anc.grpSp.sp | Where-Object { $_.nvSpPr.cNvPr.name -like 'Label *' } | ForEach-Object { @($_.txBody.p)[0].InnerText })
+        Assert-Equal 26 $names.Count 'label per node including client and service'
+        foreach ($sub in $subs) { Assert-True ($names -contains $sub.name) ('visible label ' + $sub.name) }
+        Assert-Equal 25 @($anc.grpSp.sp | Where-Object { $_.spPr.ln.tailEnd.type -eq 'triangle' }).Count 'arrow per call'
+        Assert-Equal 1 @($anc.grpSp.sp | Where-Object { $_.nvSpPr.cNvPr.name -like 'Branch *' }).Count 'branch drawn once'
+        $summary = @($sh.cells | Where-Object { $_.c -eq 1 -and $_.v -eq 'サマリ' })[0].r
+        Assert-True (($summary - 2 - [int]$anc.from.row) * 20.0 -ge $height) 'summary below the drawing'
+        $timeline = @($sh.cells | Where-Object { $_.v -eq 'セグメント タイムライン' })[0].r
+        Assert-True ($timeline -gt $summary) 'timeline below the summary'
+        $link = @(Get-SheetLinks $sh | Where-Object { $_.text -eq 'タイムライン' })[0]
+        Assert-Equal ("'tall'!A{0}" -f $timeline) $link.sub 'navigation jumps past the tall map'
     }
     It 'OpenXML の図形: グループ・自由曲線 (矢じり付き)・円弧の帯の調整値・塗りの透明度・1 行に複数の色の文字を書き出す' {
         $wb = New-XlsxWorkbook; $ws = Add-XlsxWorksheet -Workbook $wb -Name 'shapes'
@@ -1822,13 +1860,14 @@ try {
         Assert-Equal '1' $runs[1].rPr.b 'second run bold'
         Assert-Equal 'FF0000' $runs[1].rPr.solidFill.srgbClr.val 'second run color'
     }
-    It 'NoTraceMap ではトレースマップを描かず、従来どおり上部 4 行を固定する。C# と PowerShell の出力は図を含めて同じ' {
+    It 'NoTraceMap ではトレースマップを描かず、左 2 列だけを固定する。C# と PowerShell の出力は図を含めて同じ' {
         $models = [System.Collections.Generic.List[object]]::new()
         $models.Add([pscustomobject]@{ SheetBase = 'nomap'; Model = $syn })
         $path = Join-Path $outDir 'nomap.xlsx'
         [void](Export-XRayTraceWorkbook -Models $models -OutputPath $path -Buckets 20 -Region 'ap-northeast-1' -NoTraceMap)
         $sh = (Read-XlsxWorkbook $path).sheets[1]
-        Assert-Equal 4 $sh.splitRow 'only navigation frozen'
+        Assert-Equal 0 $sh.splitRow 'no frozen rows without a map'
+        Assert-Equal 2 $sh.splitCol 'name columns stay frozen'
         Assert-Equal 'サマリ' (Get-XlsxCell $sh 5 1).v 'summary at row 5'
         Assert-Equal 0 @($sh.cells | Where-Object { $_.v -eq 'トレースマップ' }).Count 'no map title'
         $e = Read-XlsxEntries $path
@@ -1875,9 +1914,7 @@ try {
         $link = $links | Where-Object { $_.sub -eq ("'pending'!A{0}" -f $timeline.r) }
         Assert-Equal 4 $link.r 'timeline navigation at the top'
         Assert-Equal 'タイムライン' $link.text 'link label'
-        $summaryRow = @($detail.cells | Where-Object { $_.c -eq 1 -and $_.v -eq 'サマリ' })[0].r
-        Assert-Equal ($summaryRow - 2) $detail.splitRow 'navigation and trace map stay visible'
-        Assert-True ($detail.splitRow -gt 4) 'trace map rows are frozen'
+        Assert-Equal 0 $detail.splitRow 'navigation and map scroll with details'
         Assert-Equal 2 $detail.splitCol 'name and number stay visible'
         Assert-True $detail.freeze 'freeze panes enabled'
         Assert-True (-not $detail.gridlines) 'gridlines hidden'

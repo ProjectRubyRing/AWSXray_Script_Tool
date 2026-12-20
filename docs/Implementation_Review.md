@@ -2,6 +2,10 @@
 
 手元の入力ファイルを読む Windows 向けツールです。AWS コンソールの「トレース」一覧と詳細の「Raw data」を入力に使い、レポートのリンクを利用者がクリックしたときにブラウザーで対応する詳細を開きます。[AWS 公式のトレース表示手順](https://docs.aws.amazon.com/xray/latest/devguide/xray-console-traces.html)
 
+## トレース詳細のスクロールと全ノード表示
+
+トレース詳細は図の有無や高さにかかわらず、左 2 列だけを固定する。名前と種類で集計したノードはすべて描き、長い名前や種類は折り返す。分岐が多い場合は呼び出し元の右に縦線を引き、そこから各宛先に矢印を伸ばす。図と凡例の高さからサマリの開始行を決める。以下の変更履歴にある行固定と件数制限は廃止した。
+
 ## 10 回目の変更（別のレビューの指摘 4 件への対応、基点 `9e168d7`）
 
 指摘ごとに、基点の実装とサンプルで事実を確かめてから取り込むかを決めた。
@@ -227,7 +231,7 @@ Raw data の階層は埋め込みの親を優先し、独立ドキュメント�
 | 共通入力・モデル | `XRayCommon.ps1` | 設定、文字コード、JSON パーサー、X-Ray 応答の展開、セグメント ID 検査、階層組み立て、COM とファイル公開を担当。PowerShell 5.1 は JavaScriptSerializer、7 は通常 System.Text.Json を用いる。 |
 | 分類・時間計算 | `XRayAnalysis.ps1` | スパン名・属性と親の分類から App、DB クエリ、借り受け、物理接続、外部／AWS、初期化に分類。所要・自己時間、DB イベント、タイムライン集計を作る。 |
 | 詳細の Excel 化 | `XRayTraceWorkbook.ps1` | タイムライン、DB イベント、エラー、属性、Index を組み立てる。共通の `Write-Rows` がセル範囲にまとめて書き込む。 |
-| トレースマップ | `XRayTraceMap.ps1` | モデルのノードから、コンソールのトレースマップと同じ考え方でサービス間の呼び出しグラフを作り (`New-XRayTraceMapGraph`)、複製したグラフで層・通過点・並び順・位置・線の経路・ラベルの位置を決め (`Set-XRayTraceMapLayers` / `Compress-XRayTraceMapLayers` / `Get-XRayTraceMapLayout`)、図形として詳細シートに描く (`Add-XRayTraceMapShapes` / `Add-XRayTraceMapLegend`)。図形の XML は `XRayXlsx.ps1` の `Add-XlsxShapeGroup` / `Add-XlsxShape` / `Add-XlsxPath` / `Get-XlsxDrawingXml`。 |
+| トレースマップ | `XRayTraceMap.ps1` | モデルのノードから、コンソールのトレースマップと同じ考え方でサービス間の呼び出しグラフを作り (`New-XRayTraceMapGraph`)、複製したグラフで層・通過点・並び順・位置・線の経路・ラベルの位置を決め (`Set-XRayTraceMapLayers` / `Get-XRayTraceMapLayout`)、図形として詳細シートに描く (`Add-XRayTraceMapShapes` / `Add-XRayTraceMapLegend`)。図形の XML は `XRayXlsx.ps1` の `Add-XlsxShapeGroup` / `Add-XlsxShape` / `Add-XlsxPath` / `Get-XlsxDrawingXml`。 |
 | 既存ファイルの置換 | `Replace-XRayFile.ps1` | レポートの上書き、Base64 の上書き、ガイド復元に共通の置換処理。既存ガイドの復元時は `-Force` がなければ内容の異なる旧版を退避する。 |
 | 一覧 → 集計レポート | 2種類の `3_FormatTraceList*.bat` / `Format-TraceList.ps1` | ファイルまたはクリップボードを選択。見出し付き CSV／TSV は列名で読み、見出しなしは推定。完全 ID を重複排除し、URL・HTTP メソッドごとに集計する。省略 ID は手元の候補から一意に一致した場合だけリンクを付ける。 |
 | 配布ガイド | `Build-GuideWorkbook.ps1` / `Encode-XlsxToBase64.ps1` / `4_RestoreExcelFromBase64.bat` / `Restore-XlsxFromBase64.ps1` | ガイドを生成し、Base64 に変換または復元する。復元時には ZIP 構造と主要パーツを確認する。今回ガイド本体・生成元は変更していない。 |

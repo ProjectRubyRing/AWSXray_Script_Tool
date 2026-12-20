@@ -1,16 +1,21 @@
-﻿# XRayAnalysis.ps1 - トレースの処理分類 (Java / DB クエリ / DB プール借り受け / DB 初期接続 など) と自己時間の算出
+﻿# XRayAnalysis.ps1 - トレースの処理分類 (アプリ / DB クエリ / DB プール借り受け / DB 初期接続 など) と自己時間の算出
 # XRayCommon.ps1 から dot-source される。Excel には依存しない (単体テスト可能)。
 # 注意: このファイルは UTF-8 (BOM付き) で保存すること (Windows PowerShell 5.1 で日本語を正しく読むため)
 
 # ---------------------------------------------------------------- 分類定義
 # Code はタイムラインのセルに書き込む値 (条件付き書式で色を付ける)。Rgb はモノトーン基調の中で区別できる落ち着いた色。
+# Label は分類の表示名 (タイムライン・内訳の分類の列。条件付き書式もこの文字列で色を付ける)。
+# Description は内訳の「内容」の列 (固定表示の名前の列 B に入るため短くする。詳しい説明は README とガイド)。
+# IndexTitle は Index の自己時間の列の見出し (Index の分類の列はこの表の順にループして作る)。
+# App はサービス自身の処理 (Java に限らない。Lambda の関数セグメント AWS::Lambda::Function を含む)。
+# API Gateway や Lambda サービス (AWS::Lambda) のセグメントは Remote (XRayManagedOriginRegex)。
 $script:XRayCategoryDefs = @(
-    [pscustomobject]@{ Key = 'App';       Code = 1; Label = 'Java処理';   Rgb = @(107, 107, 107); Description = 'Java などアプリ自身の処理' }
-    [pscustomobject]@{ Key = 'DbQuery';   Code = 2; Label = 'DBクエリ';   Rgb = @(43, 93, 140);   Description = 'SQL などの DB 呼び出し' }
-    [pscustomobject]@{ Key = 'DbBorrow';  Code = 3; Label = 'DB借り受け'; Rgb = @(192, 138, 46);  Description = 'コネクションプールからの借り受け' }
-    [pscustomobject]@{ Key = 'DbConnect'; Code = 4; Label = 'DB初期接続'; Rgb = @(122, 78, 140);  Description = 'DB への物理接続の新規作成' }
-    [pscustomobject]@{ Key = 'Remote';    Code = 5; Label = '外部/AWS';   Rgb = @(181, 181, 181); Description = 'HTTP・AWS SDK 呼び出し / AWS サービス' }
-    [pscustomobject]@{ Key = 'Init';      Code = 6; Label = '初期化';     Rgb = @(140, 123, 107); Description = 'Lambda の初期化 (コールドスタート)' }
+    [pscustomobject]@{ Key = 'App';       Code = 1; Label = 'アプリ処理'; Rgb = @(107, 107, 107); Description = 'アプリ自身の処理 (Lambda 関数を含む)'; IndexTitle = 'アプリ[ms]' }
+    [pscustomobject]@{ Key = 'DbQuery';   Code = 2; Label = 'DBクエリ';   Rgb = @(43, 93, 140);   Description = 'SQL などの DB 呼び出し';               IndexTitle = 'DBクエリ[ms]' }
+    [pscustomobject]@{ Key = 'DbBorrow';  Code = 3; Label = 'DB借り受け'; Rgb = @(192, 138, 46);  Description = 'コネクションプールからの借り受け';     IndexTitle = 'DB借り受け[ms]' }
+    [pscustomobject]@{ Key = 'DbConnect'; Code = 4; Label = 'DB初期接続'; Rgb = @(122, 78, 140);  Description = 'DB への物理接続の新規作成';            IndexTitle = 'DB初期接続[ms]' }
+    [pscustomobject]@{ Key = 'Remote';    Code = 5; Label = '外部/AWS';   Rgb = @(181, 181, 181); Description = 'HTTP・AWS SDK 呼び出し / AWS サービス'; IndexTitle = '外部/AWS[ms]' }
+    [pscustomobject]@{ Key = 'Init';      Code = 6; Label = '初期化';     Rgb = @(140, 123, 107); Description = 'Lambda の初期化 (コールドスタート)';  IndexTitle = '初期化[ms]' }
 )
 $script:XRayInProgressCode = 9
 

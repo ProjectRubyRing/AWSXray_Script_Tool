@@ -1226,6 +1226,11 @@ function Format-XRayMs {
     return ($Ms / 1000.0).ToString('0.###', $ci) + 's'
 }
 
+# ミリ秒の 3 つの表し方 (式は変えない。違いは tests/Run-Tests.ps1 の「ミリ秒の 3 つの表記」で 151.25 ms を使って確かめる)
+#  - セル (タイムライン・内訳・Index): [math]::Round(値, 3) を書き込み、表示形式 #,##0.0 で見せる (151.25 → セルの値 151.25、表示 151.3)
+#  - 文章 (サマリの「所要時間」「所要合計」など): Format-XRayMsText。セルと同じ表示 (151.25 → 151.3)
+#  - 図の概数 (トレースマップの円の中・矢印): Format-XRayMapMs (XRayTraceMap.ps1)。10 ms 未満は小数 2 桁まで、
+#    10 ms 以上は整数ミリ秒、999.5 ms 以上は秒 (151.25 → 151 ms)。正確な値はタイムラインにあると図の注記に書く
 function Format-XRayMsText {
     # ミリ秒の値を、セル (表示形式 #,##0.0) と同じ表示の文字列にする (サマリなど文中に書く値に使う)。
     # セルには [math]::Round(値, 3) を書き込み、Excel は 15 桁の 10 進数として四捨五入して表示する (151.25 → 151.3)。
@@ -1242,9 +1247,39 @@ function Format-XRayMsText {
     return $d.ToString('#,##0.0', [System.Globalization.CultureInfo]::CurrentCulture)
 }
 
+# ---------------------------------------------------------------- 状態 (ステータス) の定義
+# 詳細シートと Index の状態の条件付き書式、一覧シートの状態の色、トレースマップの枠の色と凡例は、この 1 つの表から作る。
+#  Key:     詳細シートと Index のセルの値 (X-Ray の状態)。並びはトレースマップの凡例とドーナツの順
+#  Aliases: 一覧シートで同じ色にする別の表記 (コンソールの表示言語や表記の違い)
+#  Rgb:     セルの塗り (OK は塗らない)。テーマの StatusFill もここから作る
+#  Map:     トレースマップの枠の色 (テーマのキー)。$null ならセルの塗りと同じ色
+#  Legend:  トレースマップの凡例の文。Dash: トレースマップの枠を破線にする
+#  Rank:    重さ (大きいほど重い。ノードやエッジをまとめるときは最も重い状態にする)
+$script:XRayStatusDefs = @(
+    [pscustomobject]@{ Key = 'OK';       Aliases = @('正常');                                    Rgb = $null;            Map = 'MapOk'; Legend = '正常 (OK)';        Dash = $false; Rank = 0 }
+    [pscustomobject]@{ Key = 'Error';    Aliases = @('エラー');                                  Rgb = @(180, 105, 31);  Map = $null;   Legend = 'エラー (4xx)';     Dash = $false; Rank = 2 }
+    [pscustomobject]@{ Key = 'Throttle'; Aliases = @('Throttled', 'スロットル', 'スロットリング'); Rgb = @(141, 122, 30);  Map = $null;   Legend = 'スロットル (429)'; Dash = $false; Rank = 3 }
+    [pscustomobject]@{ Key = 'Fault';    Aliases = @('障害');                                    Rgb = @(158, 42, 43);   Map = $null;   Legend = '障害 (5xx)';       Dash = $false; Rank = 4 }
+    [pscustomobject]@{ Key = 'Pending';  Aliases = @('Partial', '保留中', '部分的');              Rgb = @(118, 118, 118); Map = 'Faint'; Legend = '処理中 (破線)';    Dash = $true;  Rank = 1 }
+)
+$script:XRayStatusByKey = @{}
+foreach ($sd in $script:XRayStatusDefs) { $script:XRayStatusByKey[$sd.Key] = $sd }
+
+function Get-XRayStatusDefs { return $script:XRayStatusDefs }
+
+function Get-XRayStatusDef {
+    param([string]$Key)
+    return $script:XRayStatusByKey[$Key]
+}
+
 # ---------------------------------------------------------------- 出力 Excel 共通のモノトーン テーマ
 function Get-XRayTheme {
     $c = { param($r, $g, $b) ConvertTo-ExcelColor $r $g $b }
+    # 状態の塗り (Fault / Error / Throttle / Pending) は状態の定義から作る
+    $statusFill = @{}
+    foreach ($sd in $script:XRayStatusDefs) {
+        if ($null -ne $sd.Rgb) { $statusFill[$sd.Key] = & $c $sd.Rgb[0] $sd.Rgb[1] $sd.Rgb[2] }
+    }
     return @{
         Font        = 'Meiryo UI'
         FontSize    = 10
@@ -1263,12 +1298,7 @@ function Get-XRayTheme {
         MapInferred = (& $c 234 234 234)    # トレースマップの記録のない呼び出し先 (推論ノード) の塗り
         MapCanvas   = (& $c 248 248 248)    # トレースマップの地 (固定表示する行の背景。名前やラベルの背景も同じ色)
         MapEdge     = (& $c 140 140 140)    # トレースマップの矢印 (正常)
-        StatusFill  = @{
-            'Fault'    = (& $c 158 42 43)
-            'Error'    = (& $c 180 105 31)
-            'Throttle' = (& $c 141 122 30)
-            'Pending'  = (& $c 118 118 118)
-        }
+        StatusFill  = $statusFill           # 状態の塗り (XRayStatusDefs の Rgb)
     }
 }
 

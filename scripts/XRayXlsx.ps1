@@ -332,6 +332,72 @@ namespace XRayTool {
             public string Display;
         }
 
+        // 同じ組み合わせのスタイル操作・罫線操作が当たる行で共有する計算結果
+        sealed class RowStyleCache {
+            public bool[] Active;      // 値が無くても書き出す列 (塗り・罫線がある)
+            public int MinC, MaxC;     // Active の最初と最後の列 (無ければ MinC > MaxC)
+            public int[] Xf;           // 列ごとのスタイル番号。-1 = 未計算 (値・文字列・空のセル)
+            public int[] XfFormula;    // 列ごとのスタイル番号 (数式のセル。リンクの下線と色を既定にする)
+        }
+
+        static void AddToRow<T>(List<T>[] byRow, int r, T item) {
+            var list = byRow[r];
+            if (list == null) { list = new List<T>(); byRow[r] = list; }
+            list.Add(item);
+        }
+
+        // 行 r の列 c のセルのスタイル番号を、当たる操作を追加順に重ねて求める (後の操作が前の操作を上書きする)
+        static int ResolveXf(XlsxStyleRegistry reg, int r, int c, bool formula, List<int> rStyles, List<int> rBorders, XlsxStyleOp[] styleOps, XlsxBorderOp[] borderOps) {
+            string fontName = null; double fontSize = 0;
+            bool bold = false, italic = false, underline = false;
+            string fontRgb = null, fillRgb = null, numFmt = null, hAlign = null, vAlign = null;
+            bool wrap = false; int indent = 0;
+
+            if (formula) {
+                underline = true;
+                fontRgb = "0563C1";
+            }
+            if (rStyles != null) {
+                for (int i = 0; i < rStyles.Count; i++) {
+                    var op = styleOps[rStyles[i]];
+                    if (c < op.C1 || c > op.C2) continue;
+                    if (!string.IsNullOrEmpty(op.FontName)) fontName = op.FontName;
+                    if (op.FontSize > 0) fontSize = op.FontSize;
+                    if (op.Bold >= 0) bold = op.Bold == 1;
+                    if (op.Italic >= 0) italic = op.Italic == 1;
+                    if (op.Underline >= 0) underline = op.Underline == 1;
+                    if (!string.IsNullOrEmpty(op.FontRgb)) fontRgb = op.FontRgb;
+                    if (!string.IsNullOrEmpty(op.FillRgb)) fillRgb = op.FillRgb;
+                    if (!string.IsNullOrEmpty(op.NumFmt)) numFmt = op.NumFmt;
+                    if (!string.IsNullOrEmpty(op.HAlign)) hAlign = op.HAlign;
+                    if (!string.IsNullOrEmpty(op.VAlign)) vAlign = op.VAlign;
+                    if (op.Wrap >= 0) wrap = op.Wrap == 1;
+                    if (op.Indent >= 0) indent = op.Indent;
+                }
+            }
+
+            string ls = null, lc = null, rs = null, rc = null, ts = null, tc = null, bs = null, bc = null;
+            if (rBorders != null) {
+                for (int i = 0; i < rBorders.Count; i++) {
+                    var op = borderOps[rBorders[i]];
+                    if (c < op.C1 || c > op.C2) continue;
+                    int m = op.EdgeMask;
+                    if ((m & 1) != 0 && c == op.C1) { ls = op.Style; lc = op.Rgb; }
+                    if ((m & 2) != 0 && c == op.C2) { rs = op.Style; rc = op.Rgb; }
+                    if ((m & 4) != 0 && (op.RowSet != null || r == op.R1)) { ts = op.Style; tc = op.Rgb; }
+                    if ((m & 8) != 0 && (op.RowSet != null || r == op.R2)) { bs = op.Style; bc = op.Rgb; }
+                    if ((m & 16) != 0 && op.RowSet == null && r < op.R2) { bs = op.Style; bc = op.Rgb; }
+                    if ((m & 32) != 0 && c < op.C2) { rs = op.Style; rc = op.Rgb; }
+                }
+            }
+
+            int nfId = reg.GetNumFmtId(numFmt);
+            int fId = reg.GetFontId(fontName, fontSize, bold, italic, underline, fontRgb);
+            int flId = reg.GetFillId(fillRgb);
+            int bId = reg.GetBorderId(ls, lc, rs, rc, ts, tc, bs, bc);
+            return reg.GetXfId(nfId, fId, flId, bId, hAlign, vAlign, wrap, indent);
+        }
+
         public static void WriteSheetData(
             TextWriter writer,
             XlsxStyleRegistry reg,
@@ -354,59 +420,131 @@ namespace XRayTool {
                 }
             }
 
-            var rowBlocks = new List<XlsxRowBlock>();
-            var rowStyles = new List<XlsxStyleOp>();
-            var rowBorders = new List<XlsxBorderOp>();
+            // 性能: 行ごとに当たる行ブロック・スタイル操作・罫線操作を前もって一覧にする (各行で全操作を走査しない)。
+            // 一覧の中は追加順のまま (後の操作が前の操作を上書きする順序を変えない)。
+            var blocksByRow = new List<XlsxRowBlock>[maxRow + 1];
+            if (blocks != null) {
+                for (int i = 0; i < blocks.Length; i++) {
+                    var b = blocks[i];
+                    int r2 = Math.Min(maxRow, b.Row + b.RowCount - 1);
+                    for (int r = Math.Max(1, b.Row); r <= r2; r++) AddToRow(blocksByRow, r, b);
+                }
+            }
+            var stylesByRow = new List<int>[maxRow + 1];
+            if (styleOps != null) {
+                for (int i = 0; i < styleOps.Length; i++) {
+                    var op = styleOps[i];
+                    if (op.RowSet != null) {
+                        foreach (int r in op.RowSet) { if (r >= 1 && r <= maxRow) AddToRow(stylesByRow, r, i); }
+                    } else {
+                        int r2 = Math.Min(maxRow, op.R2);
+                        for (int r = Math.Max(1, op.R1); r <= r2; r++) AddToRow(stylesByRow, r, i);
+                    }
+                }
+            }
+            var bordersByRow = new List<int>[maxRow + 1];
+            if (borderOps != null) {
+                for (int i = 0; i < borderOps.Length; i++) {
+                    var op = borderOps[i];
+                    if (op.RowSet != null) {
+                        foreach (int r in op.RowSet) { if (r >= 1 && r <= maxRow) AddToRow(bordersByRow, r, i); }
+                    } else {
+                        int r2 = Math.Min(maxRow, op.R2);
+                        for (int r = Math.Max(1, op.R1); r <= r2; r++) AddToRow(bordersByRow, r, i);
+                    }
+                }
+            }
+
+            // 性能: 当たる操作 (と、その行で上・下・内側の横罫線が付くか) が同じ行は、列ごとのスタイル番号が同じになる。
+            // その組み合わせごとに、書き出す列と列ごとのスタイル番号を 1 回だけ求めて使い回す。
+            // スタイルの登録順 (styles.xml の番号) は、組み合わせが最初に現れたセルで登録するので、使い回さない場合と同じ。
+            var caches = new Dictionary<string, RowStyleCache>(StringComparer.Ordinal);
+            var sig = new StringBuilder();
             var slots = new CellSlot[maxCol + 1];
             var hasSlot = new bool[maxCol + 1];
-            var activeCol = new bool[maxCol + 1];
 
             writer.Write("<sheetData>");
             for (int r = 1; r <= maxRow; r++) {
-                rowBlocks.Clear();
-                if (blocks != null) {
-                    for (int i = 0; i < blocks.Length; i++) {
-                        var b = blocks[i];
-                        if (r >= b.Row && r < b.Row + b.RowCount) rowBlocks.Add(b);
+                List<int> rStyles = stylesByRow[r];
+                List<int> rBorders = bordersByRow[r];
+                sig.Clear();
+                if (rStyles != null) {
+                    for (int i = 0; i < rStyles.Count; i++) sig.Append(rStyles[i]).Append(',');
+                }
+                sig.Append('|');
+                if (rBorders != null) {
+                    for (int i = 0; i < rBorders.Count; i++) {
+                        var op = borderOps[rBorders[i]];
+                        int m = op.EdgeMask;
+                        int f = 0;
+                        if ((m & 4) != 0 && (op.RowSet != null || r == op.R1)) f |= 1;
+                        if ((m & 8) != 0 && (op.RowSet != null || r == op.R2)) f |= 2;
+                        if ((m & 16) != 0 && op.RowSet == null && r < op.R2) f |= 4;
+                        sig.Append(rBorders[i]).Append(':').Append(f).Append(',');
                     }
                 }
-                rowStyles.Clear();
-                if (styleOps != null) {
-                    for (int i = 0; i < styleOps.Length; i++) {
-                        var op = styleOps[i];
-                        if (op.RowSet != null) { if (op.RowSet.Contains(r)) rowStyles.Add(op); }
-                        else if (r >= op.R1 && r <= op.R2) rowStyles.Add(op);
+                string key = sig.ToString();
+                RowStyleCache cache;
+                if (!caches.TryGetValue(key, out cache)) {
+                    cache = new RowStyleCache();
+                    cache.Active = new bool[maxCol + 1];
+                    cache.MinC = maxCol + 1;
+                    cache.MaxC = 0;
+                    cache.Xf = new int[maxCol + 1];
+                    cache.XfFormula = new int[maxCol + 1];
+                    for (int c = 0; c <= maxCol; c++) { cache.Xf[c] = -1; cache.XfFormula[c] = -1; }
+                    if (rStyles != null) {
+                        for (int i = 0; i < rStyles.Count; i++) {
+                            var op = styleOps[rStyles[i]];
+                            if (!string.IsNullOrEmpty(op.FillRgb)) {
+                                for (int c = op.C1; c <= op.C2; c++) { cache.Active[c] = true; }
+                                if (op.C1 < cache.MinC) cache.MinC = op.C1;
+                                if (op.C2 > cache.MaxC) cache.MaxC = op.C2;
+                            }
+                        }
                     }
-                }
-                rowBorders.Clear();
-                if (borderOps != null) {
-                    for (int i = 0; i < borderOps.Length; i++) {
-                        var op = borderOps[i];
-                        if (op.RowSet != null) { if (op.RowSet.Contains(r)) rowBorders.Add(op); }
-                        else if (r >= op.R1 && r <= op.R2) rowBorders.Add(op);
+                    if (rBorders != null) {
+                        for (int i = 0; i < rBorders.Count; i++) {
+                            var op = borderOps[rBorders[i]];
+                            int m = op.EdgeMask;
+                            bool horiz = ((m & 4) != 0 && (op.RowSet != null || r == op.R1))
+                                      || ((m & 8) != 0 && (op.RowSet != null || r == op.R2))
+                                      || ((m & 16) != 0 && op.RowSet == null && r < op.R2);
+                            if (horiz || (m & 32) != 0) {
+                                for (int c = op.C1; c <= op.C2; c++) { cache.Active[c] = true; }
+                                if (op.C1 < cache.MinC) cache.MinC = op.C1;
+                                if (op.C2 > cache.MaxC) cache.MaxC = op.C2;
+                            } else {
+                                if ((m & 1) != 0) { cache.Active[op.C1] = true; if (op.C1 < cache.MinC) cache.MinC = op.C1; if (op.C1 > cache.MaxC) cache.MaxC = op.C1; }
+                                if ((m & 2) != 0) { cache.Active[op.C2] = true; if (op.C2 < cache.MinC) cache.MinC = op.C2; if (op.C2 > cache.MaxC) cache.MaxC = op.C2; }
+                            }
+                        }
                     }
+                    caches[key] = cache;
                 }
+                List<XlsxRowBlock> rBlocks = blocksByRow[r];
                 List<XlsxSingleCell> rSingles;
                 singleByRow.TryGetValue(r, out rSingles);
 
-                int minC = maxCol + 1;
-                int maxC = 0;
+                int minC = cache.MinC;
+                int maxC = cache.MaxC;
 
-                for (int i = 0; i < rowBlocks.Count; i++) {
-                    var b = rowBlocks[i];
-                    int ri = r - b.Row;
-                    for (int j = 0; j < b.ColCount; j++) {
-                        byte k = b.Kinds[ri, j];
-                        if (k == 0) continue;
-                        int c = b.Col + j;
-                        slots[c].Kind = k;
-                        slots[c].Str = b.Strs[ri, j];
-                        slots[c].Num = b.Nums[ri, j];
-                        slots[c].Display = b.Displays[ri, j];
-                        hasSlot[c] = true;
-                        activeCol[c] = true;
-                        if (c < minC) minC = c;
-                        if (c > maxC) maxC = c;
+                if (rBlocks != null) {
+                    for (int i = 0; i < rBlocks.Count; i++) {
+                        var b = rBlocks[i];
+                        int ri = r - b.Row;
+                        for (int j = 0; j < b.ColCount; j++) {
+                            byte k = b.Kinds[ri, j];
+                            if (k == 0) continue;
+                            int c = b.Col + j;
+                            slots[c].Kind = k;
+                            slots[c].Str = b.Strs[ri, j];
+                            slots[c].Num = b.Nums[ri, j];
+                            slots[c].Display = b.Displays[ri, j];
+                            hasSlot[c] = true;
+                            if (c < minC) minC = c;
+                            if (c > maxC) maxC = c;
+                        }
                     }
                 }
                 if (rSingles != null) {
@@ -418,32 +556,8 @@ namespace XRayTool {
                         slots[c].Num = sc.Num;
                         slots[c].Display = sc.Display;
                         hasSlot[c] = true;
-                        activeCol[c] = true;
                         if (c < minC) minC = c;
                         if (c > maxC) maxC = c;
-                    }
-                }
-                for (int i = 0; i < rowStyles.Count; i++) {
-                    var op = rowStyles[i];
-                    if (!string.IsNullOrEmpty(op.FillRgb)) {
-                        for (int c = op.C1; c <= op.C2; c++) { activeCol[c] = true; }
-                        if (op.C1 < minC) minC = op.C1;
-                        if (op.C2 > maxC) maxC = op.C2;
-                    }
-                }
-                for (int i = 0; i < rowBorders.Count; i++) {
-                    var op = rowBorders[i];
-                    int m = op.EdgeMask;
-                    bool horiz = ((m & 4) != 0 && (op.RowSet != null || r == op.R1))
-                              || ((m & 8) != 0 && (op.RowSet != null || r == op.R2))
-                              || ((m & 16) != 0 && op.RowSet == null && r < op.R2);
-                    if (horiz || (m & 32) != 0) {
-                        for (int c = op.C1; c <= op.C2; c++) { activeCol[c] = true; }
-                        if (op.C1 < minC) minC = op.C1;
-                        if (op.C2 > maxC) maxC = op.C2;
-                    } else {
-                        if ((m & 1) != 0) { activeCol[op.C1] = true; if (op.C1 < minC) minC = op.C1; if (op.C1 > maxC) maxC = op.C1; }
-                        if ((m & 2) != 0) { activeCol[op.C2] = true; if (op.C2 < minC) minC = op.C2; if (op.C2 > maxC) maxC = op.C2; }
                     }
                 }
 
@@ -469,53 +583,15 @@ namespace XRayTool {
                 writer.Write('>');
 
                 for (int c = minC; c <= maxC; c++) {
-                    if (!activeCol[c]) continue;
+                    if (!hasSlot[c] && !cache.Active[c]) continue;
                     byte kind = hasSlot[c] ? slots[c].Kind : (byte)0;
 
-                    string fontName = null; double fontSize = 0;
-                    bool bold = false, italic = false, underline = false;
-                    string fontRgb = null, fillRgb = null, numFmt = null, hAlign = null, vAlign = null;
-                    bool wrap = false; int indent = 0;
-
-                    if (kind == 3) {
-                        underline = true;
-                        fontRgb = "0563C1";
+                    int[] xfs = kind == 3 ? cache.XfFormula : cache.Xf;
+                    int xfId = xfs[c];
+                    if (xfId < 0) {
+                        xfId = ResolveXf(reg, r, c, kind == 3, rStyles, rBorders, styleOps, borderOps);
+                        xfs[c] = xfId;
                     }
-                    for (int i = 0; i < rowStyles.Count; i++) {
-                        var op = rowStyles[i];
-                        if (c < op.C1 || c > op.C2) continue;
-                        if (!string.IsNullOrEmpty(op.FontName)) fontName = op.FontName;
-                        if (op.FontSize > 0) fontSize = op.FontSize;
-                        if (op.Bold >= 0) bold = op.Bold == 1;
-                        if (op.Italic >= 0) italic = op.Italic == 1;
-                        if (op.Underline >= 0) underline = op.Underline == 1;
-                        if (!string.IsNullOrEmpty(op.FontRgb)) fontRgb = op.FontRgb;
-                        if (!string.IsNullOrEmpty(op.FillRgb)) fillRgb = op.FillRgb;
-                        if (!string.IsNullOrEmpty(op.NumFmt)) numFmt = op.NumFmt;
-                        if (!string.IsNullOrEmpty(op.HAlign)) hAlign = op.HAlign;
-                        if (!string.IsNullOrEmpty(op.VAlign)) vAlign = op.VAlign;
-                        if (op.Wrap >= 0) wrap = op.Wrap == 1;
-                        if (op.Indent >= 0) indent = op.Indent;
-                    }
-
-                    string ls = null, lc = null, rs = null, rc = null, ts = null, tc = null, bs = null, bc = null;
-                    for (int i = 0; i < rowBorders.Count; i++) {
-                        var op = rowBorders[i];
-                        if (c < op.C1 || c > op.C2) continue;
-                        int m = op.EdgeMask;
-                        if ((m & 1) != 0 && c == op.C1) { ls = op.Style; lc = op.Rgb; }
-                        if ((m & 2) != 0 && c == op.C2) { rs = op.Style; rc = op.Rgb; }
-                        if ((m & 4) != 0 && (op.RowSet != null || r == op.R1)) { ts = op.Style; tc = op.Rgb; }
-                        if ((m & 8) != 0 && (op.RowSet != null || r == op.R2)) { bs = op.Style; bc = op.Rgb; }
-                        if ((m & 16) != 0 && op.RowSet == null && r < op.R2) { bs = op.Style; bc = op.Rgb; }
-                        if ((m & 32) != 0 && c < op.C2) { rs = op.Style; rc = op.Rgb; }
-                    }
-
-                    int nfId = reg.GetNumFmtId(numFmt);
-                    int fId = reg.GetFontId(fontName, fontSize, bold, italic, underline, fontRgb);
-                    int flId = reg.GetFillId(fillRgb);
-                    int bId = reg.GetBorderId(ls, lc, rs, rc, ts, tc, bs, bc);
-                    int xfId = reg.GetXfId(nfId, fId, flId, bId, hAlign, vAlign, wrap, indent);
 
                     writer.Write("<c r=\"");
                     writer.Write(ColName(c));
@@ -549,7 +625,6 @@ namespace XRayTool {
                     }
 
                     hasSlot[c] = false;
-                    activeCol[c] = false;
                 }
                 writer.Write("</row>");
             }
@@ -563,12 +638,26 @@ namespace XRayTool {
 # 位置はシート左上からのピクセル (96 dpi) で指定し、保存時に列幅・行の高さからセル + オフセットの位置へ換算する。
 # 円や文字枠は左上のセルだけに固定して大きさを EMU で持つ (oneCellAnchor)。列幅の見積もりが実際と少し違っても円が楕円にならない。
 $script:XlsxEmuPerPx = 9525
-$script:XlsxMaxDigitWidth = 7
+# 列幅 (文字数) → ピクセルの換算に使う、ブックの標準フォントの最大数字幅 (Excel の定義: 数字 0〜9 の幅の最大。96 dpi の整数ピクセル)。
+# フォントの数字の幅 (1 em に対する割合) から求める。System.Drawing で実測しないので、実行する PC のフォントで出力が変わらない。
+#  Meiryo UI: 0.621 em (図の字幅表 XRayMapGlyphW の数字と同じ)。10 pt (13.33 px) で 8.28 → 8 px
+#  Calibri:   0.507 em。11 pt (14.67 px) で 7.44 → 7 px (Excel の既定のブックと同じ)
+# 数字の幅が分からないフォントは 8 px とする。
+$script:XlsxDigitEm = @{ 'Meiryo UI' = 0.621; 'Calibri' = 0.507 }
+$script:XlsxMaxDigitWidth = 8
+
+function Get-XlsxMaxDigitWidth {
+    param([string]$FontName, [double]$FontSize)
+    $em = $script:XlsxDigitEm[[string]$FontName]
+    if ($null -eq $em -or $FontSize -le 0) { return [double]$script:XlsxMaxDigitWidth }
+    return [double][math]::Max(1.0, [math]::Round($em * $FontSize * 96.0 / 72.0, [MidpointRounding]::AwayFromZero))
+}
 
 function Get-XlsxColumnPixels {
-    # 列幅 (文字数) → ピクセル。OOXML の列幅 (表示幅 + 0.71) を Excel と同じ式で換算する (標準の文字幅 7 px の見積もり)
+    # 列幅 (文字数) → ピクセル。OOXML の列幅 (表示幅 + 0.71) を Excel と同じ式で換算する (最大数字幅はブックの標準フォントから求めた値)
     param($Sheet, [int]$Col)
     $mdw = $script:XlsxMaxDigitWidth
+    if ($null -ne $Sheet.Workbook -and $Sheet.Workbook.MaxDigitWidth -gt 0) { $mdw = [double]$Sheet.Workbook.MaxDigitWidth }
     $w = 8.43
     if ($Sheet.ColWidths.ContainsKey($Col)) { $w = [double]$Sheet.ColWidths[$Col] + 0.71 }
     return [double][math]::Truncate(((256.0 * $w + [math]::Truncate(128.0 / $mdw)) / 256.0) * $mdw)
@@ -998,6 +1087,8 @@ function New-XlsxWorkbook {
     return [pscustomobject]@{
         DefaultFontName  = $DefaultFontName
         DefaultFontSize  = $DefaultFontSize
+        # 列幅のピクセル換算に使う最大数字幅 (ブックを作るときに 1 回だけ決める)
+        MaxDigitWidth    = (Get-XlsxMaxDigitWidth $DefaultFontName $DefaultFontSize)
         Sheets           = [System.Collections.Generic.List[object]]::new()
         ActiveSheetIndex = 0
     }
@@ -1024,6 +1115,7 @@ function Add-XlsxWorksheet {
         ConditionalFormats = [System.Collections.Generic.List[object]]::new()
         Tables             = [System.Collections.Generic.List[object]]::new()
         AutoFilterRef      = $null
+        MergeCells         = [System.Collections.Generic.List[string]]::new()
         Shapes             = [System.Collections.Generic.List[object]]::new()
         MaxRow             = 0
         MaxCol             = 0
@@ -1326,6 +1418,19 @@ function Set-XlsxAutoFilter {
     $Sheet.AutoFilterRef = Get-XRayAddress $R1 $C1 $R2 $C2
 }
 
+function Add-XlsxMergeCell {
+    # セル範囲を結合する。表示されるのは左上のセルの値と書式 (範囲の他のセルには値を書かない)。
+    # 結合した範囲は Excel が行の高さを自動で合わせないため、折り返す文字を入れるときは行の高さを指定する。
+    param($Sheet, [int]$R1, [int]$C1, [int]$R2 = 0, [int]$C2 = 0)
+    if ($R2 -lt $R1) { $R2 = $R1 }
+    if ($C2 -lt $C1) { $C2 = $C1 }
+    if ($R1 -eq $R2 -and $C1 -eq $C2) { return }
+    if ($R1 -lt 1 -or $C1 -lt 1 -or $R2 -gt 1048576 -or $C2 -gt 16384) { throw ('Excel のセル範囲外です: ({0},{1})-({2},{3})' -f $R1, $C1, $R2, $C2) }
+    $Sheet.MergeCells.Add((Get-XRayAddress $R1 $C1 $R2 $C2))
+    if ($R2 -gt $Sheet.MaxRow) { $Sheet.MaxRow = $R2 }
+    if ($C2 -gt $Sheet.MaxCol) { $Sheet.MaxCol = $C2 }
+}
+
 # ---------------------------------------------------------------- PowerShell フォールバック用スタイルレジストリ & シートライタ
 function New-PsStyleRegistry {
     param([string]$DefaultFontName, [double]$DefaultFontSize)
@@ -1473,19 +1578,80 @@ function Get-PsDxfId {
     return $id
 }
 
-function Add-PsSharedString {
-    param($Reg, [string]$Text)
-    if ($null -eq $Text) { $Text = '' }
-    $Reg.SharedStringCount++
-    $id = 0
-    if ($Reg.SsMap.TryGetValue($Text, [ref]$id)) { return $id }
-    $id = $Reg.SharedStrings.Count
-    $Reg.SsMap[$Text] = $id
-    $Reg.SharedStrings.Add($Text)
-    return $id
+function Get-PsOpRowLists {
+    # 操作 (スタイル・罫線) の一覧から、行ごとに当たる操作の番号の一覧を作る (C# の WriteSheetData の前処理と同じ)。
+    # 一覧の中は追加順のまま (後の操作が前の操作を上書きする順序を変えない)。行の範囲 (R1〜R2) か行の集合 (RowSet)
+    param($Ops, [int]$MaxRow)
+    $byRow = [object[]]::new($MaxRow + 1)
+    for ($i = 0; $i -lt $Ops.Count; $i++) {
+        $op = $Ops[$i]
+        if ($null -ne $op.RowSet) {
+            foreach ($rr in $op.RowSet) {
+                if ($rr -lt 1 -or $rr -gt $MaxRow) { continue }
+                $l = $byRow[$rr]
+                if ($null -eq $l) { $l = [System.Collections.Generic.List[int]]::new(); $byRow[$rr] = $l }
+                $l.Add($i)
+            }
+        } else {
+            $r2 = [math]::Min($MaxRow, [int]$op.R2)
+            for ($rr = [math]::Max(1, [int]$op.R1); $rr -le $r2; $rr++) {
+                $l = $byRow[$rr]
+                if ($null -eq $l) { $l = [System.Collections.Generic.List[int]]::new(); $byRow[$rr] = $l }
+                $l.Add($i)
+            }
+        }
+    }
+    return , $byRow
+}
+
+function Resolve-PsXfId {
+    # 行 Row の列 Col のセルのスタイル番号 (C# の ResolveXf と同じ)。当たる操作を追加順に重ねる (後の操作が前の操作を上書きする)
+    param($Reg, [int]$Row, [int]$Col, [bool]$Formula, $RowStyles, $RowBorders, $StyleOps, $BorderOps)
+    $fontName = $null; $fontSize = 0.0; $bold = $false; $italic = $false; $underline = $false
+    $fontRgb = $null; $fillRgb = $null; $numFmt = $null; $hAlign = $null; $vAlign = $null
+    $wrap = $false; $indent = 0
+    if ($Formula) { $underline = $true; $fontRgb = '0563C1' }
+    if ($null -ne $RowStyles) {
+        foreach ($i in $RowStyles) {
+            $op = $StyleOps[$i]
+            if ($Col -lt $op.C1 -or $Col -gt $op.C2) { continue }
+            if (-not [string]::IsNullOrEmpty($op.FontName)) { $fontName = $op.FontName }
+            if ($op.FontSize -gt 0) { $fontSize = $op.FontSize }
+            if ($op.Bold -ge 0) { $bold = ($op.Bold -eq 1) }
+            if ($op.Italic -ge 0) { $italic = ($op.Italic -eq 1) }
+            if ($op.Underline -ge 0) { $underline = ($op.Underline -eq 1) }
+            if (-not [string]::IsNullOrEmpty($op.FontRgb)) { $fontRgb = $op.FontRgb }
+            if (-not [string]::IsNullOrEmpty($op.FillRgb)) { $fillRgb = $op.FillRgb }
+            if (-not [string]::IsNullOrEmpty($op.NumFmt)) { $numFmt = $op.NumFmt }
+            if (-not [string]::IsNullOrEmpty($op.HAlign)) { $hAlign = $op.HAlign }
+            if (-not [string]::IsNullOrEmpty($op.VAlign)) { $vAlign = $op.VAlign }
+            if ($op.Wrap -ge 0) { $wrap = ($op.Wrap -eq 1) }
+            if ($op.Indent -ge 0) { $indent = $op.Indent }
+        }
+    }
+    $ls = $null; $lc = $null; $rs = $null; $rc = $null; $ts = $null; $tc = $null; $bs = $null; $bc = $null
+    if ($null -ne $RowBorders) {
+        foreach ($i in $RowBorders) {
+            $op = $BorderOps[$i]
+            if ($Col -lt $op.C1 -or $Col -gt $op.C2) { continue }
+            $m = $op.EdgeMask
+            if ((($m -band 1) -ne 0) -and $Col -eq $op.C1) { $ls = $op.Style; $lc = $op.Rgb }
+            if ((($m -band 2) -ne 0) -and $Col -eq $op.C2) { $rs = $op.Style; $rc = $op.Rgb }
+            if ((($m -band 4) -ne 0) -and ($null -ne $op.RowSet -or $Row -eq $op.R1)) { $ts = $op.Style; $tc = $op.Rgb }
+            if ((($m -band 8) -ne 0) -and ($null -ne $op.RowSet -or $Row -eq $op.R2)) { $bs = $op.Style; $bc = $op.Rgb }
+            if ((($m -band 16) -ne 0) -and $null -eq $op.RowSet -and $Row -lt $op.R2) { $bs = $op.Style; $bc = $op.Rgb }
+            if ((($m -band 32) -ne 0) -and $Col -lt $op.C2) { $rs = $op.Style; $rc = $op.Rgb }
+        }
+    }
+    $nfId = Get-PsNumFmtId $Reg $numFmt
+    $fId = Get-PsFontId $Reg $fontName $fontSize $bold $italic $underline $fontRgb
+    $flId = Get-PsFillId $Reg $fillRgb
+    $bId = Get-PsBorderId $Reg $ls $lc $rs $rc $ts $tc $bs $bc
+    return (Get-PsXfId $Reg $nfId $fId $flId $bId $hAlign $vAlign $wrap $indent)
 }
 
 function Write-XlsxSheetDataPs {
+    # C# の XlsxSheetWriter.WriteSheetData と同じ処理で、同じ XML を書く (C# をコンパイルできない環境用)
     param($Writer, $Reg, $Sheet)
     $maxRow = $Sheet.MaxRow
     $maxCol = $Sheet.MaxCol
@@ -1495,76 +1661,122 @@ function Write-XlsxSheetDataPs {
         if (-not $singleByRow.TryGetValue($sc.Row, [ref]$l)) { $l = [System.Collections.Generic.List[object]]::new(); $singleByRow[$sc.Row] = $l }
         $l.Add($sc)
     }
-    $blocks = $Sheet.RowBlocks
-    $styleOps = $Sheet.StyleOps
-    $borderOps = $Sheet.BorderOps
+    $styleOps = $Sheet.StyleOps.ToArray()
+    $borderOps = $Sheet.BorderOps.ToArray()
     $inv = [Globalization.CultureInfo]::InvariantCulture
 
+    # 性能: 行ごとに当たる行ブロック・スタイル操作・罫線操作を前もって一覧にする (各行で全操作を走査しない)
+    $blocksByRow = [object[]]::new($maxRow + 1)
+    foreach ($b in $Sheet.RowBlocks) {
+        $r2 = [math]::Min($maxRow, $b.Row + $b.RowCount - 1)
+        for ($rr = [math]::Max(1, $b.Row); $rr -le $r2; $rr++) {
+            $l = $blocksByRow[$rr]
+            if ($null -eq $l) { $l = [System.Collections.Generic.List[object]]::new(); $blocksByRow[$rr] = $l }
+            $l.Add($b)
+        }
+    }
+    $stylesByRow = Get-PsOpRowLists $styleOps $maxRow
+    $bordersByRow = Get-PsOpRowLists $borderOps $maxRow
+
+    # 性能: 当たる操作 (と上・下・内側の横罫線が付くか) が同じ行は、書き出す列と列ごとのスタイル番号を共有する (C# と同じ)
+    $caches = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $sig = [Text.StringBuilder]::new()
     $slotKind = [byte[]]::new($maxCol + 1)
     $slotStr = [string[]]::new($maxCol + 1)
     $slotNum = [double[]]::new($maxCol + 1)
     $slotDisp = [string[]]::new($maxCol + 1)
     $hasSlot = [bool[]]::new($maxCol + 1)
-    $activeCol = [bool[]]::new($maxCol + 1)
+    # 性能: セルごとに関数を呼ばない (列名は前もって作り、共有文字列はその場で登録する)
+    $colNames = [string[]]::new($maxCol + 1)
+    for ($c = 1; $c -le $maxCol; $c++) { $colNames[$c] = Get-XRayColumnName $c }
+    $ssMap = $Reg.SsMap
+    $ssList = $Reg.SharedStrings
+    $ssCount = 0
 
     $Writer.Write('<sheetData>')
     for ($r = 1; $r -le $maxRow; $r++) {
-        $rowBlocks = [System.Collections.Generic.List[object]]::new()
-        foreach ($b in $blocks) { if ($r -ge $b.Row -and $r -lt ($b.Row + $b.RowCount)) { $rowBlocks.Add($b) } }
-        $rowStyles = [System.Collections.Generic.List[object]]::new()
-        foreach ($op in $styleOps) {
-            if ($null -ne $op.RowSet) { if ($op.RowSet.Contains($r)) { $rowStyles.Add($op) } }
-            elseif ($r -ge $op.R1 -and $r -le $op.R2) { $rowStyles.Add($op) }
+        $rStyles = $stylesByRow[$r]
+        $rBorders = $bordersByRow[$r]
+        [void]$sig.Clear()
+        if ($null -ne $rStyles) { foreach ($i in $rStyles) { [void]$sig.Append($i).Append(',') } }
+        [void]$sig.Append('|')
+        if ($null -ne $rBorders) {
+            foreach ($i in $rBorders) {
+                $op = $borderOps[$i]
+                $m = $op.EdgeMask
+                $f = 0
+                if ((($m -band 4) -ne 0) -and ($null -ne $op.RowSet -or $r -eq $op.R1)) { $f = $f -bor 1 }
+                if ((($m -band 8) -ne 0) -and ($null -ne $op.RowSet -or $r -eq $op.R2)) { $f = $f -bor 2 }
+                if ((($m -band 16) -ne 0) -and $null -eq $op.RowSet -and $r -lt $op.R2) { $f = $f -bor 4 }
+                [void]$sig.Append($i).Append(':').Append($f).Append(',')
+            }
         }
-        $rowBorders = [System.Collections.Generic.List[object]]::new()
-        foreach ($op in $borderOps) {
-            if ($null -ne $op.RowSet) { if ($op.RowSet.Contains($r)) { $rowBorders.Add($op) } }
-            elseif ($r -ge $op.R1 -and $r -le $op.R2) { $rowBorders.Add($op) }
+        $key = $sig.ToString()
+        $cache = $null
+        if (-not $caches.TryGetValue($key, [ref]$cache)) {
+            $act = [bool[]]::new($maxCol + 1)
+            $cMin = $maxCol + 1; $cMax = 0
+            $xfA = [int[]]::new($maxCol + 1); $xfB = [int[]]::new($maxCol + 1)
+            for ($c = 0; $c -le $maxCol; $c++) { $xfA[$c] = -1; $xfB[$c] = -1 }
+            if ($null -ne $rStyles) {
+                foreach ($i in $rStyles) {
+                    $op = $styleOps[$i]
+                    if (-not [string]::IsNullOrEmpty($op.FillRgb)) {
+                        for ($c = $op.C1; $c -le $op.C2; $c++) { $act[$c] = $true }
+                        if ($op.C1 -lt $cMin) { $cMin = $op.C1 }
+                        if ($op.C2 -gt $cMax) { $cMax = $op.C2 }
+                    }
+                }
+            }
+            if ($null -ne $rBorders) {
+                foreach ($i in $rBorders) {
+                    $op = $borderOps[$i]
+                    $m = $op.EdgeMask
+                    $horiz = ((($m -band 4) -ne 0) -and ($null -ne $op.RowSet -or $r -eq $op.R1)) -or
+                             ((($m -band 8) -ne 0) -and ($null -ne $op.RowSet -or $r -eq $op.R2)) -or
+                             ((($m -band 16) -ne 0) -and $null -eq $op.RowSet -and $r -lt $op.R2)
+                    if ($horiz -or (($m -band 32) -ne 0)) {
+                        for ($c = $op.C1; $c -le $op.C2; $c++) { $act[$c] = $true }
+                        if ($op.C1 -lt $cMin) { $cMin = $op.C1 }
+                        if ($op.C2 -gt $cMax) { $cMax = $op.C2 }
+                    } else {
+                        if (($m -band 1) -ne 0) { $act[$op.C1] = $true; if ($op.C1 -lt $cMin) { $cMin = $op.C1 }; if ($op.C1 -gt $cMax) { $cMax = $op.C1 } }
+                        if (($m -band 2) -ne 0) { $act[$op.C2] = $true; if ($op.C2 -lt $cMin) { $cMin = $op.C2 }; if ($op.C2 -gt $cMax) { $cMax = $op.C2 } }
+                    }
+                }
+            }
+            $cache = [pscustomobject]@{ Active = $act; MinC = $cMin; MaxC = $cMax; Xf = $xfA; XfFormula = $xfB }
+            $caches[$key] = $cache
         }
+        $active = $cache.Active
+        $xfPlain = $cache.Xf
+        $xfFormula = $cache.XfFormula
+        $rBlocks = $blocksByRow[$r]
         $rSingles = $null
         [void]$singleByRow.TryGetValue($r, [ref]$rSingles)
 
-        $minC = $maxCol + 1; $maxC = 0
-        foreach ($b in $rowBlocks) {
-            $ri = $r - $b.Row
-            for ($j = 0; $j -lt $b.ColCount; $j++) {
-                $k = $b.Kinds[$ri, $j]
-                if ($k -eq 0) { continue }
-                $c = $b.Col + $j
-                $slotKind[$c] = $k; $slotStr[$c] = $b.Strs[$ri, $j]; $slotNum[$c] = $b.Nums[$ri, $j]; $slotDisp[$c] = $b.Displays[$ri, $j]
-                $hasSlot[$c] = $true; $activeCol[$c] = $true
-                if ($c -lt $minC) { $minC = $c }
-                if ($c -gt $maxC) { $maxC = $c }
+        $minC = $cache.MinC; $maxC = $cache.MaxC
+        if ($null -ne $rBlocks) {
+            foreach ($b in $rBlocks) {
+                $ri = $r - $b.Row
+                for ($j = 0; $j -lt $b.ColCount; $j++) {
+                    $k = $b.Kinds[$ri, $j]
+                    if ($k -eq 0) { continue }
+                    $c = $b.Col + $j
+                    $slotKind[$c] = $k; $slotStr[$c] = $b.Strs[$ri, $j]; $slotNum[$c] = $b.Nums[$ri, $j]; $slotDisp[$c] = $b.Displays[$ri, $j]
+                    $hasSlot[$c] = $true
+                    if ($c -lt $minC) { $minC = $c }
+                    if ($c -gt $maxC) { $maxC = $c }
+                }
             }
         }
         if ($null -ne $rSingles) {
             foreach ($sc in $rSingles) {
                 $c = $sc.Col
                 $slotKind[$c] = $sc.Kind; $slotStr[$c] = $sc.Str; $slotNum[$c] = $sc.Num; $slotDisp[$c] = $sc.Display
-                $hasSlot[$c] = $true; $activeCol[$c] = $true
+                $hasSlot[$c] = $true
                 if ($c -lt $minC) { $minC = $c }
                 if ($c -gt $maxC) { $maxC = $c }
-            }
-        }
-        foreach ($op in $rowStyles) {
-            if (-not [string]::IsNullOrEmpty($op.FillRgb)) {
-                for ($c = $op.C1; $c -le $op.C2; $c++) { $activeCol[$c] = $true }
-                if ($op.C1 -lt $minC) { $minC = $op.C1 }
-                if ($op.C2 -gt $maxC) { $maxC = $op.C2 }
-            }
-        }
-        foreach ($op in $rowBorders) {
-            $m = $op.EdgeMask
-            $horiz = ((($m -band 4) -ne 0) -and ($null -ne $op.RowSet -or $r -eq $op.R1)) -or
-                     ((($m -band 8) -ne 0) -and ($null -ne $op.RowSet -or $r -eq $op.R2)) -or
-                     ((($m -band 16) -ne 0) -and $null -eq $op.RowSet -and $r -lt $op.R2)
-            if ($horiz -or (($m -band 32) -ne 0)) {
-                for ($c = $op.C1; $c -le $op.C2; $c++) { $activeCol[$c] = $true }
-                if ($op.C1 -lt $minC) { $minC = $op.C1 }
-                if ($op.C2 -gt $maxC) { $maxC = $op.C2 }
-            } else {
-                if (($m -band 1) -ne 0) { $activeCol[$op.C1] = $true; if ($op.C1 -lt $minC) { $minC = $op.C1 }; if ($op.C1 -gt $maxC) { $maxC = $op.C1 } }
-                if (($m -band 2) -ne 0) { $activeCol[$op.C2] = $true; if ($op.C2 -lt $minC) { $minC = $op.C2 }; if ($op.C2 -gt $maxC) { $maxC = $op.C2 } }
             }
         }
 
@@ -1580,73 +1792,46 @@ function Write-XlsxSheetDataPs {
         if ($maxC -eq 0) { $Writer.Write('/>'); continue }
         $Writer.Write('>')
 
+        $rText = [string]$r
         for ($c = $minC; $c -le $maxC; $c++) {
-            if (-not $activeCol[$c]) { continue }
-            $kind = if ($hasSlot[$c]) { $slotKind[$c] } else { [byte]0 }
-            $fontName = $null; $fontSize = 0.0; $bold = $false; $italic = $false; $underline = $false
-            $fontRgb = $null; $fillRgb = $null; $numFmt = $null; $hAlign = $null; $vAlign = $null
-            $wrap = $false; $indent = 0
-            if ($kind -eq 3) { $underline = $true; $fontRgb = '0563C1' }
-            foreach ($op in $rowStyles) {
-                if ($c -lt $op.C1 -or $c -gt $op.C2) { continue }
-                if (-not [string]::IsNullOrEmpty($op.FontName)) { $fontName = $op.FontName }
-                if ($op.FontSize -gt 0) { $fontSize = $op.FontSize }
-                if ($op.Bold -ge 0) { $bold = ($op.Bold -eq 1) }
-                if ($op.Italic -ge 0) { $italic = ($op.Italic -eq 1) }
-                if ($op.Underline -ge 0) { $underline = ($op.Underline -eq 1) }
-                if (-not [string]::IsNullOrEmpty($op.FontRgb)) { $fontRgb = $op.FontRgb }
-                if (-not [string]::IsNullOrEmpty($op.FillRgb)) { $fillRgb = $op.FillRgb }
-                if (-not [string]::IsNullOrEmpty($op.NumFmt)) { $numFmt = $op.NumFmt }
-                if (-not [string]::IsNullOrEmpty($op.HAlign)) { $hAlign = $op.HAlign }
-                if (-not [string]::IsNullOrEmpty($op.VAlign)) { $vAlign = $op.VAlign }
-                if ($op.Wrap -ge 0) { $wrap = ($op.Wrap -eq 1) }
-                if ($op.Indent -ge 0) { $indent = $op.Indent }
+            $has = $hasSlot[$c]
+            if (-not $has -and -not $active[$c]) { continue }
+            $kind = 0
+            if ($has) { $kind = $slotKind[$c] }
+            if ($kind -eq 3) { $xfs = $xfFormula } else { $xfs = $xfPlain }
+            $xfId = $xfs[$c]
+            if ($xfId -lt 0) {
+                $xfId = Resolve-PsXfId -Reg $Reg -Row $r -Col $c -Formula ($kind -eq 3) -RowStyles $rStyles -RowBorders $rBorders -StyleOps $styleOps -BorderOps $borderOps
+                $xfs[$c] = $xfId
             }
-            $ls = $null; $lc = $null; $rs = $null; $rc = $null; $ts = $null; $tc = $null; $bs = $null; $bc = $null
-            foreach ($op in $rowBorders) {
-                if ($c -lt $op.C1 -or $c -gt $op.C2) { continue }
-                $m = $op.EdgeMask
-                if ((($m -band 1) -ne 0) -and $c -eq $op.C1) { $ls = $op.Style; $lc = $op.Rgb }
-                if ((($m -band 2) -ne 0) -and $c -eq $op.C2) { $rs = $op.Style; $rc = $op.Rgb }
-                if ((($m -band 4) -ne 0) -and ($null -ne $op.RowSet -or $r -eq $op.R1)) { $ts = $op.Style; $tc = $op.Rgb }
-                if ((($m -band 8) -ne 0) -and ($null -ne $op.RowSet -or $r -eq $op.R2)) { $bs = $op.Style; $bc = $op.Rgb }
-                if ((($m -band 16) -ne 0) -and $null -eq $op.RowSet -and $r -lt $op.R2) { $bs = $op.Style; $bc = $op.Rgb }
-                if ((($m -band 32) -ne 0) -and $c -lt $op.C2) { $rs = $op.Style; $rc = $op.Rgb }
-            }
-            $nfId = Get-PsNumFmtId $Reg $numFmt
-            $fId = Get-PsFontId $Reg $fontName $fontSize $bold $italic $underline $fontRgb
-            $flId = Get-PsFillId $Reg $fillRgb
-            $bId = Get-PsBorderId $Reg $ls $lc $rs $rc $ts $tc $bs $bc
-            $xfId = Get-PsXfId $Reg $nfId $fId $flId $bId $hAlign $vAlign $wrap $indent
-
-            $Writer.Write('<c r="'); $Writer.Write((Get-XRayColumnName $c)); $Writer.Write($r); $Writer.Write('"')
-            if ($xfId -ne 0) { $Writer.Write(' s="'); $Writer.Write($xfId); $Writer.Write('"') }
+            if ($xfId -ne 0) { $head = '<c r="' + $colNames[$c] + $rText + '" s="' + $xfId + '"' } else { $head = '<c r="' + $colNames[$c] + $rText + '"' }
             if ($kind -eq 0) {
-                $Writer.Write('/>')
+                $Writer.Write($head + '/>')
             } elseif ($kind -eq 1) {
-                $ssId = Add-PsSharedString $Reg $slotStr[$c]
-                $Writer.Write(' t="s"><v>'); $Writer.Write($ssId); $Writer.Write('</v></c>')
+                # 共有文字列の登録 (登録済みの文字列は同じ番号。出現回数は最後に SharedStringCount へ足す)
+                $s = $slotStr[$c]
+                if ($null -eq $s) { $s = '' }
+                $ssCount++
+                $ssId = 0
+                if (-not $ssMap.TryGetValue($s, [ref]$ssId)) { $ssId = $ssList.Count; $ssMap[$s] = $ssId; $ssList.Add($s) }
+                $Writer.Write($head + ' t="s"><v>' + $ssId + '</v></c>')
             } elseif ($kind -eq 2) {
                 $d = $slotNum[$c]
                 if ([double]::IsNaN($d) -or [double]::IsInfinity($d)) {
-                    $Writer.Write('/>')
+                    $Writer.Write($head + '/>')
                 } else {
                     if ($d -eq 0.0) { $d = 0.0 }
-                    $Writer.Write('><v>'); $Writer.Write($d.ToString('R', $inv)); $Writer.Write('</v></c>')
+                    $Writer.Write($head + '><v>' + $d.ToString('R', $inv) + '</v></c>')
                 }
             } elseif ($kind -eq 3) {
-                $Writer.Write(' t="str"><f>')
-                $Writer.Write((ConvertTo-XlsxXmlText $slotStr[$c]))
-                $Writer.Write('</f><v>')
-                $Writer.Write((ConvertTo-XlsxXmlText ([string]$slotDisp[$c])))
-                $Writer.Write('</v></c>')
+                $Writer.Write($head + ' t="str"><f>' + (ConvertTo-XlsxXmlText $slotStr[$c]) + '</f><v>' + (ConvertTo-XlsxXmlText ([string]$slotDisp[$c])) + '</v></c>')
             }
             $hasSlot[$c] = $false
-            $activeCol[$c] = $false
         }
         $Writer.Write('</row>')
     }
     $Writer.Write('</sheetData>')
+    $Reg.SharedStringCount += $ssCount
 }
 
 function Write-XlsxZipEntry {
@@ -1785,6 +1970,13 @@ function Save-XlsxWorkbook {
                     # autoFilter (テーブルが無いシートのみ)
                     if ($ws.AutoFilterRef -and $ws.Tables.Count -eq 0) {
                         $sw.Write('<autoFilter ref="'); $sw.Write($ws.AutoFilterRef); $sw.Write('"/>')
+                    }
+
+                    # mergeCells (スキーマの順序: autoFilter の後、conditionalFormatting の前)
+                    if ($null -ne $ws.MergeCells -and $ws.MergeCells.Count -gt 0) {
+                        $sw.Write('<mergeCells count="'); $sw.Write($ws.MergeCells.Count); $sw.Write('">')
+                        foreach ($mref in $ws.MergeCells) { $sw.Write('<mergeCell ref="'); $sw.Write($mref); $sw.Write('"/>') }
+                        $sw.Write('</mergeCells>')
                     }
 
                     # conditionalFormatting

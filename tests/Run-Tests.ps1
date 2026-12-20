@@ -183,9 +183,11 @@ function Read-XlsxWorkbook {
                     }
                 }
                 $cells = [System.Collections.Generic.List[object]]::new()
+                $rowHeights = @{}
                 if ($null -ne $wsEl.sheetData -and $null -ne $wsEl.sheetData.row) {
                     foreach ($rowNode in $wsEl.sheetData.row) {
                         if ($null -eq $rowNode) { continue }
+                        if ($rowNode.ht) { $rowHeights[[int]$rowNode.r] = [double]::Parse($rowNode.ht, $inv) }
                         foreach ($cNode in $rowNode.c) {
                             if ($null -eq $cNode) { continue }
                             $rc = ConvertFrom-CellRef $cNode.r
@@ -245,11 +247,16 @@ function Read-XlsxWorkbook {
                         $cfs.Add([pscustomobject]@{ sqref = [string]$cf.sqref; rules = $rules })
                     }
                 }
+                $merges = [System.Collections.Generic.List[string]]::new()
+                if ($null -ne $wsEl.mergeCells) {
+                    foreach ($mc in $wsEl.mergeCells.mergeCell) { if ($null -ne $mc) { $merges.Add([string]$mc.ref) } }
+                }
                 $sheets.Add([pscustomobject]@{
                     name = [string]$shNode.name; tab = $tab; gridlines = $gridlines
                     freeze = $freeze; splitRow = $splitRow; splitCol = $splitCol
                     colWidths = $colWidths; cells = $cells; tables = $tables; cfs = $cfs
                     autofilter = $(if ($null -ne $wsEl.autoFilter) { [string]$wsEl.autoFilter.ref } else { $null })
+                    merges = $merges.ToArray(); rowHeights = $rowHeights
                 })
             }
             return [pscustomobject]@{ activeTab = $activeTab; sheets = $sheets.ToArray() }
@@ -635,14 +642,31 @@ It '別サービスで観測された初期接続を呼び出し元の借り受�
     Assert-Equal 1 $m.Analysis.Stats.DbConnect.Events
 }
 
-Write-Host '分類 (Java / DB クエリ / DB 借り受け / DB 初期接続)'
+Write-Host '分類 (アプリ / DB クエリ / DB 借り受け / DB 初期接続)'
 $syn = Get-Model ([IO.File]::ReadAllText((Join-Root 'samples\sample_trace_java_db_synthetic.json')))
+It '分類の表示名は アプリ処理 (Java に限らない)。Lambda の関数セグメントは アプリ処理、Lambda サービスは 外部/AWS、Initialization は 初期化 のまま' {
+    $app = Get-XRayCategoryDef 'App'
+    Assert-Equal 'アプリ処理' $app.Label 'label'
+    Assert-Equal 1 $app.Code 'code unchanged'
+    Assert-Equal '107,107,107' ($app.Rgb -join ',') 'color unchanged'
+    Assert-True ($app.Description -notlike '*Java*') 'description is not Java specific'
+    Assert-Equal 'アプリ[ms]|DBクエリ[ms]|DB借り受け[ms]|DB初期接続[ms]|外部/AWS[ms]|初期化[ms]' ((@(Get-XRayCategoryDefs) | ForEach-Object { $_.IndexTitle }) -join '|') 'Index titles in definition order'
+    # 障害サンプル (Node.js の関数): 関数セグメントはアプリ自身の処理、子の Initialization は初期化
+    $m = Get-Model ([IO.File]::ReadAllText((Join-Root 'samples\sample_trace_fault.json')))
+    $fn = @($m.Nodes | Where-Object { $_.Kind -eq 'Segment' -and $_.Origin -eq 'AWS::Lambda::Function' })[0]
+    Assert-Equal 'App' $fn.Category 'function segment key'
+    Assert-Equal 'Remote' @($m.Nodes | Where-Object { $_.Kind -eq 'Segment' -and $_.Origin -eq 'AWS::Lambda' })[0].Category 'Lambda service hop'
+    Assert-Equal 'Remote' @($m.Nodes | Where-Object { $_.Kind -eq 'Segment' -and $_.Origin -like 'AWS::ApiGateway*' })[0].Category 'API Gateway'
+    Assert-Equal 'Init' (@($m.Nodes | Where-Object { $_.Name -eq 'Initialization' })[0]).Category 'Initialization stays Init'
+    Assert-Equal 160.0 ([math]::Round($m.Analysis.Stats['Init'].SelfMs, 3)) 'cold start self time'
+    Assert-Equal 28.0 ([math]::Round($m.Analysis.Stats['App'].SelfMs, 3)) 'function self time'
+}
 It 'getConnection は DB借り受け、その中の Driver.connect は DB初期接続' {
     Assert-Equal 'DbBorrow' (Get-Node $syn 'a000000000000011').Category 'borrow'
     Assert-Equal 'DbConnect' (Get-Node $syn 'a000000000000012').Category 'connect'
     Assert-True ((Get-Node $syn 'a000000000000011').Note -like '*初期接続*') 'borrow note'
 }
-It 'sql 属性のあるサブセグメントは DBクエリ、ローカル処理は Java処理' {
+It 'sql 属性のあるサブセグメントは DBクエリ、ローカル処理は アプリ処理' {
     Assert-Equal 'DbQuery' (Get-Node $syn 'a000000000000013').Category 'query'
     Assert-Equal 'App' (Get-Node $syn 'a000000000000010').Category 'local'
     Assert-Equal 'App' (Get-Node $syn 'b000000000000001').Category 'downstream segment'
@@ -1016,6 +1040,145 @@ It '図の文字幅の見積もりと省略: Meiryo UI の字幅表は ASCII 95 
         if ($body.Length -gt 0) { Assert-True (-not [char]::IsHighSurrogate($body[$body.Length - 1])) 'no lone high surrogate' }
     }
 }
+function New-RoundTripJson {
+    # order-service が Services 個のサービスを呼び、それぞれが同じ名前・種類の order-service を呼び返す (往復の呼び出し)。
+    # WideSibling: order-service と同じ層に、名前の長い別の入口サービスを置く (接続点から出る線が隣の名前を横切らないかを見る)
+    param([int]$Services, [switch]$WideSibling)
+    $id = '1-00000000-0000000000000000000000b4'
+    $segs = [System.Collections.Generic.List[object]]::new()
+    $subs = @()
+    for ($k = 0; $k -lt $Services; $k++) { $subs += @{ id = ('c{0:x15}' -f $k); name = ('svc-{0}' -f $k); namespace = 'remote'; start_time = 1000.1 + $k * 0.1; end_time = 1000.18 + $k * 0.1 } }
+    $rootDoc = @{ id = 'a000000000000000'; name = 'order-service'; origin = 'AWS::EC2::Instance'; trace_id = $id; start_time = 1000.0; end_time = 1001.0; subsegments = $subs }
+    $segs.Add(@{ Id = $rootDoc.id; Document = $rootDoc })
+    if ($WideSibling) {
+        $sib = @{ id = 'a000000000000001'; name = 'checkout-entry-service-with-a-long-name'; origin = 'AWS::EC2::Instance'; trace_id = $id; start_time = 1000.0; end_time = 1000.5 }
+        $segs.Add(@{ Id = $sib.id; Document = $sib })
+    }
+    for ($k = 0; $k -lt $Services; $k++) {
+        $sid = ('b{0:x15}' -f $k); $back = ('d{0:x15}' -f $k)
+        $d = @{ id = $sid; name = ('svc-{0}' -f $k); origin = 'AWS::ECS::Container'; trace_id = $id; parent_id = ('c{0:x15}' -f $k); start_time = 1000.11 + $k * 0.1; end_time = 1000.17 + $k * 0.1; subsegments = @(@{ id = $back; name = 'order-service'; namespace = 'remote'; start_time = 1000.12 + $k * 0.1; end_time = 1000.16 + $k * 0.1 }) }
+        $segs.Add(@{ Id = $sid; Document = $d })
+        $cb = @{ id = ('e{0:x15}' -f $k); name = 'order-service'; origin = 'AWS::EC2::Instance'; trace_id = $id; parent_id = $back; start_time = 1000.125 + $k * 0.1; end_time = 1000.155 + $k * 0.1 }
+        $segs.Add(@{ Id = $cb.id; Document = $cb })
+    }
+    return (@{ Id = $id; Segments = $segs.ToArray() } | ConvertTo-Json -Depth 30)
+}
+It '小さな円の名前の右から出る線の出口はノードの帯の中に並べ、同じ列の名前や円を横切らない (4・6 サービスとの往復)。置けないラベルは描かない' {
+    foreach ($case in @(@(4, $false), @(4, $true), @(6, $true))) {
+        $what = 'round trips x{0} (wide sibling: {1})' -f $case[0], $case[1]
+        $layout = Get-XRayTraceMapLayout (New-XRayTraceMapGraph (Get-Model (New-RoundTripJson -Services $case[0] -WideSibling:$case[1])))
+        Assert-Equal 'Compact' $layout.Style "$what : compact style"
+        $byName = @{}
+        foreach ($vs in $layout.Nodes) { $byName[$vs.Node.Name] = $vs }
+        $svc = $byName['order-service']
+        Assert-True ($svc.Up -gt $svc.R + 10) "$what : band of order-service widened for its ports"
+        foreach ($pth in $layout.Paths) {
+            $c0 = $pth.Commands[0]; $cl = $pth.Commands[$pth.Commands.Count - 1]
+            foreach ($en in @(@($pth.From.Name, [double]$c0[2]), @($pth.To.Name, [double]$cl[$cl.Count - 1]))) {
+                $vs = $byName[$en[0]]
+                Assert-True ($en[1] -ge $vs.Y - $vs.Up - 0.01 -and $en[1] -le $vs.Y + $vs.Down + 0.01) ('{0} : port of {1} at {2:N1} inside its band {3:N1}..{4:N1}' -f $what, $en[0], $en[1], ($vs.Y - $vs.Up), ($vs.Y + $vs.Down))
+            }
+        }
+        # 線が円・名前を横切らない。ラベルは円・名前・他のラベルと重ならない (置けないラベルは描かない)
+        Assert-MapLayoutClean $layout $what
+        Assert-True ($layout.EdgeLabels.Count -ge 4) "$what : labels with room are still drawn"
+    }
+}
+It '円の中の長い所要は円の内側に収め (文字を小さくし、それでも入らなければ省略)、全文を代替テキストに残す' {
+    # 呼び出し先の平均 100000 秒 (100000s は 7.5 pt の太字で約 46 px。円の枠の内側の直径は 44 px)
+    $m = Get-Model (New-Doc @(@{ id = 'long1'; name = 'slow-api'; namespace = 'remote'; start_time = 1000.0; end_time = 101000.0 }) 100001.0)
+    $layout = Get-XRayTraceMapLayout (New-XRayTraceMapGraph $m)
+    Assert-Equal 'Large' $layout.Style 'large circles'
+    $slow = @($layout.Nodes | Where-Object { $_.Node.Name -eq 'slow-api' })[0]
+    $limit = 0.9 * 2 * ($slow.R - $slow.Ring)
+    Assert-True ((Measure-XRayMapText '100000s' 7.5 -Bold) -gt 2 * ($slow.R - $slow.Ring)) 'wider than the circle at the normal size'
+    foreach ($vs in $layout.Nodes) {
+        if ($vs.Node.Kind -eq 'Client') { continue }
+        foreach ($run in $vs.Inner) {
+            Assert-True ((Measure-XRayMapText $run.Text $run.Size -Bold:$run.Bold) -le $limit + 0.01) ('{0}: "{1}" inside the circle' -f $vs.Node.Name, $run.Text)
+        }
+    }
+    Assert-Equal '100000s' $slow.Inner[0].Text 'shown in full with a smaller font (the unit is kept)'
+    Assert-True ($slow.Inner[0].Size -lt 7.5 -and $slow.Inner[0].Size -ge 6.0) ('font size {0}' -f $slow.Inner[0].Size)
+    Assert-True ((Get-XRayMapNodeDescription $slow.Node) -like '*100000 s*') 'full value in the alt text'
+    # 6 pt でも入らない値は末尾を省略する (表記の規則 Format-XRayMapMs は変えない)
+    $run = New-XRayMapInnerRun '123456789.12s' 7.5 $true 'Ink' $limit
+    Assert-True ($run.Text.EndsWith([string][char]0x2026)) 'ellipsis'
+    Assert-True ((Measure-XRayMapText $run.Text $run.Size -Bold) -le $limit + 0.01) 'truncated text fits'
+    Assert-Equal '100000 s' (Format-XRayMapMs 100000000) 'notation unchanged (seconds, not minutes)'
+}
+It '凡例: 状態 (処理中は破線)・灰色の円・他 N ノード (灰色の塗りと破線) を書き、文字枠は文字の幅 + 余白。A〜B 列に入らなければ 1 列にして折り返す' {
+    $T = Get-XRayTheme
+    $layout = Get-XRayTraceMapLayout (New-XRayTraceMapGraph $syn)
+    $spec = Get-XRayTraceMapLegendLayout -Layout $layout -Theme $T -Services 5 -Calls 8 -MaxWidth 400
+    $texts = @($spec.Items | Where-Object { $_.Kind -eq 'Text' })
+    foreach ($tb in $texts) {
+        foreach ($ln in $tb.Lines) {
+            $tw = Measure-XRayMapText $ln $tb.Size -Bold:$tb.Bold
+            Assert-True ($tb.Width -ge $tw + [math]::Max(12.0, $tw * 0.08) - 0.01) ('text box of "{0}" ({1} px) has room for {2:N1} px' -f $ln, $tb.Width, $tw)
+        }
+    }
+    $all = (@($texts | ForEach-Object { $_.Lines -join '' })) -join '|'
+    foreach ($sd in (Get-XRayStatusDefs)) { Assert-True ($all.Contains($sd.Legend)) ('status in the legend: ' + $sd.Legend) }
+    Assert-True ($all -like '*処理中 (破線)*') 'pending'
+    Assert-True ($all -like '*記録のない呼び出し先*') 'inferred node'
+    Assert-True ($all -like '*他 N ノード*タイムライン*') 'more node and where its content is'
+    $ring = @{}
+    foreach ($it in @($spec.Items | Where-Object { $_.Kind -eq 'Ring' })) { $ring[$it.Name] = $it }
+    Assert-True $ring['Legend Pending'].Dash 'pending ring is dashed'
+    Assert-True (-not $ring['Legend OK'].Dash) 'OK ring is solid'
+    Assert-True ($ring['Legend more'].Dash -and $ring['Legend more'].Fill -eq $T.MapInferred) 'more: gray fill and dashed ring'
+    Assert-True ((-not $ring['Legend inferred'].Dash) -and $ring['Legend inferred'].Fill -eq $T.MapInferred) 'inferred: gray fill, solid ring'
+    Assert-Equal 0 @($texts | Where-Object { $_.Lines.Count -gt 1 }).Count 'no wrapping when columns A-B are wide enough'
+    # 狭い A〜B 列: 状態は 1 列、長い文は折り返して高くする。どの図形も幅の中
+    $narrow = Get-XRayTraceMapLegendLayout -Layout $layout -Theme $T -Services 5 -Calls 8 -MaxWidth 170
+    foreach ($it in $narrow.Items) {
+        $right = $it.X + 10.0; if ($it.Kind -eq 'Text') { $right = $it.X + $it.Width }
+        Assert-True ($right -le 170.01) ('{0} ({1:N1} px) inside the narrow legend' -f $it.Name, $right)
+    }
+    Assert-True (@($narrow.Items | Where-Object { $_.Kind -eq 'Text' -and $_.Lines.Count -gt 1 }).Count -ge 1) 'long notes wrapped'
+    Assert-True ($narrow.Height -gt $spec.Height) 'taller instead of wider'
+    Assert-True ($narrow.Width -le 170) 'width within the limit'
+    # シートに描いた凡例のグループは中身と同じ大きさ (固定の初期値のまま中身がはみ出さない)
+    $wb = New-XlsxWorkbook; $ws = Add-XlsxWorksheet -Workbook $wb -Name 'legend'
+    [void](Write-TraceSheet $wb $ws $syn 40 $T)
+    $grp = @($ws.Shapes | Where-Object { $_.Name -eq 'Trace map legend' })[0]
+    $maxR = 0.0; $maxB = 0.0
+    foreach ($ch in $grp.Shapes) { $bd = Get-XlsxShapeBounds $ch; if ($bd[2] -gt $maxR) { $maxR = $bd[2] }; if ($bd[3] -gt $maxB) { $maxB = $bd[3] } }
+    Assert-True ($maxR -le $grp.Width + 0.01 -and $maxB -le $grp.Height + 0.01) ('legend shapes ({0:N0} x {1:N0}) inside the group ({2} x {3})' -f $maxR, $maxB, $grp.Width, $grp.Height)
+    Assert-True ($grp.OffsetX + $grp.Width -le (Get-XlsxColumnLeft $ws 3)) 'legend inside columns A-B'
+}
+It '列幅のピクセル換算は標準フォント (Meiryo UI 10 pt) の数字の幅 8 px で行い、図の地は図の右端まで塗る (12 段の連鎖)' {
+    Assert-Equal 8.0 (Get-XlsxMaxDigitWidth 'Meiryo UI' 10) 'Meiryo UI 10 pt'
+    Assert-Equal 7.0 (Get-XlsxMaxDigitWidth 'Calibri' 11) 'Calibri 11 pt (the Excel default workbook)'
+    Assert-Equal 8.0 (Get-XlsxMaxDigitWidth 'No Such Font' 10) 'unknown font: 8, not 7'
+    $wb = New-XlsxWorkbook -DefaultFontName 'Meiryo UI' -DefaultFontSize 10
+    Assert-Equal 8.0 $wb.MaxDigitWidth 'decided once for the workbook'
+    $ws = Add-XlsxWorksheet -Workbook $wb -Name 'px'
+    Set-XlsxColumnWidth -Sheet $ws -Col 1 -Width 5
+    Assert-Equal 46.0 (Get-XlsxColumnPixels $ws 1) 'width 5 (+0.71) with an 8 px digit'
+    # 12 段の連鎖 (短い名前。図の幅は約 2000 px で、詳細の列より広い)
+    $id = '1-00000000-000000000000000000000c12'
+    $segs = @()
+    for ($k = 0; $k -lt 12; $k++) {
+        $d = @{ id = ('c{0:x15}' -f $k); name = ('s{0:d2}' -f ($k + 1)); origin = 'AWS::ECS::Container'; trace_id = $id; start_time = 1000.0 + $k * 0.01; end_time = 1000.9 - $k * 0.01 }
+        if ($k -gt 0) { $d.parent_id = ('f{0:x15}' -f ($k - 1)) }
+        if ($k -lt 11) { $d.subsegments = @(@{ id = ('f{0:x15}' -f $k); name = ('s{0:d2}' -f ($k + 2)); namespace = 'remote'; start_time = 1000.005 + $k * 0.01; end_time = 1000.895 - $k * 0.01 }) }
+        $segs += @{ Id = $d.id; Document = $d }
+    }
+    $m = Get-Model (@{ Id = $id; Segments = $segs } | ConvertTo-Json -Depth 30)
+    $T = Get-XRayTheme
+    $wb2 = New-XlsxWorkbook -DefaultFontName $T.Font -DefaultFontSize $T.FontSize
+    $ws2 = Add-XlsxWorksheet -Workbook $wb2 -Name 'chain'
+    [void](Write-TraceSheet $wb2 $ws2 $m 10 $T)
+    $grp = @($ws2.Shapes | Where-Object { $_.Name -eq 'Trace map' })[0]
+    Assert-True ($grp.Width -ge 1800) ('chain map width {0} px' -f $grp.Width)
+    $mapRight = (Get-XlsxColumnLeft $ws2 $grp.Col) + $grp.OffsetX + $grp.Width
+    $canvasHex = ConvertTo-XlsxRgbHex $T.MapCanvas
+    $canvasLast = (@($ws2.StyleOps | Where-Object { $_.FillRgb -eq $canvasHex -and $_.R1 -le $grp.Row -and $_.R2 -ge $grp.Row }) | Measure-Object -Property C2 -Maximum).Maximum
+    Assert-True ($canvasLast -gt $script:ColTimeline + 10 + 5) ('canvas extends past the detail columns (last column {0})' -f $canvasLast)
+    Assert-True ((Get-XlsxColumnLeft $ws2 ($canvasLast + 1)) -ge $mapRight) ('canvas right edge {0} px covers the map right edge {1} px' -f (Get-XlsxColumnLeft $ws2 ($canvasLast + 1)), $mapRight)
+}
 It 'PowerShell の変数名は大文字小文字を区別しないため、同じ関数の中で大文字小文字だけ違う変数名を使わない (取り違えの防止)' {
     $found = [System.Collections.Generic.List[string]]::new()
     foreach ($f in @(Get-ChildItem -LiteralPath (Join-Root 'scripts') -Filter '*.ps1')) {
@@ -1108,6 +1271,17 @@ It '詳細属性はキー昇順に展開され、SingleLine 指定で改行が�
     Assert-Equal 'annotations.a' $rows[0][0] 'sorted first key'
     Assert-Equal 'annotations.z' $rows[1][0] 'sorted second key'
     Assert-Equal 'SELECT 1 FROM t' (ConvertTo-CellText "SELECT 1`r`nFROM`tt" -SingleLine) 'single line'
+}
+It 'ミリ秒の 3 つの表記 (セルの値・文章・図の概数) を 151.25 ms で確かめる' {
+    # セル: 3 桁に丸めた値を書き込み、表示形式 #,##0.0 で 151.3 と見せる
+    Assert-Equal 151.25 ([math]::Round(151.25, 3)) 'cell value'
+    # 文章 (サマリ): セルと同じ表示
+    Assert-True ((Format-XRayMsText 151.25) -like '*151*3') ('text: {0}' -f (Format-XRayMsText 151.25))
+    Assert-True ((Format-XRayMsText 151.25) -notlike '*151*2') 'not 151.2'
+    # 図の概数: 10 ms 以上は整数ミリ秒、999.5 ms 以上は秒、10 ms 未満は小数 2 桁まで
+    Assert-Equal '151 ms' (Format-XRayMapMs 151.25) 'map'
+    Assert-Equal '9.99 ms' (Format-XRayMapMs 9.99) 'below 10 ms'
+    Assert-Equal '1.25 s' (Format-XRayMapMs 1250) 'seconds'
 }
 It 'ミリ秒表記はロケールに依存しない' {
     $old = [Threading.Thread]::CurrentThread.CurrentCulture
@@ -1283,6 +1457,131 @@ try {
         Assert-Equal 2 $wb.sheets.Count 'sheet count'
         Assert-Equal 0 $wb.activeTab 'active tab is Index'
     }
+    It 'C# と PowerShell の書き出しは、複数シート・結合セル・行の高さ・行ごとの書式でも同じ XML になる (行ごとの操作の一覧と書式の使い回し)' {
+        $models = [System.Collections.Generic.List[object]]::new()
+        foreach ($f in @('sample_trace_fault.json', 'sample_trace_java_db_synthetic.json', 'sample_trace_ok_object_doc.json')) {
+            $models.Add([pscustomobject]@{ SheetBase = $f; Model = (Get-Model ([IO.File]::ReadAllText((Join-Root ('samples\' + $f)))) $f) })
+        }
+        $models.Add([pscustomobject]@{ SheetBase = 'pending'; Model = (Get-Model '{"Id":"1-pending","Segments":[{"Document":{"id":"p1","name":"pending-svc","start_time":1000.0,"in_progress":true}}]}') })
+        $models.Add([pscustomobject]@{ SheetBase = 'longkey'; Model = (Get-Model (New-Doc @(@{ id = 's1'; name = 'svc'; start_time = 1000.1; end_time = 1000.2; metadata = @{ default = @{ ('k' * 90) = 'v' } } }))) })
+        $pCs = Join-Path $outDir 'parity-multi-cs.xlsx'
+        $pPs = Join-Path $outDir 'parity-multi-ps.xlsx'
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $pCs -Buckets 30 -Region 'ap-northeast-1')
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $pPs -Buckets 30 -Region 'ap-northeast-1' -ForcePowerShell)
+        $eCs = Read-XlsxEntries $pCs
+        $ePs = Read-XlsxEntries $pPs
+        Assert-Equal $eCs.Count $ePs.Count 'same entry count'
+        foreach ($k in $eCs.Keys) { Assert-Equal $eCs[$k] $ePs[$k] ("XML parity: $k") }
+        $wb = Read-XlsxWorkbook $pCs
+        Assert-Equal 6 $wb.sheets.Count 'Index + 5 traces'
+        Assert-True (@($wb.sheets[5].merges).Count -ge 1) 'merged key cell written'
+        Assert-True ($eCs['xl/worksheets/sheet6.xml'].IndexOf('<mergeCells') -gt $eCs['xl/worksheets/sheet6.xml'].IndexOf('</sheetData>')) 'mergeCells after sheetData'
+        Assert-True ($eCs['xl/worksheets/sheet6.xml'].IndexOf('<mergeCells') -lt $eCs['xl/worksheets/sheet6.xml'].IndexOf('<conditionalFormatting')) 'mergeCells before conditionalFormatting (schema order)'
+    }
+    It 'Index: 所要[ms] は経過時間、分類の自己時間は分類の定義の順の列、DB 初期接続は自己時間 [ms] と件数 [件] を別の列にする' {
+        $models = [System.Collections.Generic.List[object]]::new()
+        foreach ($f in @('sample_trace_fault.json', 'sample_trace_java_db_synthetic.json', 'sample_trace_ok_object_doc.json')) {
+            $models.Add([pscustomobject]@{ SheetBase = $f; Model = (Get-Model ([IO.File]::ReadAllText((Join-Root ('samples\' + $f)))) $f) })
+        }
+        $models.Add([pscustomobject]@{ SheetBase = 'pending'; Model = (Get-Model '{"Id":"1-pending","Segments":[{"Document":{"id":"p1","name":"pending-svc","start_time":1000.0,"in_progress":true}}]}') })
+        $path = Join-Path $outDir 'index-columns.xlsx'
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $path -Buckets 20 -Region 'ap-northeast-1')
+        $idx = (Read-XlsxWorkbook $path).sheets[0]
+        $heads = @($idx.cells | Where-Object { $_.r -eq 5 -and $null -ne $_.v } | Sort-Object c | ForEach-Object { [string]$_.v })
+        $expected = @('No', 'シート', 'トレースID', '開始時刻 (ローカル)', '所要[ms]', '状態') + @(@(Get-XRayCategoryDefs) | ForEach-Object { $_.IndexTitle }) +
+            @('DB初期接続[件]', 'Seg', 'Sub', 'Fault', 'Error', 'Throttle', '処理中', 'ルート URL', 'ソースファイル')
+        Assert-Equal ($expected -join '|') ($heads -join '|') 'Index columns'
+        $col = @{}
+        for ($c = 0; $c -lt $heads.Count; $c++) { $col[$heads[$c]] = $c + 1 }
+        # 障害サンプル (6 行目): 所要 912 ms は経過時間。初期化 160 ms (コールドスタート) が Index に出る
+        Assert-Equal 912.0 (Get-XlsxCell $idx 6 $col['所要[ms]']).v 'elapsed time'
+        Assert-Equal 160.0 (Get-XlsxCell $idx 6 $col['初期化[ms]']).v 'cold start'
+        Assert-Equal 28.0 (Get-XlsxCell $idx 6 $col['アプリ[ms]']).v 'function self time'
+        Assert-Equal 682.0 (Get-XlsxCell $idx 6 $col['外部/AWS[ms]']).v 'remote self time'
+        # 合成サンプル (7 行目): 初期接続の自己時間 83 ms と件数 1 は別の列
+        Assert-Equal 83.0 (Get-XlsxCell $idx 7 $col['DB初期接続[ms]']).v 'connect self time'
+        Assert-Equal 1.0 (Get-XlsxCell $idx 7 $col['DB初期接続[件]']).v 'connect count'
+        Assert-Equal 73.4 (Get-XlsxCell $idx 7 $col['DB借り受け[ms]']).v 'borrow self time'
+        # ノードが無い分類は 0、ノードはあるが自己時間を算出できない分類は空欄 (OK サンプルのアプリ処理)
+        Assert-Equal 0.0 (Get-XlsxCell $idx 8 $col['DB借り受け[ms]']).v 'no node: zero'
+        $blank = Get-XlsxCell $idx 8 $col['アプリ[ms]']
+        Assert-True ($null -eq $blank -or $null -eq $blank.v) 'self time unknown: blank'
+        Assert-Equal 1.0 (Get-XlsxCell $idx 8 $col['処理中']).v 'pending node of the OK sample'
+        Assert-Equal 1.0 (Get-XlsxCell $idx 8 $col['Throttle']).v 'throttled node'
+        Assert-Equal 1.0 (Get-XlsxCell $idx 9 $col['処理中']).v 'pending-only trace'
+        $note = [string](Get-XlsxCell $idx 3 1).v
+        Assert-True ($note.Contains('所要[ms] は経過時間。分類の [ms] は自己時間の合計。空欄はその分類のノードはあるが自己時間を算出できない。DB初期接続[件] は件数。')) ('note: ' + $note)
+        # 書式: 自己時間は #,##0.0、紫の強調は件数の列、見出しは切れない幅
+        Assert-Equal '#,##0.0_)' (Get-XlsxCell $idx 7 $col['DB初期接続[ms]']).nf 'self time format'
+        $connectRef = Get-XRayAddress 6 $col['DB初期接続[件]'] 9 $col['DB初期接続[件]']
+        $cfConnect = @($idx.cfs | Where-Object { $_.sqref -eq $connectRef })
+        Assert-Equal 1 $cfConnect.Count ('purple highlight on the count column ' + $connectRef)
+        Assert-Equal 'greaterThan' $cfConnect[0].rules[0].op 'count > 0'
+        for ($c = 1; $c -le $heads.Count; $c++) { Assert-True ($idx.colWidths[$c] -ge (Get-XRayHeaderWidth $heads[$c - 1]) - 0.01) ('header fits: ' + $heads[$c - 1]) }
+        Assert-Equal ('A5:' + (Get-XRayAddress 9 $heads.Count)) $idx.autofilter 'filter covers every column'
+        # 詳細シートでも関数セグメントの分類は アプリ処理 (Java処理 と書かない)。条件付き書式も新しい表示名
+        $fault = (Read-XlsxWorkbook $path).sheets[1]
+        Assert-True (@($fault.cells | Where-Object { $_.c -eq 3 -and $_.v -eq 'アプリ処理' }).Count -ge 1) 'app label in the sheet'
+        Assert-Equal 0 @($fault.cells | Where-Object { [string]$_.v -like '*Java処理*' }).Count 'no Java label'
+        Assert-True (@($fault.cfs | Where-Object { @($_.rules | Where-Object { $_.formula -eq '"アプリ処理"' }).Count -gt 0 }).Count -ge 1) 'category rule follows the label'
+        Assert-True ($fault.colWidths[3] -ge (Get-XRayTextWidth 'アプリ処理' -Bold) + 1) 'category column (13) fits the label'
+        $maxHead = @($fault.cells | Where-Object { $_.v -eq '最大所要[ms]' })
+        Assert-Equal 1 $maxHead.Count 'breakdown header 最大所要[ms]'
+        Assert-True ($fault.colWidths[8] -ge (Get-XRayTextWidth '最大所要[ms]' -Bold) + 2) 'H column fits the header'
+    }
+    It '状態の色は状態の定義 1 か所から作る: 詳細シートの規則・テーマの塗り・一覧の別名 (スロットリング・障害) の塗りと列幅' {
+        $T = Get-XRayTheme
+        $defs = @(Get-XRayStatusDefs)
+        Assert-Equal 'OK,Error,Throttle,Fault,Pending' (($defs | ForEach-Object { $_.Key }) -join ',') 'legend order'
+        # 塗りの値は変えていない
+        Assert-Equal (ConvertTo-ExcelColor 158 42 43) $T.StatusFill['Fault'] 'Fault fill'
+        Assert-Equal (ConvertTo-ExcelColor 180 105 31) $T.StatusFill['Error'] 'Error fill'
+        Assert-Equal (ConvertTo-ExcelColor 141 122 30) $T.StatusFill['Throttle'] 'Throttle fill'
+        Assert-Equal (ConvertTo-ExcelColor 118 118 118) $T.StatusFill['Pending'] 'Pending fill'
+        Assert-Equal 4 $T.StatusFill.Count 'OK has no fill'
+        $rules = Get-XRayStatusRules $T
+        Assert-Equal 5 $rules.Count 'rule count'
+        Assert-Equal 'Error,Throttle,Fault,Pending,OK' (($rules | ForEach-Object { $_.Value }) -join ',') 'detail sheet rules'
+        Assert-Equal $T.Faint $rules[4].FontColor 'OK is faint'
+        Assert-Equal $T.MapOk (Get-XRayMapStatusColor 'OK' $T) 'map OK ring'
+        Assert-Equal $T.Faint (Get-XRayMapStatusColor 'Pending' $T) 'map pending ring'
+        Assert-Equal $T.StatusFill['Fault'] (Get-XRayMapStatusColor 'Fault' $T) 'map fault ring'
+        Assert-Equal 'Fault' (Get-XRayMapWorseStatus 'Throttle' 'Fault') 'rank from the table'
+        Assert-Equal 'Error' (Get-XRayMapWorseStatus 'Pending' 'Error') 'rank from the table (pending is lighter than error)'
+        # 一覧シート: 英語・日本語の表記に同じ塗り。ステータス列は太字の状態の表記と見出しが切れない幅
+        $in = Join-Path $outDir 'status_words.txt'
+        $out = Join-Path $outDir 'status_words.xlsx'
+        [IO.File]::WriteAllText($in, (@(
+            "Trace ID`tTrace status`tResponse time",
+            "1-67571503-00112233445566778899aa01`tスロットリング`t12 ms",
+            "1-67571503-00112233445566778899aa02`t障害`t13 ms",
+            "1-67571503-00112233445566778899aa03`tThrottled`t14 ms",
+            "1-67571503-00112233445566778899aa04`t部分的`t15 ms"
+        ) -join "`r`n"), (New-Object Text.UTF8Encoding($false)))
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $in -OutputPath $out -NoOpen *>&1 | Out-Null
+        $e = Read-XlsxEntries $out
+        $st = [xml]$e['xl/styles.xml']
+        $dxfFill = @{}
+        $di = 0
+        foreach ($dx in @($st.styleSheet.dxfs.dxf)) {
+            $rgb = $null
+            if ($null -ne $dx.fill) { $rgb = [string]$dx.fill.patternFill.bgColor.rgb }
+            $dxfFill[$di] = $rgb; $di++
+        }
+        $sh = (Read-XlsxWorkbook $out).sheets[0]
+        $cf = @($sh.cfs | Where-Object { $_.sqref -like 'C2:C*' })[0]
+        $byWord = @{}
+        foreach ($ru in $cf.rules) { $byWord[$ru.formula.Trim('"')] = $dxfFill[$ru.dxfId] }
+        Assert-Equal ('FF' + (ConvertTo-XlsxRgbHex $T.StatusFill['Throttle'])) $byWord['スロットリング'] 'スロットリング fill'
+        Assert-Equal ('FF' + (ConvertTo-XlsxRgbHex $T.StatusFill['Throttle'])) $byWord['Throttled'] 'Throttled fill'
+        Assert-Equal ('FF' + (ConvertTo-XlsxRgbHex $T.StatusFill['Fault'])) $byWord['障害'] '障害 fill'
+        Assert-Equal ('FF' + (ConvertTo-XlsxRgbHex $T.StatusFill['Pending'])) $byWord['部分的'] '部分的 fill'
+        Assert-Equal 12 $cf.rules.Count 'every status word with a fill (4 states x their spellings)'
+        foreach ($word in @('スロットリング', 'Throttled', '部分的', 'ステータス')) {
+            Assert-True ($sh.colWidths[3] -ge (Get-XRayTextWidth $word -Bold) + 3 - 0.01) ('status column fits ' + $word)
+        }
+        Assert-True ($sh.colWidths[3] -ge (Get-XRayHeaderWidth 'ステータス')) 'header with the filter button'
+    }
     It 'Write-XlsxRows: 数値だけの列は数値のまま、混在列は文字列にする' {
         $wb = New-XlsxWorkbook; $ws = Add-XlsxWorksheet -Workbook $wb -Name 'Sheet1'
         $rows = [System.Collections.Generic.List[object]]::new()
@@ -1378,6 +1677,10 @@ try {
         Assert-True $sh.freeze 'frozen panes'
         $canvas = (Get-XRayTheme).MapCanvas
         foreach ($cc in 1, 2, 3, 20) { Assert-Equal $canvas (Get-XlsxCell $sh ($titleRow + 1) $cc).fill ('map canvas fill in column {0}' -f $cc) }
+        # 注記: 固定表示したときだけ「固定表示」と書く。円の中と矢印の数字は概数
+        $mapNote = [string](Get-XlsxCell $sh $titleRow $script:ColTimeline).v
+        Assert-True ($mapNote -like '*図は固定表示で、下の詳細だけがスクロールします。*') ('frozen note: ' + $mapNote)
+        Assert-True ($mapNote -like '*円の中と矢印の数字は概数 (10 ms 以上は整数ミリ秒、1 秒以上は秒)*正確な値はタイムライン*') 'approximate numbers'
         $fs = [IO.File]::OpenRead($path)
         try {
             $zip = [IO.Compression.ZipArchive]::new($fs, [IO.Compression.ZipArchiveMode]::Read)
@@ -1473,7 +1776,11 @@ try {
             $script:XRayMapMaxFrozenPx = 50.0
             $path2 = Join-Path $outDir 'tracemap-tall.xlsx'
             [void](Export-XRayTraceWorkbook -Models $models -OutputPath $path2 -Buckets 20 -Region 'ap-northeast-1')
-            Assert-Equal 4 (Read-XlsxWorkbook $path2).sheets[1].splitRow 'a very tall map is not frozen'
+            $tall = (Read-XlsxWorkbook $path2).sheets[1]
+            Assert-Equal 4 $tall.splitRow 'a very tall map is not frozen'
+            $tallNote = [string](Get-XlsxCell $tall 5 $script:ColTimeline).v
+            Assert-True ($tallNote -like '*図が高いため固定していません。シート上部に図があります。*') ('not-frozen note: ' + $tallNote)
+            Assert-True ($tallNote -notlike '*固定表示*') 'does not claim the map is frozen'
         } finally { $script:XRayMapMaxFrozenPx = $saved }
     }
     It 'OpenXML の図形: グループ・自由曲線 (矢じり付き)・円弧の帯の調整値・塗りの透明度・1 行に複数の色の文字を書き出す' {
@@ -1552,6 +1859,14 @@ try {
         Assert-True ($null -eq $e6 -or $null -eq $e6.v) 'unknown total'
         $durRow = @($detail.cells | Where-Object { $_.c -eq 2 -and $_.v -eq '所要時間 (セグメントから算出)' })[0].r
         Assert-Equal '算出不可' (Get-XlsxCell $detail $durRow 3).v 'duration not zero'
+        # 処理中だけのトレース: 状態は Pending。ノード数の行に処理中を数え、0 / 0 / 0 に見せない
+        Assert-Equal 'Pending' $statusCell.v 'status'
+        $cntRow = @($detail.cells | Where-Object { $_.c -eq 2 -and $_.v -eq 'Fault / Error / Throttle / 処理中 (ノード数)' })[0].r
+        Assert-Equal '0 / 0 / 0 / 1' (Get-XlsxCell $detail $cntRow 3).v 'pending node counted'
+        $idxCol = @{}
+        foreach ($hc in @($idx.cells | Where-Object { $_.r -eq 5 })) { $idxCol[[string]$hc.v] = $hc.c }
+        Assert-Equal 1.0 (Get-XlsxCell $idx 6 $idxCol['処理中']).v 'Index pending count'
+        Assert-Equal 0.0 (Get-XlsxCell $idx 6 $idxCol['Fault']).v 'Index fault count'
         Assert-Equal 0 @($detail.cells | Where-Object { $_.v -eq '入口セグメントのステータス' }).Count 'same status is not repeated'
         $g6 = Get-XlsxCell $idx 6 7
         Assert-True ($null -eq $g6 -or $null -eq $g6.v) 'missing App self time in Index'
@@ -1587,16 +1902,34 @@ try {
         Assert-Equal 'OK' $valCell.v 'root value'
         Assert-Equal (Get-XRayTheme).Faint $valCell.fc 'OK is not painted as a fault'
     }
-    It '長い詳細属性キーがあっても自己[ms]列(H列)が極端に広がらない' {
-        $m = Get-Model (New-Doc @(@{ id = 's1'; name = 'svc'; start_time = 1000.1; end_time = 1000.2; metadata = @{ default = @{ ('very_long_metadata_key_' + ('x' * 60)) = 'val' } } }))
+    It '長い詳細属性キーがあっても自己[ms]列(H列)が極端に広がらず、キーは D〜H を結合して折り返し、値の手前で切れない' {
+        $m = Get-Model (New-Doc @(@{ id = 's1'; name = 'svc'; start_time = 1000.1; end_time = 1000.2; metadata = @{ default = @{ ('very_long_metadata_key_' + ('x' * 60)) = 'val'; short_key = 'v2' } } }))
         $models = [System.Collections.Generic.List[object]]::new()
         $models.Add([pscustomobject]@{ SheetBase = 'longkey'; Model = $m })
         $path = Join-Path $outDir 'longkey.xlsx'
         [void](Export-XRayTraceWorkbook -Models $models -OutputPath $path -Buckets 40)
         $ws = (Read-XlsxWorkbook $path).sheets[1]
         Assert-True ($ws.colWidths[8] -le 18.0) ("H col width {0} > 18" -f $ws.colWidths[8])
+        $fullKey = 'metadata.default.very_long_metadata_key_' + ('x' * 60)
+        $kc = @($ws.cells | Where-Object { $_.c -eq 4 -and $_.v -eq $fullKey })
+        Assert-Equal 1 $kc.Count 'the cell holds the whole key'
+        $kr = $kc[0].r
+        Assert-True ($ws.merges -contains ('D{0}:H{0}' -f $kr)) ('key merged over D-H: ' + ($ws.merges -join ' '))
+        Assert-True $kc[0].wrap 'key wraps inside the merged cell'
+        Assert-Equal 'top' $kc[0].va 'top aligned'
+        $span = 0.0
+        foreach ($cc in 4..8) { $span += $ws.colWidths[$cc] }
+        $lines = [math]::Ceiling((Get-XRayTextWidth $fullKey) / ($span - 1.0))
+        Assert-True ($lines -ge 2) ('the key needs {0} lines' -f $lines)
+        Assert-True ($ws.rowHeights[$kr] -ge $lines * 14.4 - 0.01) ('row height {0} pt for {1} lines' -f $ws.rowHeights[$kr], $lines)
+        Assert-Equal 'val' (Get-XlsxCell $ws $kr 9).v 'value starts right after the key columns'
+        Assert-Equal 'top' (Get-XlsxCell $ws $kr 9).va 'value aligned with the first line of the key'
+        # 1 行に入るキーは結合しない
+        $sr = @($ws.cells | Where-Object { $_.c -eq 4 -and $_.v -eq 'metadata.default.short_key' })[0].r
+        Assert-True ($ws.merges -notcontains ('D{0}:H{0}' -f $sr)) 'short key not merged'
+        Assert-Equal 1 @($ws.merges).Count 'only the long key is merged'
     }
-    It '未完了の DB 接続の時間をゼロと表示せず、完了分の合計・最大を示す' {
+    It '未完了の DB 接続の時間をゼロと表示せず、完了分の所要合計・最大所要を示す' {
         $m = Get-Model (New-Doc @(
             @{ id = 'p'; name = 'Driver.connect'; start_time = 1000.1; in_progress = $true },
             @{ id = 'b'; name = 'DataSource.getConnection'; start_time = 1000.4; in_progress = $true },
@@ -1608,7 +1941,7 @@ try {
         Save-XlsxWorkbook -Workbook $wb -Path $path
         $values = @((Read-XlsxWorkbook $path).sheets[0].cells | ForEach-Object { $_.v })
         Assert-True ($values -contains '1 件   所要時間の記録なし') 'missing borrow duration'
-        Assert-True ($values -contains '2 件   合計 100.0 ms   最大 100.0 ms   (時間を集計できたのは 1 件)') 'partial connection durations'
+        Assert-True ($values -contains '2 件   所要合計 100.0 ms   最大所要 100.0 ms   (時間を集計できたのは 1 件)') 'partial connection durations'
     }
     It 'サマリの ms の文字列と内訳の最大は、タイムライン・Index のセル (3 桁に丸めた値) と同じ表示になる' {
         # エポック秒の差で 151.25 ms が 151.2498... になる。'{0:#,##0.0}' -f では 151.2 だが、セル (151.25) を Excel は 151.3 と表示する
@@ -1625,8 +1958,8 @@ try {
         $values = @($sh.cells | ForEach-Object { $_.v })
         Assert-True ($values -contains '151.3 ms') 'summary total'
         Assert-Equal 0 @($values | Where-Object { $_ -is [string] -and $_ -like '*151.2 ms*' }).Count 'no text shown as 151.2'
-        Assert-True ($values -contains '1 件   合計 151.3 ms   最大 151.3 ms   (うち 50ms 以上: 1 件)') 'borrow summary'
-        # 内訳の「最大」もタイムラインの所要と同じ値 (丸め前の 151.2498... ではない)
+        Assert-True ($values -contains '1 件   所要合計 151.3 ms   最大所要 151.3 ms   (うち 50ms 以上: 1 件)') 'borrow summary'
+        # 内訳の「最大所要」もタイムラインの所要と同じ値 (丸め前の 151.2498... ではない)
         $borrowRow = @($sh.cells | Where-Object { $_.v -eq (Get-XRayCategoryDef 'DbBorrow').Description })[0].r
         Assert-Equal 151.25 (Get-XlsxCell $sh $borrowRow 8).v 'breakdown max'
     }

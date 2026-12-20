@@ -694,16 +694,15 @@ $OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -WriteW
     Set-XlsxStyle -Sheet $ws -R1 1 -C1 9 -R2 1 -C2 10 -HAlign 'right' -Indent 1
     Add-XlsxTable -Sheet $ws -Name 'TraceList' -R1 $rng.R1 -C1 $rng.C1 -R2 $rng.R2 -C2 $rng.C2 -ColumnNames ([string[]]$headerRow) -Style 'TableStyleMedium1'
 
-    # 条件付き書式 (ステータス / レスポンスコード)。英語・日本語どちらの表記でも色を付ける
-    $pairs = @(
-        @('Fault', 'Fault'), @('障害', 'Fault'),
-        @('Error', 'Error'), @('エラー', 'Error'),
-        @('Throttle', 'Throttle'), @('Throttled', 'Throttle'), @('スロットル', 'Throttle'), @('スロットリング', 'Throttle'),
-        @('Pending', 'Pending'), @('Partial', 'Pending'), @('保留中', 'Pending'), @('部分的', 'Pending')
-    )
+    # 条件付き書式 (ステータス / レスポンスコード)。状態の定義 (XRayStatusDefs) の表示名と別名 (英語・日本語の表記) に、その状態の塗りを付ける
     $statusRules = [System.Collections.Generic.List[object]]::new()
-    foreach ($p in $pairs) {
-        $statusRules.Add([pscustomobject]@{ Operator = 3; Value = $p[0]; Fill = $T.StatusFill[$p[1]]; FontColor = $T.White; Bold = $true })
+    $statusWords = [System.Collections.Generic.List[string]]::new()
+    foreach ($sd in (Get-XRayStatusDefs)) {
+        foreach ($word in @($sd.Key) + @($sd.Aliases)) {
+            $statusWords.Add($word)
+            if ($null -eq $sd.Rgb) { continue }
+            $statusRules.Add([pscustomobject]@{ Operator = 3; Value = $word; Fill = $T.StatusFill[$sd.Key]; FontColor = $T.White; Bold = $true })
+        }
     }
     Add-XlsxConditionalFormat -Sheet $ws -Areas @([int[]]@(2, 3, $last, 3)) -Rules $statusRules
     Set-XlsxStyle -Sheet $ws -R1 1 -C1 1 -R2 $last -C2 1 -HAlign 'center'
@@ -718,7 +717,9 @@ $OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -WriteW
     $ipW = Get-XRayFitWidth $ipTexts 16 42 3
     $otherW = Get-XRayFitWidth $otherTexts 14 60 3
     $srcW = Get-XRayFitWidth $srcTexts 18 48 3
-    $w = @(6, 38, 12, 22, 12, 10, $urlW, 18, 22, 15, $ipW, $otherW, $srcW)
+    # ステータス列: 出し得る状態の表記 (異常は条件付き書式で太字になる。スロットリング・Throttled・部分的 など) が切れない幅。下で見出しの幅とも比べる
+    $statusW = Get-XRayFitWidth $statusWords 12 30 3 -Bold
+    $w = @(6, 38, $statusW, 22, 12, 10, $urlW, 18, 22, 15, $ipW, $otherW, $srcW)
     if ($withIdNote) { $w += (Get-XRayFitWidth $noteTexts 20 80 3) }
     for ($c = 0; $c -lt $w.Count; $c++) { $w[$c] = [math]::Max([double]$w[$c], (Get-XRayHeaderWidth ([string]$rows[0][$c]))) }
     for ($c = 0; $c -lt $w.Count; $c++) { Set-XlsxColumnWidth -Sheet $ws -Col ($c + 1) -Width ([double]$w[$c]) }

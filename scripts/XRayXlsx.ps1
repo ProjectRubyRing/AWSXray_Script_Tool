@@ -15,6 +15,7 @@ $script:XlsxSerializerReady = $null
 
 $script:XlsxSerializerSource = @'
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -302,6 +303,114 @@ namespace XRayTool {
                 DxfXmls.Add(sb.ToString());
             }
             return id;
+        }
+    }
+
+    // シートに書く行の組み立てのうち、値の数だけ繰り返す処理 (PowerShell 版と同じ結果になる)
+    public static class XRayRowBuilder {
+        sealed class Frame {
+            public string Prefix;
+            public string[] Keys;      // 辞書のキー (昇順)。配列のときは null
+            public object[] Items;     // 配列の要素
+            public IDictionary Dict;
+            public int Pos;
+        }
+
+        static string ToText(object v) {
+            if (v == null) return "";
+            var s = v as string;
+            if (s != null) return s;
+            if (v is bool) return (bool)v ? "true" : "false";
+            var f = v as IFormattable;
+            if (f != null) return f.ToString(null, CultureInfo.InvariantCulture);
+            return v.ToString();
+        }
+
+        static string[] SortedKeys(IDictionary d, IComparer<string> cmp, HashSet<string> skip) {
+            var list = new List<string>(d.Count);
+            foreach (object k in d.Keys) {
+                string s = ToText(k);
+                if (skip == null || !skip.Contains(s)) list.Add(s);
+            }
+            string[] a = list.ToArray();
+            if (a.Length > 1) Array.Sort(a, cmp);
+            return a;
+        }
+
+        // 属性 (http / aws / sql / annotations / metadata など) を「キー.パス, 値」の行にする。
+        // 配列は [i] で展開し、値だけの配列は「, 」でつなぐ (Get-NodeDetailRowsPs と同じ)
+        public static object[] DetailRows(IDictionary doc, HashSet<string> skip, IComparer<string> cmp) {
+            var rows = new List<object>();
+            var frames = new Stack<Frame>();
+            frames.Push(new Frame { Prefix = "", Keys = SortedKeys(doc, cmp, skip), Dict = doc });
+            while (frames.Count > 0) {
+                Frame f = frames.Peek();
+                int n = f.Keys != null ? f.Keys.Length : f.Items.Length;
+                if (f.Pos >= n) { frames.Pop(); continue; }
+                int pos = f.Pos++;
+                string p; object v;
+                if (f.Keys != null) {
+                    p = f.Prefix.Length > 0 ? f.Prefix + "." + f.Keys[pos] : f.Keys[pos];
+                    v = f.Dict[f.Keys[pos]];
+                } else {
+                    p = f.Prefix + "[" + pos.ToString(CultureInfo.InvariantCulture) + "]";
+                    v = f.Items[pos];
+                }
+                var dict = v as IDictionary;
+                if (dict != null) {
+                    if (dict.Count == 0) rows.Add(new object[] { p, "{}" });
+                    else frames.Push(new Frame { Prefix = p, Keys = SortedKeys(dict, cmp, null), Dict = dict });
+                    continue;
+                }
+                if (v is IEnumerable && !(v is string)) {
+                    var items = new List<object>();
+                    bool complex = false;
+                    foreach (object x in (IEnumerable)v) {
+                        items.Add(x);
+                        if (x is IEnumerable && !(x is string)) complex = true;
+                    }
+                    if (items.Count == 0) { rows.Add(new object[] { p, "[]" }); continue; }
+                    if (complex) { frames.Push(new Frame { Prefix = p, Items = items.ToArray() }); continue; }
+                    var texts = new string[items.Count];
+                    for (int j = 0; j < texts.Length; j++) texts[j] = ToText(items[j]);
+                    rows.Add(new object[] { p, string.Join(", ", texts) });
+                    continue;
+                }
+                rows.Add(new object[] { p, ToText(v) });
+            }
+            return rows.ToArray();
+        }
+
+        // Write-XlsxRows の値の振り分け (文字列と数値だけの行)。扱えない値 (数式のリンク・真偽値・制御文字を含む文字列など) が
+        // 1 つでもあれば false を返し、呼び出し側が PowerShell の処理で最初からやり直す
+        public static bool TryFillRows(object[] rows, int headerRows, byte[,] kinds, string[,] strs, double[,] nums, bool[] hasNum, bool[] hasStr, Regex ctrl) {
+            for (int i = 0; i < rows.Length; i++) {
+                var r = rows[i] as object[];
+                if (r == null) return false;
+                bool data = i >= headerRows;
+                for (int j = 0; j < r.Length; j++) {
+                    object v = r[j];
+                    if (v == null) continue;
+                    var s = v as string;
+                    if (s != null) {
+                        if (s.Length > 32000 || ctrl.IsMatch(s)) return false;
+                        kinds[i, j] = 1; strs[i, j] = s;
+                        if (data) hasStr[j] = true;
+                        continue;
+                    }
+                    double d;
+                    if (v is double) d = (double)v;
+                    else if (v is int) d = (int)v;
+                    else if (v is long) d = (long)v;
+                    else if (v is decimal) d = (double)(decimal)v;
+                    else if (v is float) d = (float)v;
+                    else return false;
+                    if (double.IsNaN(d) || double.IsInfinity(d)) continue;
+                    kinds[i, j] = 2; nums[i, j] = d;
+                    if (data) hasNum[j] = true;
+                }
+            }
+            return true;
         }
     }
 
@@ -1204,7 +1313,17 @@ function Write-XlsxRows {
     $disps = [string[,]]::new($rowCount, $maxC)
     $ctrl = $script:XRayCtrlRegex
 
-    for ($i = 0; $i -lt $rowCount; $i++) {
+    # 性能: 文字列と数値だけの表 (タイムライン・詳細属性など) は C# で振り分ける。使えないときは下の PowerShell の処理で行う
+    $filled = $false
+    if ($null -eq $FormulaColumns -and $rowCount -ge 20 -and (Initialize-XlsxSerializer)) {
+        $filled = [XRayTool.XRayRowBuilder]::TryFillRows($list, $HeaderRows, $kinds, $strs, $nums, $hasNum, $hasStr, $ctrl)
+        if (-not $filled) {
+            # 途中まで書いた内容を捨てて最初からやり直す
+            [Array]::Clear($kinds, 0, $kinds.Length); [Array]::Clear($strs, 0, $strs.Length); [Array]::Clear($nums, 0, $nums.Length)
+            [Array]::Clear($hasNum, 0, $maxC); [Array]::Clear($hasStr, 0, $maxC)
+        }
+    }
+    for ($i = 0; $i -lt $rowCount -and -not $filled; $i++) {
         $r = $list[$i]
         $isData = $i -ge $HeaderRows
         $n = $r.Count

@@ -388,22 +388,22 @@ function Invoke-XRayTraceAnalysis {
         $n = $nodes[$i]
         $notes = [System.Collections.Generic.List[string]]::new()
         if ($n.HierarchyNote) { $notes.Add($n.HierarchyNote) }
-        if ($n.SelfIncomplete) { $notes.Add('子の時間範囲が不明なため、自己時間は未集計') }
+        if ($n.SelfIncomplete) { $notes.Add('子の開始・終了時刻が不明なため、自己時間は計算していません') }
         if ($null -ne $outer[$i] -and ($n.Category -eq 'DbQuery' -or $n.Category -eq 'DbBorrow' -or $n.Category -eq 'DbConnect')) {
-            $notes.Add(('外側の{0} (No.{1}) の内側 (件数・合計は外側で 1 回と数える)' -f $byKey[$n.Category].Label, $outer[$i].Row))
+            $notes.Add(('No.{1} の{0}に含まれる処理 (件数と所要合計は No.{1} で 1 回と数えます)' -f $byKey[$n.Category].Label, $outer[$i].Row))
         }
-        if ($null -ne $n.Start -and $null -ne $n.End -and $n.End -lt $n.Start) { $notes.Add('時刻不整合: 終了が開始より前のため、時間を集計しません') }
+        if ($null -ne $n.Start -and $null -ne $n.End -and $n.End -lt $n.Start) { $notes.Add('終了時刻が開始時刻より前のため、時間は集計していません') }
         elseif ($null -ne $n.Start -and $null -eq $n.End) {
-            $notes.Add('終了時刻なし: バーはトレース終端まで薄色で表示')
+            $notes.Add('終了時刻の記録がないため、バーはトレースの終わりまで薄いグレーで表示')
         }
         if ($n.Category -eq 'DbConnect') {
-            $notes.Add('DB 物理接続の作成処理と推定 (スパン名・属性による分類。接続成功や Proxy→DB の物理接続確立を保証しない)')
+            $notes.Add('DB への物理接続の作成と推定 (名前と属性による分類。接続の成否や、RDS Proxy から DB への接続は分かりません)')
             $events.Add($n)
         } elseif ($n.Category -eq 'DbBorrow') {
             if ($connectBelow[$i]) {
-                $notes.Add('借り受け中に初期接続が発生 (スパンからの推定)')
+                $notes.Add('借り受け中に初期接続が発生 (名前と属性からの推定)')
             } elseif (Test-XRaySlowBorrow $n $SlowBorrowMs) {
-                $notes.Add(('借り受けが {0}ms 以上 (推定: 物理接続の新規作成 または プールの空き待ち)' -f $SlowBorrowMs))
+                $notes.Add(('借り受けに {0} ms 以上かかっています (推定: 物理接続の新規作成、またはプールの空き待ち)' -f $SlowBorrowMs))
                 $n.SlowBorrow = $true
             }
             $events.Add($n)

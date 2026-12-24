@@ -600,7 +600,7 @@ foreach ($e in $entries) {
     }
 }
 $summaryRows = [System.Collections.Generic.List[object]]::new()
-$summaryRows.Add(@('メソッド + URL(クエリ除く)', '件数', 'Fault', 'Error', 'Throttle', '平均応答[ms]', '最小[ms]', 'P95[ms]', '最大[ms]', '応答時間有効件数'))
+$summaryRows.Add(@('メソッド + URL(クエリ除く)', '件数', 'Fault', 'Error', 'Throttle', '平均応答[ms]', '最小[ms]', 'P95[ms]', '最大[ms]', '応答時間のある件数'))
 foreach ($k in ($groups.psbase.Keys | Sort-Object { - $groups[$_].Count }, { $_ })) {
     $g = $groups[$k]
     $rt = $g.Times
@@ -651,7 +651,7 @@ $OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -WriteW
     $ws = Add-XlsxWorksheet -Workbook $wb -Name 'トレース一覧'
 
     $rows = [System.Collections.Generic.List[object]]::new()
-    $headerRow = @('No', 'トレースID', 'ステータス', 'タイムスタンプ', '経過(Age)', 'メソッド', 'URL', 'レスポンスコード', 'レスポンスタイム[ms]', 'Duration[ms]', 'クライアントIP', 'その他', 'ソース')
+    $headerRow = @('No', 'トレースID', 'ステータス', 'タイムスタンプ', '経過(Age)', 'メソッド', 'URL', 'レスポンスコード', 'レスポンスタイム[ms]', '所要時間[ms]', 'クライアントIP', 'その他', 'ソース')
     # 省略表記の ID があるときだけ「ID表記」列を末尾に付ける (通常の出力の列構成は変えない)
     $withIdNote = $abbrevCount -gt 0
     if ($withIdNote) { $headerRow += 'ID表記' }

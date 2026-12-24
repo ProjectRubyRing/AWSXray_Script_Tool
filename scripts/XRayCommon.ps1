@@ -255,7 +255,12 @@ function Get-XRayConsoleTraceUrl {
     if ([string]::IsNullOrWhiteSpace($Region) -or [string]::IsNullOrWhiteSpace($TraceId)) { return $null }
     $id = $TraceId.Trim()
     if (-not $script:IdFullRx.IsMatch($id) -or -not $script:RegionRx.IsMatch($Region.Trim())) { return $null }
-    return ('https://{0}.console.aws.amazon.com/cloudwatch/home?region={0}#xray:traces/{1}' -f $Region.Trim(), $id.ToLowerInvariant())
+    $rg = $Region.Trim().ToLowerInvariant()
+    # 中国 (cn-*) と GovCloud (us-gov-*) のコンソールは別のドメイン
+    if ($rg.StartsWith('cn-', [StringComparison]::Ordinal)) { $domain = 'console.amazonaws.cn' }
+    elseif ($rg.StartsWith('us-gov-', [StringComparison]::Ordinal)) { $domain = 'console.amazonaws-us-gov.com' }
+    else { $domain = 'console.aws.amazon.com' }
+    return ('https://{0}.{1}/cloudwatch/home?region={0}#xray:traces/{2}' -f $rg, $domain, $id.ToLowerInvariant())
 }
 
 function Get-XRaySheetBaseName {
@@ -548,6 +553,9 @@ function Get-TraceObjects {
     return , $result
 }
 
+# AWS SDK の呼び出し先を表す属性。先に見つかったものを使う
+$script:XRayAwsTargetKeys = [string[]]@('table_name', 'table_names', 'queue_url', 'bucket_name', 'function_name', 'topic_arn', 'stream_name', 'state_machine_arn')
+
 function New-XRayNode {
     # Doc とその subsegments (入れ子) を親子関係つきのノードにして Nodes に追加する。戻り値: Doc のノード。
     # 性能: ノードごとの再帰呼び出し (PowerShell の関数呼び出しは重い) をせず、スタックで深さ優先にたどる。
@@ -599,25 +607,27 @@ function New-XRayNode {
 
         $aws = $src['aws']; if ($aws -isnot $IDict) { $aws = $null }
         $sql = $src['sql']; if ($sql -isnot $IDict) { $sql = $null }
+        # AWS の呼び出し先 (テーブル・キュー・バケットなど)。トレースマップの円の名前にも使う (Get-XRayMapResourceName)
+        $awsTarget = ''
+        if ($null -ne $aws) {
+            foreach ($tk in $script:XRayAwsTargetKeys) {
+                $tv = $aws[$tk]
+                if (-not $tv) { continue }
+                # BatchGetItem などは表の名前の配列 (table_names)
+                if ($tv -is [System.Collections.IEnumerable] -and $tv -isnot [string]) { $tv = @($tv | Where-Object { $_ -is [string] -and $_ }) -join ', ' }
+                if ($tv) { $awsTarget = [string]$tv; break }
+            }
+        }
         $resource = $null; if ($null -ne $req) { $resource = $req['url'] }
         if (-not $resource -and $null -ne $aws) {
             $op = $aws['operation']
             if ($op) {
-                $target = $aws['table_name']
-                if (-not $target) { $target = $aws['queue_url'] }
-                if (-not $target) {
-                    $bucket = $aws['bucket_name']
-                    if ($bucket) {
-                        $objKey = $aws['key']
-                        $target = if ($objKey) { "$bucket/$objKey" } else { [string]$bucket }
-                    }
-                }
-                if (-not $target) { $target = $aws['function_name'] }
-                if (-not $target) { $target = $aws['topic_arn'] }
-                if (-not $target) { $target = $aws['stream_name'] }
-                if (-not $target) { $target = $aws['state_machine_arn'] }
                 $resource = [string]$op
-                if ($target) { $resource = "$op ($target)" }
+                if ($awsTarget) {
+                    $shown = $awsTarget
+                    if ($tk -eq 'bucket_name' -and $aws['key']) { $shown = '{0}/{1}' -f $awsTarget, $aws['key'] }
+                    $resource = "$op ($shown)"
+                }
             }
         }
         if (-not $resource -and $null -ne $sql) { $resource = $sql['sanitized_query'] }
@@ -650,11 +660,22 @@ function New-XRayNode {
         $hierarchyNote = ''
         if ($null -ne $par) {
             if ($parentId -and $parentId -ne $par.Id) {
-                $hierarchyNote = "埋め込み先と parent_id が不一致 (入力値: $parentId)。埋め込み先を親として表示"
+                $hierarchyNote = "parent_id ($parentId) が実際に含まれているセグメントと違うため、含まれている側を親として表示"
             }
             $parentId = $par.Id
         }
         $method = ''; if ($null -ne $req) { $method = [string]$req['method'] }
+        # 性能: 時刻は大半が小数 (decimal) なので、ConvertTo-Double と同じ式をここで計算する (ノードごとに 2 回の関数呼び出しを省く)
+        $startSec = $src['start_time']
+        if ($startSec -is [decimal]) {
+            $whole = [decimal]::Truncate($startSec)
+            if ($whole -ne $startSec -and [math]::Abs($whole) -lt $script:DecimalTwo53) { $startSec = [double]$whole + [double]($startSec - $whole) } else { $startSec = [double]$startSec }
+        } elseif ($null -ne $startSec) { $startSec = ConvertTo-Double $startSec }
+        $endSec = $src['end_time']
+        if ($endSec -is [decimal]) {
+            $whole = [decimal]::Truncate($endSec)
+            if ($whole -ne $endSec -and [math]::Abs($whole) -lt $script:DecimalTwo53) { $endSec = [double]$whole + [double]($endSec - $whole) } else { $endSec = [double]$endSec }
+        } elseif ($null -ne $endSec) { $endSec = ConvertTo-Double $endSec }
 
         $node = [pscustomobject]@{
             Id            = $id
@@ -662,13 +683,14 @@ function New-XRayNode {
             Name          = [string]$src['name']
             Kind          = $srcKind
             Origin        = [string]$origin
-            Start         = ConvertTo-Double $src['start_time']
-            End           = ConvertTo-Double $src['end_time']
+            Start         = $startSec
+            End           = $endSec
             InProgress    = $inProgress
             Status        = $status
             Method        = $method
             HttpStatus    = $httpStatus
             Resource      = [string]$resource
+            AwsTarget     = $awsTarget
             Doc           = $src
             Children      = ([System.Collections.Generic.List[object]]::new())
             Parent        = $par
@@ -810,7 +832,7 @@ function New-XRayTraceModel {
     foreach ($n in $nodes) {
         if ($null -eq $n.Parent) { $component[$n.Order] = $n.Order }
         else { $component[$n.Order] = $component[$n.Parent.Order] }
-        $docTraceId = [string](Get-Val $n.Doc 'trace_id')
+        $docTraceId = [string]$n.Doc['trace_id']
         if ($docTraceId) {
             if ($traceId -and $traceId -ne $docTraceId) { throw 'トレース ID とセグメントの trace_id が一致しません。' }
             $traceId = $docTraceId
@@ -836,9 +858,9 @@ function New-XRayTraceModel {
                 $p.Children.Add($t)
                 continue
             }
-            $t.HierarchyNote = '循環を回避するため parent_id とのリンクを切断'
+            $t.HierarchyNote = 'parent_id が循環しているため、親とのつながりを外して表示'
         } elseif ($t.ParentId) {
-            $t.HierarchyNote = '親セグメントが入力に存在しないためルートとして表示'
+            $t.HierarchyNote = '親セグメントが Raw data に無いため、最上位に表示'
         }
         $roots.Add($t)
     }
@@ -903,6 +925,17 @@ function Get-XRaySortedKeys {
 $script:XRayDetailSkipKeys = [System.Collections.Generic.HashSet[string]]::new([string[]]@('id', 'parent_id', 'name', 'start_time', 'end_time', 'subsegments', 'trace_id', 'type'), [StringComparer]::OrdinalIgnoreCase)
 
 function Get-NodeDetailRows {
+    # ノードの属性を「キー.パス, 値」の行に展開する。C# を使える環境では XRayTool.XRayRowBuilder、使えなければ同じ処理の PowerShell 版で行う
+    # (属性の多いトレースで最も時間のかかる処理。両方の結果が同じことをテストで確かめる)
+    param($Node)
+    if (Initialize-XlsxSerializer) {
+        return [XRayTool.XRayRowBuilder]::DetailRows($Node.Doc, $script:XRayDetailSkipKeys, $script:XRayKeyComparer)
+    }
+    # (括弧で囲むと、1 行だけのときに行の中身がばらばらになって返るので、そのまま流す)
+    Get-NodeDetailRowsPs $Node
+}
+
+function Get-NodeDetailRowsPs {
     # ノードの属性 (http / aws / sql / annotations / metadata など) を「キー.パス, 値」の行に展開する。
     # 辞書のキーは昇順 (Get-XRaySortedKeys と同じ順。出力を決定的にする)、配列は [i] で展開し、値だけの配列は「, 」でつなぐ。
     # 性能: 入れ子ごとの再帰呼び出しと値ごとの ConvertTo-ScalarText 呼び出し (属性の多いトレースで数秒かかっていた) をせず、

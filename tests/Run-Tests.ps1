@@ -428,8 +428,8 @@ It 'parent_id が循環参照していてもクラッシュせず全ノードを
 It '復元した階層と表示上の親IDが一致し、孤立・循環を注記する' {
     $m = Get-Model '{"Segments":[{"Document":{"id":"r","subsegments":[{"id":"embedded","parent_id":"wrong"}]}},{"Document":{"id":"orphan","parent_id":"missing"}},{"Document":{"id":"cycle","parent_id":"cycle"}}]}'
     Assert-Equal 'r' (Get-Node $m 'embedded').ParentId
-    Assert-True ((Get-Node $m 'embedded').Note -like '*不一致*') 'mismatch'
-    Assert-True ((Get-Node $m 'orphan').Note -like '*存在しない*') 'orphan'
+    Assert-True ((Get-Node $m 'embedded').Note -like '*実際に含まれているセグメントと違う*') 'mismatch'
+    Assert-True ((Get-Node $m 'orphan').Note -like '*Raw data に無い*') 'orphan'
     Assert-True ((Get-Node $m 'cycle').Note -like '*循環*') 'cycle'
 }
 It '独立ドキュメントの長い親子関係は途中の埋め込みノードを含めて循環を切る' {
@@ -452,7 +452,7 @@ It '未完了の子が重なる場合は親の自己時間を欠測にする' {
     Assert-True ($null -eq (Get-Node $m 'a').SelfMs) 'parent self unknown'
     Assert-Equal 200.0 (Get-Node $m 'measured').SelfMs
     Assert-Equal 2 $m.Analysis.SelfMissing
-    Assert-True ((Get-Node $m 'a').Note -like '*自己時間は未集計*') 'visible note'
+    Assert-True ((Get-Node $m 'a').Note -like '*自己時間は計算していません*') 'visible note'
     $other = Get-Model '{"id":"a","start_time":1,"end_time":2,"subsegments":[{"id":"pending","start_time":3,"in_progress":true}]}'
     Assert-Equal 1000.0 (Get-Node $other 'a').SelfMs
 }
@@ -565,6 +565,8 @@ It '詳細ブックのコンソールリンクは完全なトレース ID のと
         Assert-Equal 'https://ap-northeast-1.console.aws.amazon.com/cloudwatch/home?region=ap-northeast-1#xray:traces/1-675714fb-3a1b2c3d4e5f60718293a4b5' $console[0].address 'console url'
         Assert-Equal $null (Get-XRayConsoleTraceUrl 'ap-northeast-1' '1-pending') 'invalid id has no url'
         Assert-Equal $null (Get-XRayConsoleTraceUrl 'bad/path' $m.TraceId) 'invalid region has no url'
+        Assert-Equal ('https://cn-north-1.console.amazonaws.cn/cloudwatch/home?region=cn-north-1#xray:traces/' + $m.TraceId) (Get-XRayConsoleTraceUrl 'cn-north-1' $m.TraceId) 'China partition'
+        Assert-Equal ('https://us-gov-west-1.console.amazonaws-us-gov.com/cloudwatch/home?region=us-gov-west-1#xray:traces/' + $m.TraceId) (Get-XRayConsoleTraceUrl 'US-Gov-West-1' $m.TraceId) 'GovCloud partition'
     } finally { Remove-Item -LiteralPath $linkDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 It 'DB の子でも明示的 HTTP 呼び出しは Remote として扱う' {
@@ -583,7 +585,7 @@ It '入れ子でも SQL が異なる場合は別の操作として数える' {
     $m = Get-Model '{"id":"r","start_time":0,"end_time":1,"subsegments":[{"id":"outer","start_time":0.1,"end_time":0.9,"sql":{"sanitized_query":"SELECT 1"},"subsegments":[{"id":"same","start_time":0.2,"end_time":0.3,"sql":{"sanitized_query":"SELECT 1"}},{"id":"other","start_time":0.4,"end_time":0.5,"sql":{"sanitized_query":"UPDATE t SET v = 1"}}]}]}'
     Assert-Equal 2 $m.Analysis.Stats.DbQuery.Events
     Assert-Equal 900.0 $m.Analysis.Stats.DbQuery.DurationMs
-    Assert-True ((Get-Node $m 'same').Note -like '*外側*') 'same SQL wrapper'
+    Assert-True ((Get-Node $m 'same').Note -like '*に含まれる処理*') 'same SQL wrapper'
     Assert-True ((Get-Node $m 'other').Note -notlike '*外側*') 'different SQL not suppressed'
 }
 It '入れ子の内側にある呼び出し元の推論セグメントは、注記に一番外側のノードを示す' {
@@ -591,8 +593,8 @@ It '入れ子の内側にある呼び出し元の推論セグメントは、注�
     $m = Get-Model '{"Segments":[{"Document":{"id":"app","start_time":0,"end_time":1,"subsegments":[{"id":"A","name":"db","namespace":"remote","start_time":0.1,"end_time":0.9,"sql":{"sanitized_query":"SELECT 1"},"subsegments":[{"id":"B","name":"db","namespace":"remote","start_time":0.2,"end_time":0.8,"sql":{"sanitized_query":"SELECT 1"}}]}]}},{"Document":{"id":"C","parent_id":"B","inferred":true,"name":"db","start_time":0.2,"end_time":0.8}}]}'
     Assert-Equal 1 $m.Analysis.Stats.DbQuery.Events 'one operation'
     $a = (Get-Node $m 'A').Row
-    Assert-True ((Get-Node $m 'B').Note -like ('*(No.{0})*' -f $a)) ('nested note: ' + (Get-Node $m 'B').Note)
-    Assert-True ((Get-Node $m 'C').Note -like ('*(No.{0})*' -f $a)) ('inferred note: ' + (Get-Node $m 'C').Note)
+    Assert-True ((Get-Node $m 'B').Note -like ('No.{0} の*に含まれる処理*' -f $a)) ('nested note: ' + (Get-Node $m 'B').Note)
+    Assert-True ((Get-Node $m 'C').Note -like ('No.{0} の*に含まれる処理*' -f $a)) ('inferred note: ' + (Get-Node $m 'C').Note)
 }
 It 'Apache Commons DBCP の借り受けと Lambda サービスの初期化を識別する' {
     $m = Get-Model '{"id":"s","origin":"AWS::Lambda","start_time":1,"subsegments":[{"id":"init","name":"Initialization"},{"id":"pool","name":"org.apache.commons.dbcp2.BasicDataSource.getConnection"}]}'
@@ -706,7 +708,7 @@ It '入れ子の getConnection / connect (ラッパー DataSource → Hikari、c
     Assert-Equal 1 $m2.Analysis.SlowBorrows 'nested slow borrow counted once'
     Assert-Equal 1 $m2.Analysis.Stats['DbBorrow'].Events 'nested borrow events'
     Assert-True ((Get-Node $m 'h').Note -like '*No.2*') ("inner note: " + (Get-Node $m 'h').Note)
-    Assert-True (-not ((Get-Node $m 'w').Note -like '*内側*')) 'outer has no nested note'
+    Assert-True (-not ((Get-Node $m 'w').Note -like '*に含まれる処理*')) 'outer has no nested note'
 }
 It 'HTTP 呼び出し内の connect は DB初期接続にしない' {
     $m = Get-Model ([IO.File]::ReadAllText((Join-Root 'samples\sample_trace_fault.json')))
@@ -864,7 +866,7 @@ It 'Java + DB の合成サンプル: サービス・DB・SQS をノードにし�
     Assert-Equal 'Database::SQL' $db.Type 'SQL inferred type'
     Assert-Equal 'Inferred' $db.Kind 'inferred kind'
     Assert-Equal 4 $db.Count 'four queries merged into one node'
-    Assert-Equal 'AWS::SQS::Queue' (Get-MapNode $g 'SQS')[0].Type 'SQS type'
+    Assert-Equal 'AWS::SQS::Queue' (Get-MapNode $g 'order-events')[0].Type 'SQS: named after the queue'
     $inv = @(Get-MapNode $g 'inventory-service')
     Assert-Equal 1 $inv.Count 'downstream segment is a node, not an inferred remote node'
     Assert-Equal 'AWS::ECS::Container' $inv[0].Type 'downstream type'
@@ -891,7 +893,7 @@ It '障害サンプル: API Gateway → Lambda → 関数 → DynamoDB / payment
     $fns = Get-MapNode $g 'orders-fn'
     Assert-Equal 2 $fns.Count 'Lambda service and function are separate nodes (name + type)'
     Assert-Equal 'AWS::Lambda,AWS::Lambda::Function' (@($fns | ForEach-Object { $_.Type }) -join ',') 'lambda types'
-    $dyn = (Get-MapNode $g 'DynamoDB')[0]
+    $dyn = (Get-MapNode $g 'Orders')[0]   # DynamoDB はテーブル名で表示
     Assert-Equal 'AWS::DynamoDB::Table' $dyn.Type 'dynamodb type'
     Assert-Equal 'OK' $dyn.Status 'dynamodb ok'
     $pay = (Get-MapNode $g 'payment-api')[0]
@@ -904,7 +906,7 @@ It '障害サンプル: API Gateway → Lambda → 関数 → DynamoDB / payment
     Assert-Equal 'Large' $layout.Style 'few nodes per layer: large circles'
     $lg = $layout.Graph
     Assert-Equal '0,1,2,3,4,4' (@($lg.Nodes | Sort-Object Layer, Position | ForEach-Object { $_.Layer }) -join ',') 'left to right layers'
-    $dynY = (Get-MapNode $lg 'DynamoDB')[0].Y; $payY = (Get-MapNode $lg 'payment-api')[0].Y
+    $dynY = (Get-MapNode $lg 'Orders')[0].Y; $payY = (Get-MapNode $lg 'payment-api')[0].Y
     Assert-True ($dynY -ne $payY) 'siblings stacked vertically'
     Assert-MapLayoutClean $layout 'fault sample'
     Assert-Equal '880 ms' (@($layout.EdgeLabels | ForEach-Object { $_.Text }) -join ' | ') 'calling-side time of the Lambda invocation'
@@ -1017,9 +1019,9 @@ It '2 層以上をまたぐ呼び出しは間の層に通過点を置いて、�
     $m = Get-Model (@{ Id = $id; Segments = $segs } | ConvertTo-Json -Depth 30)
     $layout = Get-XRayTraceMapLayout (New-XRayTraceMapGraph $m)
     Assert-Equal 'Large' $layout.Style 'one node per layer'
-    $s3 = @($layout.Graph.Nodes | Where-Object { $_.Name -eq 'S3' })[0]
+    $s3 = @($layout.Graph.Nodes | Where-Object { $_.Type -eq 'AWS::S3::Bucket' })[0]
     Assert-Equal 8 $s3.Layer 'S3 right of service-G'
-    Assert-Equal 4 @($layout.Paths | Where-Object { $_.To.Name -eq 'S3' }).Count 'four callers of S3'
+    Assert-Equal 4 @($layout.Paths | Where-Object { $_.To.Name -eq 'b' }).Count 'four callers of S3'
     $ys = @($layout.Graph.Nodes | Where-Object { $_.Name -like 'service-*' } | ForEach-Object { [math]::Round($_.Y, 1) } | Sort-Object -Unique)
     Assert-Equal 1 $ys.Count ('the call chain stays on one straight line: ' + ($ys -join ', '))
     Assert-MapLayoutClean $layout 'deep chain'
@@ -1035,11 +1037,72 @@ It '推論セグメントのある呼び出しとない呼び出しの同じ呼�
     $inferred = @{ id = 'f000000000000021'; name = 'DynamoDB'; origin = 'AWS::DynamoDB::Table'; inferred = $true; parent_id = 'f000000000000011'; trace_id = $id; start_time = 1000.1; end_time = 1000.15 }
     $m = Get-Model (@{ Id = $id; Segments = @(@{ Id = $doc.id; Document = $doc }, @{ Id = $inferred.id; Document = $inferred }) } | ConvertTo-Json -Depth 30)
     $g = New-XRayTraceMapGraph $m
-    $dyn = @(Get-MapNode $g 'DynamoDB')
+    $dyn = @(Get-MapNode $g 'T')
     Assert-Equal 1 $dyn.Count 'one DynamoDB node'
     Assert-Equal 2 $dyn[0].Count 'both calls counted'
     Assert-Equal 'Inferred' $dyn[0].Kind 'inferred node'
-    Assert-Equal 2 (Get-MapEdge $g 'svc' 'DynamoDB')[0].Count 'one edge with both calls'
+    Assert-Equal 2 (Get-MapEdge $g 'svc' 'T')[0].Count 'one edge with both calls'
+}
+It 'AWS の呼び出し先はテーブル・キュー・バケットなどの名前ごとに円を分け、名前を省略せずに書く' {
+    $id = '1-00000000-0000000000000000000000f2'
+    $longTable = 'prod-ecommerce-customer-order-history-summary-table-v2'
+    $calls = @(
+        @{ name = 'DynamoDB'; aws = @{ operation = 'GetItem'; table_name = 'Orders' } }
+        @{ name = 'AmazonDynamoDBv2'; aws = @{ operation = 'PutItem'; table_name = 'Orders' } }
+        @{ name = 'DynamoDB'; aws = @{ operation = 'Query'; table_name = $longTable } }
+        @{ name = 'DynamoDB'; aws = @{ operation = 'BatchGetItem'; table_names = @('Items', 'Stock') } }
+        @{ name = 'DynamoDB'; aws = @{ operation = 'ListTables' } }
+        @{ name = 'AmazonSQS'; aws = @{ operation = 'SendMessage'; queue_url = 'https://sqs.ap-northeast-1.amazonaws.com/123456789012/order-events.fifo' } }
+        @{ name = 'SNS'; aws = @{ operation = 'Publish'; topic_arn = 'arn:aws:sns:ap-northeast-1:123456789012:notice' } }
+        @{ name = 'Amazon S3'; aws = @{ operation = 'PutObject'; bucket_name = 'invoices'; key = 'a/b.pdf' } }
+        @{ name = 'Lambda'; aws = @{ operation = 'Invoke'; function_name = 'arn:aws:lambda:ap-northeast-1:123456789012:function:mailer:live' } }
+    )
+    $subs = @(); $k = 0
+    foreach ($c in $calls) { $c.id = ('a{0:x15}' -f $k); $c.namespace = 'aws'; $c.start_time = 1000.0 + $k * 0.05; $c.end_time = 1000.02 + $k * 0.05; $subs += $c; $k++ }
+    $doc = @{ id = 'f000000000000001'; name = 'svc'; origin = 'AWS::ECS::Container'; trace_id = $id; start_time = 1000.0; end_time = 1001.0; subsegments = $subs }
+    $m = Get-Model (@{ Id = $id; Segments = @(@{ Id = $doc.id; Document = $doc }) } | ConvertTo-Json -Depth 30)
+    $g = New-XRayTraceMapGraph $m
+    $got = @($g.Nodes | Where-Object { $_.Kind -eq 'Inferred' } | ForEach-Object { '{0}={1}x{2}' -f $_.Name, $_.Type, $_.Count }) -join ' | '
+    Assert-Equal ('Orders=AWS::DynamoDB::Tablex2 | ' + $longTable + '=AWS::DynamoDB::Tablex1 | Items, Stock=AWS::DynamoDB::Tablex1 | DynamoDB=AWS::DynamoDB::Tablex1 | order-events.fifo=AWS::SQS::Queuex1 | notice=AWS::SNS::Topicx1 | invoices=AWS::S3::Bucketx1 | mailer=AWS::Lambdax1') $got 'one circle per resource'
+    Assert-Equal 'BatchGetItem (Items, Stock)' (Get-Node $m 'a000000000000003').Resource 'table_names in the timeline'
+    Assert-Equal 'PutObject (invoices/a/b.pdf)' (Get-Node $m 'a000000000000007').Resource 'bucket and key in the timeline'
+    $layout = Get-XRayTraceMapLayout $g
+    Assert-MapLayoutClean $layout 'resources'
+    foreach ($vs in $layout.Nodes) {
+        if ($vs.Node.Kind -eq 'Client') { continue }
+        $all = (@($vs.Lines | ForEach-Object { (@($_) | ForEach-Object { $_.Text }) -join '' }) -join '')
+        Assert-True ($all.Replace(' ', '').StartsWith($vs.Node.Name.Replace(' ', ''), [StringComparison]::Ordinal)) ('full name on the map: ' + $vs.Node.Name)
+        Assert-True (-not $all.Contains([string][char]0x2026)) 'no ellipsis'
+    }
+}
+It '呼び出しの内側のサブセグメントに下流のセグメントがつながるとき、同じ呼び出しを推論ノードとしても描かない' {
+    $id = '1-00000000-0000000000000000000000f3'
+    $doc = @{ id = 'f000000000000001'; name = 'front'; origin = 'AWS::ECS::Container'; trace_id = $id; start_time = 1000.0; end_time = 1001.0; subsegments = @(
+        @{ id = 'f000000000000011'; name = 'Lambda'; namespace = 'aws'; start_time = 1000.1; end_time = 1000.8; aws = @{ operation = 'Invoke'; function_name = 'orders-fn' }; subsegments = @(
+            @{ id = 'f000000000000012'; name = 'attempt'; start_time = 1000.11; end_time = 1000.79 },
+            @{ id = 'f000000000000013'; name = 'SQS'; namespace = 'aws'; start_time = 1000.79; end_time = 1000.795; aws = @{ operation = 'SendMessage'; queue_url = 'https://sqs.example/1/audit' } }
+        ) }
+    ) }
+    $fn = @{ id = 'f000000000000021'; name = 'orders-fn'; origin = 'AWS::Lambda'; parent_id = 'f000000000000012'; trace_id = $id; start_time = 1000.2; end_time = 1000.7 }
+    $m = Get-Model (@{ Id = $id; Segments = @(@{ Id = $doc.id; Document = $doc }, @{ Id = $fn.id; Document = $fn }) } | ConvertTo-Json -Depth 30)
+    $g = New-XRayTraceMapGraph $m
+    Assert-Equal 'Client,front,orders-fn,audit' (@($g.Nodes | ForEach-Object { $_.Name }) -join ',') 'one circle for the call; the call inside it stays'
+    Assert-Equal 1 (Get-MapEdge $g 'front' 'orders-fn')[0].Count 'one call'
+}
+It '名前の折り返し: 区切り・日本語の語の切れ目で改行し、長い名前は枠を広げて行数を抑え、末尾に 1 文字だけ残さない' {
+    $jp = '受注管理フロントエンドサービス（本番環境・東京リージョン）'
+    Assert-Equal '受注管理フロントエンドサービス|（本番環境・東京リージョン）' ((Split-XRayMapName $jp 8.5 150 230 3) -join '|') 'break before the bracket'
+    Assert-Equal '在庫引当バッチ|連携サービス' ((Split-XRayMapName '在庫引当バッチ連携サービス' 8.5 150 230 3) -join '|') 'break between words'
+    $db = Split-XRayMapName 'inventorydb@inventory-prod-cluster.cluster-cabcdefghijk.ap-northeast-1.rds.amazonaws.com' 8.5 150 230 3
+    Assert-Equal 3 $db.Count ('RDS endpoint in 3 lines: ' + ($db -join '|'))
+    Assert-Equal 'NoSeparatorVeryLong|CamelCaseTableName|WithManyCharacters' ((Split-XRayMapName 'NoSeparatorVeryLongCamelCaseTableNameWithManyCharacters' 8.5 150 230 3) -join '|') 'camel case'
+    foreach ($text in @($jp, ('T' * 255), ('あ' * 60 + 'ー' + 'い' * 30), 'a', '')) {
+        foreach ($w in @(60, 150, 230)) {
+            $parts = Split-XRayMapText $text 8.5 $w -Bold -Balance
+            Assert-Equal $text ($parts -join '') 'all characters retained'
+            foreach ($part in $parts) { Assert-True ((Get-XRayMapTextBoxWidth (Measure-XRayMapText $part 8.5 -Bold)) -le $w + 0.01) ("fits {0} px: {1}" -f $w, $part) }
+        }
+    }
 }
 It '図の文字幅の見積もりと折り返し: Meiryo UI の字幅表は ASCII 95 文字分あり、省略してもサロゲート ペアを分けない' {
     Assert-Equal 95 $script:XRayMapGlyphW.Count 'regular width table'
@@ -1143,7 +1206,7 @@ It '凡例: 状態 (処理中は破線)・灰色の円を書き、文字枠は�
     $all = (@($texts | ForEach-Object { $_.Lines -join '' })) -join '|'
     foreach ($sd in (Get-XRayStatusDefs)) { Assert-True ($all.Contains($sd.Legend)) ('status in the legend: ' + $sd.Legend) }
     Assert-True ($all -like '*処理中 (破線)*') 'pending'
-    Assert-True ($all -like '*記録のない呼び出し先*') 'inferred node'
+    Assert-True ($all -like '*呼び出し先側の記録なし*') 'inferred node'
     Assert-True ($all -notlike '*他 N ノード*') 'no collapsed nodes in legend'
     $ring = @{}
     foreach ($it in @($spec.Items | Where-Object { $_.Kind -eq 'Ring' })) { $ring[$it.Name] = $it }
@@ -1293,6 +1356,44 @@ It '詳細属性はキー昇順に展開され、SingleLine 指定で改行が�
     Assert-Equal 'annotations.a' $rows[0][0] 'sorted first key'
     Assert-Equal 'annotations.z' $rows[1][0] 'sorted second key'
     Assert-Equal 'SELECT 1 FROM t' (ConvertTo-CellText "SELECT 1`r`nFROM`tt" -SingleLine) 'single line'
+}
+It '詳細属性と表の値の振り分けは、C# 版と PowerShell 版で同じ結果になる' {
+    if (-not (Initialize-XlsxSerializer)) { throw 'C# を使えない環境では確かめられません' }
+    $json = '{"id":"a","name":"n","start_time":1,"end_time":2,"in_progress":false,"error":true,"http":{"response":{"status":404,"content_length":12345678901}},' +
+        '"annotations":{"b":1.50,"A":true,"a_b":null,"Keys":"k","Count":0,"空":""},"metadata":{"default":{"empty":{},"none":[],"nums":[1,2.5,null,true,"x"],"deep":[{"z":1,"a":[[1,2],[]]},"s",{"q":{}}]}},' +
+        '"cause":{"exceptions":[{"id":"e1","message":"m\n2","stack":[{"label":"f","line":3}]}]}}'
+    $docs = @($json, '{"id":"a","name":"n","start_time":1,"end_time":2,"user":"only-one"}', '{"id":"a","name":"n","start_time":1,"end_time":2}')
+    foreach ($j in $docs) {
+        $node = Get-Node (Get-Model $j) 'a'
+        $cs = @(Get-NodeDetailRows $node); $ps = @(Get-NodeDetailRowsPs $node)
+        Assert-Equal $ps.Count $cs.Count 'row count'
+        for ($i = 0; $i -lt $ps.Count; $i++) { Assert-Equal ('{0}={1}' -f $ps[$i][0], $ps[$i][1]) ('{0}={1}' -f $cs[$i][0], $cs[$i][1]) ('row {0}' -f $i) }
+        # C# を使えない環境 (この変数が $false) でも同じ形で返す
+        $ready = $script:XlsxSerializerReady
+        try { $script:XlsxSerializerReady = $false; $fallback = @(Get-NodeDetailRows $node) } finally { $script:XlsxSerializerReady = $ready }
+        Assert-Equal (@($ps | ForEach-Object { $_ -join '=' }) -join '|') (@($fallback | ForEach-Object { $_ -join '=' }) -join '|') 'fallback rows'
+    }
+    # 表: 文字列と数値だけの行 (C#) と、C# で扱えない値が混ざって PowerShell の処理へ戻る行
+    $plain = [System.Collections.Generic.List[object]]::new(); $mixed = [System.Collections.Generic.List[object]]::new()
+    $plain.Add([object[]]@('No', '値', '備考')); $mixed.Add([object[]]@('No', '値', '備考'))
+    for ($i = 1; $i -le 30; $i++) {
+        $num = [object][double]($i / 4); if ($i % 3 -eq 0) { $num = [decimal]($i / 8) } elseif ($i % 5 -eq 0) { $num = $null } elseif ($i -eq 7) { $num = [double]::NaN }
+        $plain.Add([object[]]@($i, $num, ('t{0}' -f $i)))
+        $mark = 't' + $i; if ($i -eq 30) { $mark = $true } elseif ($i -eq 29) { $mark = "a$([char]1)b" }
+        $mixed.Add([object[]]@($i, $num, $mark))
+    }
+    foreach ($rows in @(@{ List = $plain }, @{ List = $mixed })) {
+        $blocks = foreach ($useCs in $true, $false) {
+            $wb = New-XlsxWorkbook -DefaultFontName 'Meiryo UI' -DefaultFontSize 10; $ws = Add-XlsxWorksheet $wb 'a'
+            $ready = $script:XlsxSerializerReady
+            try { $script:XlsxSerializerReady = $useCs; [void](Write-XlsxRows -Sheet $ws -Row 1 -Col 1 -Rows $rows.List -AsText -HeaderRows 1) } finally { $script:XlsxSerializerReady = $ready }
+            $b = $ws.RowBlocks[0]
+            $sb = New-Object System.Text.StringBuilder
+            for ($i = 0; $i -lt $b.RowCount; $i++) { for ($j = 0; $j -lt $b.ColCount; $j++) { [void]$sb.Append(('{0}/{1}/{2};' -f $b.Kinds[$i, $j], $b.Strs[$i, $j], $b.Nums[$i, $j])) } }
+            $sb.ToString()
+        }
+        Assert-Equal $blocks[1] $blocks[0] 'same cells'
+    }
 }
 It 'ミリ秒の 3 つの表記 (セルの値・文章・図の概数) を 151.25 ms で確かめる' {
     # セル: 3 桁に丸めた値を書き込み、表示形式 #,##0.0 で 151.3 と見せる
@@ -1511,7 +1612,7 @@ try {
         $idx = (Read-XlsxWorkbook $path).sheets[0]
         $heads = @($idx.cells | Where-Object { $_.r -eq 5 -and $null -ne $_.v } | Sort-Object c | ForEach-Object { [string]$_.v })
         $expected = @('No', 'シート', 'トレースID', '開始時刻 (ローカル)', '所要[ms]', '状態') + @(@(Get-XRayCategoryDefs) | ForEach-Object { $_.IndexTitle }) +
-            @('DB初期接続[件]', 'Seg', 'Sub', 'Fault', 'Error', 'Throttle', '処理中', 'ルート URL', 'ソースファイル')
+            @('DB初期接続[件]', 'セグメント', 'サブセグメント', 'Fault', 'Error', 'Throttle', '処理中', '入口の URL', 'ソースファイル')
         Assert-Equal ($expected -join '|') ($heads -join '|') 'Index columns'
         $col = @{}
         for ($c = 0; $c -lt $heads.Count; $c++) { $col[$heads[$c]] = $c + 1 }
@@ -1532,7 +1633,7 @@ try {
         Assert-Equal 1.0 (Get-XlsxCell $idx 8 $col['Throttle']).v 'throttled node'
         Assert-Equal 1.0 (Get-XlsxCell $idx 9 $col['処理中']).v 'pending-only trace'
         $note = [string](Get-XlsxCell $idx 3 1).v
-        Assert-True ($note.Contains('所要[ms] は経過時間。分類の [ms] は自己時間の合計。空欄はその分類のノードはあるが自己時間を算出できない。DB初期接続[件] は件数。')) ('note: ' + $note)
+        Assert-True ($note.Contains('所要[ms] = トレースの経過時間、分類の [ms] = 自己時間の合計 (空欄は、時刻の記録が足りず計算できないもの)、DB初期接続[件] = 件数')) ('note: ' + $note)
         # 書式: 自己時間は #,##0.0、紫の強調は件数の列、見出しは切れない幅
         Assert-Equal '#,##0.0_)' (Get-XlsxCell $idx 7 $col['DB初期接続[ms]']).nf 'self time format'
         $connectRef = Get-XRayAddress 6 $col['DB初期接続[件]'] 9 $col['DB初期接続[件]']
@@ -1702,7 +1803,7 @@ try {
         foreach ($cc in 1, 2, 3, 20) { Assert-Equal $canvas (Get-XlsxCell $sh ($titleRow + 1) $cc).fill ('map canvas fill in column {0}' -f $cc) }
         $mapNote = [string](Get-XlsxCell $sh $titleRow $script:ColTimeline).v
         Assert-True ($mapNote -notlike '*固定*') ('obsolete freeze note: ' + $mapNote)
-        Assert-True ($mapNote -like '*円の中と矢印の数字は概数 (10 ms 以上は整数ミリ秒、1 秒以上は秒)*正確な値はタイムライン*') 'approximate numbers'
+        Assert-True ($mapNote -like '*数字は概数*正確な値はタイムライン*') 'approximate numbers'
         $fs = [IO.File]::OpenRead($path)
         try {
             $zip = [IO.Compression.ZipArchive]::new($fs, [IO.Compression.ZipArchiveMode]::Read)

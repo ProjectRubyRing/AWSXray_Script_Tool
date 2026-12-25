@@ -32,6 +32,11 @@ function Get-Sha256Hex {
 }
 function Resolve-LocalPath {
     param([string]$Path)
+    if ([IO.Path]::DirectorySeparatorChar -eq '\' -and $Path -match '^[\\/](?![\\/])') {
+        # ドライブ名のない "\フォルダ\ファイル" は、PowerShell のカレントのドライブを基準にする
+        $drive = [IO.Path]::GetPathRoot($ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath)
+        return [IO.Path]::GetFullPath([IO.Path]::Combine($drive, $Path.TrimStart([char[]]'\/')))
+    }
     if ([IO.Path]::IsPathRooted($Path) -and $Path -notmatch '^[A-Za-z]:[^\\/]') { return [IO.Path]::GetFullPath($Path) }
     if ([IO.Path]::IsPathRooted($Path)) { return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path) }
     return [IO.Path]::GetFullPath([IO.Path]::Combine($ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath, $Path))

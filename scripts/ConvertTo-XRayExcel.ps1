@@ -61,7 +61,7 @@ $failed = [System.Collections.Generic.List[string]]::new()
 $isJsonLike = { param($f) $f.Extension -in @('.json', '.txt') }
 if ($Clipboard) {
     $inputLabel = 'クリップボード'
-    $files.Add([pscustomobject]@{ Name = '(clipboard)' })
+    $files.Add([pscustomobject]@{ Name = 'クリップボード' })
 } elseif ($Path) {
     # ドラッグ＆ドロップ / 明示指定: ファイルはそのまま、フォルダは直下の *.json / *.txt (同一パスは重複除外)
     $inputLabel = ($Path -join ', ')
@@ -92,8 +92,8 @@ if ($Clipboard) {
     # メモ帳で「名前を付けて保存」すると既定で .txt になるため、*.txt も Raw data として読む
     foreach ($f in @(Get-ChildItem -LiteralPath $InputDir -File | Where-Object { & $isJsonLike $_ } | Sort-Object Name)) { $files.Add($f) }
     if ($files.Count -eq 0) {
-        Write-Host "JSONファイルが見つかりません: $InputDir" -ForegroundColor Yellow
-        Write-Host 'X-Rayトレース詳細の「Raw data」をコピーし、1_SaveRawJsonFromClipboard.bat で保存するか、手動で *.json として配置してください。'
+        Write-Host "JSON ファイルが見つかりません: $InputDir" -ForegroundColor Yellow
+        Write-Host 'X-Ray のトレース詳細で「Raw data」をコピーし、1_SaveRawJsonFromClipboard.bat で保存するか、*.json ファイルとしてこのフォルダに置いてください。'
         Write-Host '(ファイルやフォルダを 2_ConvertJsonToExcel.bat にドラッグ＆ドロップしても変換できます)'
         exit 1
     }
@@ -102,7 +102,7 @@ if ($Clipboard) {
 $outDir = Split-Path -Parent $OutputPath
 if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
 
-Write-Host ("対象JSON: {0} 件  (入力: {1})" -f $files.Count, $inputLabel)
+Write-Host ("対象の JSON: {0} 件  (入力: {1})" -f $files.Count, $inputLabel)
 
 # 先にJSONを解析 (解析成功分があるときだけブックを書き出す)
 $models = [System.Collections.Generic.List[object]]::new()

@@ -105,62 +105,79 @@ function Get-XRayBarRules {
 }
 
 function Get-XRayTimelineRow {
-    # タイムライン 1 行分の値 (左表 + バー + 右表)
-    # 性能: ノードごとに呼ぶため、ConvertTo-CellText / Get-XRayBucketRange / Get-XRayCategoryDef を呼ばずに同じ処理をここで行う
+    # ノード 1 つ分のタイムラインの行
     param($Node, $Model, [int]$Buckets)
-    $total = [double]$Model.TotalMs
-    $def = $script:XRayCategoryByKey[$Node.Category]
-    $t0 = $Model.TraceStart
-    $rx = $script:XRayAnyCtrlRegex
-    $vals = [object[]]::new(8 + $Buckets + 6)
-    $startMs = $null
-    # バーの位置は表示用の丸め前の区間で決める。
-    if ($null -ne $t0 -and $null -ne $Node.Start) { $startMs = ($Node.Start - $t0) * 1000.0 }
-    $name = [string]$Node.Name
-    if ($Node.Depth -gt 0) { $name = ('  ' * ($Node.Depth - 1)) + '└ ' + $name }
-    if ($name.Length -gt 32000 -or $rx.IsMatch($name)) { $name = ConvertTo-CellText $name -SingleLine }
-    $vals[0] = $Node.Row
-    $vals[1] = $name
-    $vals[2] = $def.Label
-    $vals[3] = $Node.Status
-    if ($null -ne $Node.HttpStatus) { $vals[4] = [string]$Node.HttpStatus }
-    if ($null -ne $startMs) { $vals[5] = [math]::Round($startMs, 3) }
-    if ($null -ne $Node.DurationMs) { $vals[6] = [math]::Round($Node.DurationMs, 3) }
-    if ($null -ne $Node.SelfMs) { $vals[7] = [math]::Round($Node.SelfMs, 3) }
+    return , (Get-XRayTimelineRows @($Node) $Model $Buckets)[0]
+}
 
-    if ($null -ne $startMs -and ($null -eq $Node.End -or $null -ne $Node.DurationMs)) {
-        $code = $def.Code
-        if ($total -gt 0) {
-            # 処理中 (end_time なし) はトレース終端まで
-            $endMs = $total
-            if ($null -ne $Node.DurationMs) { $endMs = ($Node.End - $t0) * 1000.0 }
-            # Get-XRayBucketRange と同じ計算
-            $lastBucket = $Buckets - 1
-            $b0 = [int][math]::Floor($startMs / $total * $Buckets + 1e-9)
-            $b1 = [int][math]::Ceiling($endMs / $total * $Buckets - 1e-9) - 1
-            if ($b0 -lt 0) { $b0 = 0 }
-            if ($b0 -gt $lastBucket) { $b0 = $lastBucket }
-            if ($b1 -lt $b0) { $b1 = $b0 }
-            if ($b1 -gt $lastBucket) { $b1 = $lastBucket }
-            if ($null -ne $Node.DurationMs) {
-                for ($b = $b0; $b -le $b1; $b++) { $vals[8 + $b] = $code }
-            } else {
-                # 処理中: 開始列は分類色、以降トレース終端まで薄色
-                $vals[8 + $b0] = $code
-                for ($b = $b0 + 1; $b -le $b1; $b++) { $vals[8 + $b] = $script:XRayInProgressCode }
+function Get-XRayTimelineRows {
+    # 各ノードのタイムラインの行 (左表 8 列 + バー + 右表 6 列) の配列
+    # 性能: ノードごとに関数を呼ばず (Windows PowerShell 5.1 は 1 回 数十 µs)、ConvertTo-CellText / Get-XRayBucketRange と同じ処理をここで行う
+    param($Nodes, $Model, [int]$Buckets)
+    $total = [double]$Model.TotalMs
+    $t0 = $Model.TraceStart
+    $hasStart = $null -ne $t0
+    $rx = $script:XRayAnyCtrlRegex
+    $byKey = $script:XRayCategoryByKey
+    $pendingCode = $script:XRayInProgressCode
+    $lastBucket = $Buckets - 1
+    $width = 8 + $Buckets + 6
+    $count = $Nodes.Count
+    $result = [object[]]::new($count)
+    for ($i = 0; $i -lt $count; $i++) {
+        $n = $Nodes[$i]
+        $def = $byKey[$n.Category]
+        $vals = [object[]]::new($width)
+        $durationMs = $n.DurationMs
+        $name = [string]$n.Name
+        if ($n.Depth -gt 0) { $name = ('  ' * ($n.Depth - 1)) + '└ ' + $name }
+        if ($name.Length -gt 32000 -or $name -match $rx) { $name = ConvertTo-CellText $name -SingleLine }
+        $vals[0] = $n.Row
+        $vals[1] = $name
+        $vals[2] = $def.Label
+        $vals[3] = $n.Status
+        if ($null -ne $n.HttpStatus) { $vals[4] = [string]$n.HttpStatus }
+        if ($null -ne $durationMs) { $vals[6] = [math]::Round($durationMs, 3) }
+        if ($null -ne $n.SelfMs) { $vals[7] = [math]::Round($n.SelfMs, 3) }
+
+        if ($hasStart -and $null -ne $n.Start) {
+            # バーの位置は表示用の丸め前の区間で決める。
+            $startMs = ($n.Start - $t0) * 1000.0
+            $vals[5] = [math]::Round($startMs, 3)
+            if ($null -eq $n.End -or $null -ne $durationMs) {
+                $code = $def.Code
+                if ($total -gt 0) {
+                    # 処理中 (end_time なし) はトレース終端まで
+                    $endMs = $total
+                    if ($null -ne $durationMs) { $endMs = ($n.End - $t0) * 1000.0 }
+                    # Get-XRayBucketRange と同じ計算
+                    $b0 = [int][math]::Floor($startMs / $total * $Buckets + 1e-9)
+                    $b1 = [int][math]::Ceiling($endMs / $total * $Buckets - 1e-9) - 1
+                    if ($b0 -lt 0) { $b0 = 0 }
+                    if ($b0 -gt $lastBucket) { $b0 = $lastBucket }
+                    if ($b1 -lt $b0) { $b1 = $b0 }
+                    if ($b1 -gt $lastBucket) { $b1 = $lastBucket }
+                    if ($null -ne $durationMs) {
+                        for ($b = $b0; $b -le $b1; $b++) { $vals[8 + $b] = $code }
+                    } else {
+                        # 処理中: 開始列は分類色、以降トレース終端まで薄色
+                        $vals[8 + $b0] = $code
+                        for ($b = $b0 + 1; $b -le $b1; $b++) { $vals[8 + $b] = $pendingCode }
+                    }
+                } else {
+                    $vals[8] = $code
+                }
             }
-        } else {
-            $vals[8] = $code
         }
+        $k = 8 + $Buckets
+        foreach ($text in @($n.Note, $n.Origin, $n.Method, $n.Resource, $n.Id, $n.ParentId)) {
+            $s = [string]$text
+            if ($s.Length -gt 32000 -or $s -match $rx) { $s = ConvertTo-CellText $s -SingleLine }
+            $vals[$k] = $s; $k++
+        }
+        $result[$i] = $vals
     }
-    $tail = 8 + $Buckets
-    $texts = @($Node.Note, $Node.Origin, $Node.Method, $Node.Resource, $Node.Id, $Node.ParentId)
-    for ($k = 0; $k -lt 6; $k++) {
-        $s = [string]$texts[$k]
-        if ($s.Length -gt 32000 -or $rx.IsMatch($s)) { $s = ConvertTo-CellText $s -SingleLine }
-        $vals[$tail + $k] = $s
-    }
-    return , $vals
+    return , $result
 }
 
 function Get-XRayTimelineHeader {
@@ -249,19 +266,20 @@ function Write-XRayTraceMapSection {
     $rowPt = 15.0
     $rowPx = $rowPt * 96.0 / 72.0
     # 凡例 (固定列の中。A 列の左端から 6 px)。A〜B 列の幅の見積もりに収まるよう、文字枠の大きさと折り返しを決めてからグループを作る
-    $legendMaxW = (Get-XlsxColumnLeft $Ws 3) - 6.0 - 4.0
+    $colC = Get-XlsxColumnLeft $Ws 3
+    $legendMaxW = $colC - 6.0 - 4.0
     $legendSpec = Get-XRayTraceMapLegendLayout -Layout $layout -Theme $T -Services $services -Calls $calls -MaxWidth $legendMaxW
     $mapRows = [int][math]::Max([math]::Ceiling(($legendSpec.Height + 6.0) / $rowPx), [math]::Ceiling(($layout.Height + 2.0) / $rowPx))
     $height = $mapRows * $rowPx
-    $note = 'X-Ray コンソールのトレースマップを、このトレースの Raw data から再現 (円 = サービス、円の枠 = 状態の内訳、灰色の円 = 記録のない呼び出し先)。DB の借り受け・接続とローカルの処理は含めません。' +
-        '円の中と矢印の数字は概数 (10 ms 以上は整数ミリ秒、1 秒以上は秒) で、正確な値はタイムラインにあります。'
+    $note = 'X-Ray コンソールのトレースマップを、このトレースの Raw data から再現した図です (円 = サービス、円の枠 = 状態の内訳、灰色の円 = 記録のない呼び出し先)。DB の借り受け・接続とローカルの処理は含めません。' +
+        '円の中と矢印の数字は概数 (10 ms 以上は整数ミリ秒、1 秒以上は秒) です。正確な値はタイムラインで確認してください。'
     Write-XRaySectionTitle -Ws $Ws -Row $Row -Text 'トレースマップ' -Note $note -LastCol $LastCol -Theme $T
     $legend = Add-XlsxShapeGroup -Sheet $Ws -Col 1 -Row $first -OffsetX 6 -OffsetY 2 -Width $legendSpec.Width -Height $legendSpec.Height -Name 'Trace map legend' -Description 'トレースマップの凡例'
     Add-XRayTraceMapLegend -Target $legend -Legend $legendSpec -Theme $T
     $last = $first + $mapRows - 1
-    for ($r = $first; $r -le $last; $r++) { Set-XlsxRowHeight -Sheet $Ws -Row $r -Height $rowPt }
+    Set-XlsxRowHeights -Sheet $Ws -R1 $first -R2 $last -Height $rowPt
     # 図の地: 図と凡例の領域を淡いグレーで塗る (図が詳細の列より広いときは図の右端まで)
-    $mapLeft = (Get-XlsxColumnLeft $Ws 3) + 6.0
+    $mapLeft = $colC + 6.0
     $canvasCol = $LastCol
     $acc = Get-XlsxColumnLeft $Ws ($LastCol + 1)
     while ($acc -lt $mapLeft + $layout.Width + 8.0 -and $canvasCol -lt 16384) { $canvasCol++; $acc += Get-XlsxColumnPixels $Ws $canvasCol }
@@ -308,38 +326,25 @@ function Write-TraceSheet {
     $after = $script:ColTimeline + $NB
     $lastCol = $after + 5
 
-    # ---- ノードの集計と、列幅を決める文字列 (名前・注記・Origin・URL/SQL) を 1 回の走査で作る
+    # ---- ノードの集計・タイムラインの行・列幅を決める文字列 (名前・注記・Origin・URL/SQL) を 1 回の走査で作る。
+    # nodeRows[i] はノード i (No は i + 1) の行。タイムラインと DB 接続イベントの両方の表で使う
     $segCount = 0; $faults = 0; $errors = 0; $throttles = 0; $pendings = 0
     $serviceSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $serviceNames = [System.Collections.Generic.List[string]]::new()
     $breakdownTotalLabel = '合計 (自己時間の和)'
-    $nameTexts = [System.Collections.Generic.List[string]]::new()
-    $nameTexts.Add('名前 (親子関係を └ で表示)')
-    $nameTexts.Add($breakdownTotalLabel)
-    foreach ($d in (Get-XRayCategoryDefs)) { $nameTexts.Add($d.Description) }
-    $noteTexts = [System.Collections.Generic.List[string]]::new(); $noteTexts.Add('注記')
-    $originTexts = [System.Collections.Generic.List[string]]::new(); $originTexts.Add('Origin / Namespace')
-    $resTexts = [System.Collections.Generic.List[string]]::new(); $resTexts.Add('URL / SQL / 操作')
-    foreach ($n in $nodes) {
+    $nodeRows = Get-XRayTimelineRows $nodes $Model $NB
+    $nameTexts = [object[]]::new($nodes.Count); $noteTexts = [object[]]::new($nodes.Count)
+    $originTexts = [object[]]::new($nodes.Count); $resTexts = [object[]]::new($nodes.Count)
+    for ($i = 0; $i -lt $nodes.Count; $i++) {
+        $n = $nodes[$i]
         if ($n.Kind -eq 'Segment') {
             $segCount++
             if ($serviceSeen.Add([string]$n.Name)) { $serviceNames.Add([string]$n.Name) }
         }
         $s = $n.Status
         if ($s -eq 'Fault') { $faults++ } elseif ($s -eq 'Error') { $errors++ } elseif ($s -eq 'Throttle') { $throttles++ } elseif ($s -eq 'Pending') { $pendings++ }
-        $s = [string]$n.Name
-        if ($n.Depth -gt 0) { $s = ('  ' * ($n.Depth - 1)) + '└ ' + $s }
-        if ($s.Length -gt 32000 -or $rx.IsMatch($s)) { $s = ConvertTo-CellText $s -SingleLine }
-        $nameTexts.Add($s)
-        $s = [string]$n.Note
-        if ($s.Length -gt 32000 -or $rx.IsMatch($s)) { $s = ConvertTo-CellText $s -SingleLine }
-        $noteTexts.Add($s)
-        $s = [string]$n.Origin
-        if ($s.Length -gt 32000 -or $rx.IsMatch($s)) { $s = ConvertTo-CellText $s -SingleLine }
-        $originTexts.Add($s)
-        $s = [string]$n.Resource
-        if ($s.Length -gt 32000 -or $rx.IsMatch($s)) { $s = ConvertTo-CellText $s -SingleLine }
-        $resTexts.Add($s)
+        $nodeRow = $nodeRows[$i]
+        $nameTexts[$i] = $nodeRow[1]; $noteTexts[$i] = $nodeRow[8 + $NB]; $originTexts[$i] = $nodeRow[9 + $NB]; $resTexts[$i] = $nodeRow[11 + $NB]
     }
     $subCount = $nodes.Count - $segCount
     $overall = 'OK'
@@ -349,21 +354,22 @@ function Write-TraceSheet {
     # ---- 列幅
     $noW = 5.0
     if ($nodes.Count -ge 1000) { $noW = 7.0 } elseif ($nodes.Count -ge 100) { $noW = 6.0 }
+    # 名前の列 B には、見出しと内訳の「内容」も入る
+    $nameTexts += @('名前 (親子関係を └ で表示)', $breakdownTotalLabel) + @(foreach ($d in (Get-XRayCategoryDefs)) { $d.Description })
     $nameW = Get-XRayFitWidth $nameTexts 38 110 3 -Bold
-    $noteW = Get-XRayFitWidth $noteTexts 20 90 3
-    $originW = Get-XRayFitWidth $originTexts 20 44 3
-    $resW = Get-XRayFitWidth $resTexts 30 110 3
-    $detailByNode = [System.Collections.Generic.List[object]]::new()
+    $noteW = Get-XRayFitWidth ($noteTexts + '注記') 20 90 3
+    $originW = Get-XRayFitWidth ($originTexts + 'Origin / Namespace') 20 44 3
+    $resW = Get-XRayFitWidth ($resTexts + 'URL / SQL / 操作') 30 110 3
+    $detailByNode = $null
     $keyMax = 0.0
     # 詳細属性のキーの表示幅 (同じキーは 1 回だけ測る)
     $keyWidths = [System.Collections.Generic.Dictionary[string, double]]::new([StringComparer]::Ordinal)
     if (-not $NoDetails) {
-        foreach ($n in $nodes) {
-            $kvs = @(Get-NodeDetailRows $n)
-            $detailByNode.Add($kvs)
+        $detailByNode = Expand-XRayDetailRows $nodes
+        foreach ($kvs in $detailByNode) {
             foreach ($kv in $kvs) {
-                $ks = [string]$kv[0]
-                if ($keyWidths.ContainsKey($ks)) { continue }
+                $ks = $kv[0]
+                if ($null -ne $keyWidths[$ks]) { continue }
                 $w = Get-XRayTextWidth $ks
                 $keyWidths[$ks] = $w
                 if ($w -gt $keyMax) { $keyMax = $w }
@@ -383,7 +389,7 @@ function Write-TraceSheet {
     for ($i = 0; $i -lt $tailW.Count; $i++) { Set-XlsxColumnWidth -Sheet $Ws -Col ($after + $i) -Width ([double]$tailW[$i]) }
 
     # ---- タイトル
-    Set-XlsxCell -Sheet $Ws -Row 1 -Col 1 -Value 'AWS X-RAY  トレース詳細' -AsText
+    Set-XlsxCell -Sheet $Ws -Row 1 -Col 1 -Value 'AWS X-Ray  トレース詳細' -AsText
     Set-XlsxStyle -Sheet $Ws -R1 1 -C1 1 -FontSize 9 -FontColor $T.Sub -Bold $true
     Set-XlsxCell -Sheet $Ws -Row 2 -Col 1 -Value ([string](ConvertTo-CellText $Model.TraceId -SingleLine)) -AsText
     Set-XlsxStyle -Sheet $Ws -R1 2 -C1 1 -FontSize 18 -Bold $true -FontColor $T.Ink
@@ -404,7 +410,7 @@ function Write-TraceSheet {
     # ---- サマリ
     Write-XRaySectionTitle -Ws $Ws -Row $row -Text 'サマリ' -LastCol $lastCol -Theme $T
     $row++
-    $jsonDur = '(JSON に Duration なし)'
+    $jsonDur = '(JSON に記載なし)'
     if ($null -ne $Model.JsonDuration) { $jsonDur = (Format-XRayMsText ($Model.JsonDuration * 1000.0)) + ' ms' }
     $st = $an.Stats
     $fmtStat = {
@@ -417,7 +423,8 @@ function Write-TraceSheet {
         return $text
     }
     $borrowText = & $fmtStat $st['DbBorrow']
-    if ($an.SlowBorrows -gt 0) { $borrowText += ('   (うち {0}ms 以上: {1} 件)' -f $an.SlowBorrowMs, $an.SlowBorrows) }
+    # 数えるのは「しきい値以上かかり、内側に初期接続の記録がない」借り受けだけ。「{0}ms 以上」だけでは、初期接続を伴う借り受けも含むように読めて件数が合わない
+    if ($an.SlowBorrows -gt 0) { $borrowText += ('   (うち {0}ms 以上かかり、初期接続の記録がないもの: {1} 件)' -f $an.SlowBorrowMs, $an.SlowBorrows) }
     $connectText = & $fmtStat $st['DbConnect']
     $summary = [System.Collections.Generic.List[object]]::new()
     $summary.Add(@($null, 'ソースファイル', (ConvertTo-CellText $Model.SourceName -SingleLine)))
@@ -438,14 +445,18 @@ function Write-TraceSheet {
     if ($null -ne $rootNode) {
         $rootLine = $rootText
         if ($null -ne $rootNode.HttpStatus) { $rootLine = ('{0}   →  {1}' -f $rootLine, $rootNode.HttpStatus).Trim() }
-        $summary.Add(@($null, 'ルート', (ConvertTo-CellText ('{0}   {1}' -f $rootNode.Name, $rootLine) -SingleLine)))
+        $summary.Add(@($null, '入口セグメント', (ConvertTo-CellText ('{0}   {1}' -f $rootNode.Name, $rootLine) -SingleLine)))
     }
-    $summary.Add(@($null, '関与サービス (セグメント名)', (ConvertTo-CellText $services -SingleLine)))
+    $summary.Add(@($null, '経由したサービス (セグメント名)', (ConvertTo-CellText $services -SingleLine)))
     $summary.Add(@($null, 'DB クエリ', (& $fmtStat $st['DbQuery'])))
     $summary.Add(@($null, 'DB プール借り受け', $borrowText))
     $connectRowOffset = $summary.Count
     $summary.Add(@($null, 'DB 初期接続', $connectText))
-    $summary.Add(@($null, 'LimitExceeded (一部欠落)', (ConvertTo-ScalarText $Model.LimitExceeded)))
+    # LimitExceeded: トレースがサイズの上限を超えたか (AWS の API リファレンス Trace)。超えた分が欠けていることは多いが、値からは断定できない
+    $limitText = '(JSON に記載なし)'
+    if ($Model.LimitExceeded -is [bool]) { $limitText = 'なし'; if ($Model.LimitExceeded) { $limitText = 'あり (一部のセグメントが欠けている可能性があります)' } }
+    elseif ($null -ne $Model.LimitExceeded) { $limitText = ConvertTo-CellText (ConvertTo-ScalarText $Model.LimitExceeded) -SingleLine }
+    $summary.Add(@($null, 'サイズ上限の超過 (LimitExceeded)', $limitText))
     [void](Write-XlsxRows -Sheet $Ws -Row $row -Col 1 -Rows $summary -AsText)
     $sLast = $row + $summary.Count - 1
     Set-XlsxStyle -Sheet $Ws -R1 $row -C1 2 -R2 $sLast -C2 2 -FontColor $T.Sub
@@ -471,7 +482,7 @@ function Write-TraceSheet {
     $row = $sLast + 2
 
     # ---- 処理時間の内訳 (自己時間)
-    Write-XRaySectionTitle -Ws $Ws -Row $row -Text '処理時間の内訳 (自己時間)' -Note '自己時間 = 所要時間から子ノードの区間を除いた時間 (並行処理時は合計が全体所要を超えることがあります)。件数 = ノード数。最大所要 = 1 回の所要時間 (自己時間ではない) の最大。バーは割合。' -LastCol $lastCol -Theme $T
+    Write-XRaySectionTitle -Ws $Ws -Row $row -Text '処理時間の内訳 (自己時間)' -Note '自己時間 = 所要時間から子ノードの区間を除いた時間 (並行処理があると、合計が全体の所要時間を超えることがあります)。件数 = ノード数。最大所要 = 1 回の所要時間の最大 (自己時間ではありません)。バーの長さは割合です。' -LastCol $lastCol -Theme $T
     $row++
     $bh = [System.Collections.Generic.List[object]]::new()
     $bh.Add(@($null, '内容', '分類', $null, '件数', '自己[ms]', '割合', '最大所要[ms]', '自己時間の割合'))
@@ -529,10 +540,10 @@ function Write-TraceSheet {
 
     # ---- DB 接続イベント
     $dbSection = $row
-    Write-XRaySectionTitle -Ws $Ws -Row $row -Text 'DB 接続イベント (プール借り受け・初期接続)' -Note 'トレースに記録された getConnection / connect などのサブセグメントのみ。推測で作り出さない。' -LastCol $lastCol -Theme $T
+    Write-XRaySectionTitle -Ws $Ws -Row $row -Text 'DB 接続イベント (プール借り受け・初期接続)' -Note 'トレースに記録された getConnection / connect などのサブセグメントだけを表示します (記録のない接続を推測で補いません)。' -LastCol $lastCol -Theme $T
     $row++
     $evRows = [System.Collections.Generic.List[object]]::new()
-    foreach ($n in $an.DbEvents) { $evRows.Add((Get-XRayTimelineRow $n $Model $NB)) }
+    foreach ($n in $an.DbEvents) { $evRows.Add($nodeRows[$n.Row - 1]) }
     if ($evRows.Count -eq 0) {
         $none = [System.Collections.Generic.List[object]]::new()
         $none.Add(@($null, '検出なし'))
@@ -553,16 +564,17 @@ function Write-TraceSheet {
     # ---- タイムライン
     $timelineSection = $row
     $catNames = (@(Get-XRayCategoryDefs) | ForEach-Object { $_.Label }) -join '・'
-    Write-XRaySectionTitle -Ws $Ws -Row $row -Text 'セグメント タイムライン' -Note ('色 = 分類 ({0})。薄いグレー = 処理中。' -f $catNames) -LastCol $lastCol -Theme $T
+    Write-XRaySectionTitle -Ws $Ws -Row $row -Text 'セグメント タイムライン' -Note ('色 = 分類 ({0})。薄いグレー = 処理中 (終了時刻なし)。' -f $catNames) -LastCol $lastCol -Theme $T
     $row++
     $tlRows = [System.Collections.Generic.List[object]]::new()
     $comp = Get-XRayCompositeCodes $Model $NB
-    $cline = [System.Collections.Generic.List[object]]::new()
-    $compStart = if ($null -ne $Model.TraceStart) { 0.0 } else { $null }
-    foreach ($x in @($null, '全体 (各時点で最も時間を占めた処理)', $null, $null, $null, $compStart, $measuredMs, $null)) { $cline.Add($x) }
-    for ($b = 0; $b -lt $NB; $b++) { if ($comp[$b] -gt 0) { $cline.Add($comp[$b]) } else { $cline.Add($null) } }
-    $tlRows.Add($cline.ToArray())
-    foreach ($n in $nodes) { $tlRows.Add((Get-XRayTimelineRow $n $Model $NB)) }
+    $compLine = [object[]]::new(8 + $NB)
+    $compLine[1] = '全体 (各時点で最も時間を占めた処理)'
+    if ($null -ne $Model.TraceStart) { $compLine[5] = 0.0 }
+    $compLine[6] = $measuredMs
+    for ($b = 0; $b -lt $NB; $b++) { if ($comp[$b] -gt 0) { $compLine[8 + $b] = $comp[$b] } }
+    $tlRows.Add($compLine)
+    $tlRows.AddRange($nodeRows)
     $tl = Write-XRayTimelineTable -Ws $Ws -Row $row -Rows $tlRows -Model $Model -Buckets $NB -Theme $T -Composite
     $tlHeaderRow = $row
     Set-XlsxBorder -Sheet $Ws -R1 $tl.First -C1 1 -R2 $tl.First -C2 $lastCol -EdgeMask 8 -Style 'thin' -Color $T.Rule
@@ -573,10 +585,10 @@ function Write-TraceSheet {
 
     # ---- エラー / 例外
     $errorSection = $row
-    Write-XRaySectionTitle -Ws $Ws -Row $row -Text 'エラー / 例外' -Note 'Fault・Error・Throttle のノードと、例外 (cause) が記録されたノード。No はタイムラインの No。' -LastCol $lastCol -Theme $T
+    Write-XRaySectionTitle -Ws $Ws -Row $row -Text 'エラー / 例外' -Note 'Fault・Error・Throttle のノードと、例外 (cause) が記録されたノードです。No はタイムラインの No と同じです。' -LastCol $lastCol -Theme $T
     $row++
     $eh = [System.Collections.Generic.List[object]]::new()
-    $eh.Add(@('No', '名前', '分類', '状態', '例外タイプ : メッセージ  (次の行: スタック 上位32。残りは詳細属性の cause)'))
+    $eh.Add(@('No', '名前', '分類', '状態', '例外の種類 : メッセージ  (次の行はスタックの上位 32 フレーム。残りは詳細属性の cause)'))
     [void](Write-XlsxRows -Sheet $Ws -Row $row -Col 1 -Rows $eh -AsText -HeaderRows 1)
     Set-XRayHeaderRow -Ws $Ws -Row $row -C1 1 -C2 $lastCol -Theme $T
     $row++
@@ -587,8 +599,15 @@ function Write-TraceSheet {
         $nodeCause = $n.Doc['cause']
         if (($n.Status -eq 'OK' -or $n.Status -eq 'Pending') -and $nodeCause -isnot $IDict -and $nodeCause -isnot [string]) { continue }
         foreach ($e in @(Get-NodeErrorRows $n $exIndex)) {
-            $msg = $e.Type
-            if ($e.Message) { $msg = '{0} : {1}' -f $e.Type, $e.Message }
+            if ($e.Recorded) {
+                $msg = $e.Type
+                if ($e.Message) { $msg = '{0} : {1}' -f $e.Type, $e.Message }
+            } else {
+                # 状態は隣の列にあるので繰り返さず、例外が記録されていないことを書く ("Fault" だけだと例外の名前に見える)
+                $msg = '(例外の記録なし)'
+                if ($e.CauseId) { $msg = '例外 ID {0} を参照 (このトレースに内容の記録なし)' -f $e.CauseId }
+                if ($e.Message) { $msg = '{0} {1}' -f $e.Message, $msg }
+            }
             $errRows.Add(@($n.Row, (ConvertTo-CellText $n.Name -SingleLine), $byKey[$n.Category].Label, $n.Status, (ConvertTo-CellText $msg -SingleLine)))
             if ($e.Stack) { $errRows.Add(@($null, $null, $null, $null, $null, (ConvertTo-CellText ('at ' + $e.Stack) -SingleLine))) }
         }
@@ -615,43 +634,44 @@ function Write-TraceSheet {
     if ($NoDetails) {
         Write-XRaySectionTitle -Ws $Ws -Row $row -Text '詳細属性 (省略)' -Note '完全な属性は元の Raw data で確認してください。' -LastCol $lastCol -Theme $T
     } else {
-        Write-XRaySectionTitle -Ws $Ws -Row $row -Text '詳細属性' -Note 'http / aws / sql / annotations / metadata など全属性を キー.パス 形式で展開。No はタイムラインの No。' -LastCol $lastCol -Theme $T
+        Write-XRaySectionTitle -Ws $Ws -Row $row -Text '詳細属性' -Note 'http / aws / sql / annotations / metadata などの全属性を「キー.パス」の形で展開しています。No はタイムラインの No と同じです。' -LastCol $lastCol -Theme $T
         $row++
         $dh = [System.Collections.Generic.List[object]]::new()
         $dh.Add(@('No', '名前', '分類', 'キー', $null, $null, $null, $null, '値'))
         [void](Write-XlsxRows -Sheet $Ws -Row $row -Col 1 -Rows $dh -AsText -HeaderRows 1)
         Set-XRayHeaderRow -Ws $Ws -Row $row -C1 1 -C2 $lastCol -Theme $T
         $row++
-        $detailRows = [System.Collections.Generic.List[object]]::new()
+        # 行はループの出力として集める (PowerShell 7 では List への Add が 1 回 十数 µs かかる)。detailCount は集めた行の数
+        $detailCount = 0
         $groupRows = [System.Collections.Generic.List[int]]::new()
         # D〜H に 1 行で入らないキーの行 (detailRows の位置) と折り返した行数。値 (I 列から右へ表示) の手前でキーが切れないよう、D〜H を結合して折り返す
         $wrapRows = [System.Collections.Generic.List[int]]::new()
         $wrapLines = [System.Collections.Generic.List[int]]::new()
-        for ($ni = 0; $ni -lt $nodes.Count; $ni++) {
-            $n = $nodes[$ni]
-            $kvs = $detailByNode[$ni]
-            $firstOfNode = $true
-            foreach ($kv in $kvs) {
-                $key = [string]$kv[0]; $val = [string]$kv[1]
-                if ($key.Length -gt 32000 -or $rx.IsMatch($key)) { $key = ConvertTo-CellText $key -SingleLine }
-                if ($val.Length -gt 32000 -or $rx.IsMatch($val)) { $val = ConvertTo-CellText $val -SingleLine }
-                $kw = 0.0
-                if (-not $keyWidths.TryGetValue($key, [ref]$kw)) { $kw = Get-XRayTextWidth $key }
-                if ($kw -gt $keyAvail) {
-                    $wrapRows.Add($detailRows.Count)
-                    $wrapLines.Add([int][math]::Min($script:XRayDetailKeyMaxLines, [math]::Ceiling($kw / $keyAvail)))
+        $detailRows = @(for ($ni = 0; $ni -lt $nodes.Count; $ni++) {
+                $n = $nodes[$ni]
+                $firstOfNode = $true
+                foreach ($kv in $detailByNode[$ni]) {
+                    $key = [string]$kv[0]; $val = [string]$kv[1]
+                    if ($key.Length -gt 32000 -or $key -match $rx) { $key = ConvertTo-CellText $key -SingleLine }
+                    if ($val.Length -gt 32000 -or $val -match $rx) { $val = ConvertTo-CellText $val -SingleLine }
+                    $kw = $keyWidths[$key]
+                    if ($null -eq $kw) { $kw = Get-XRayTextWidth $key }
+                    if ($kw -gt $keyAvail) {
+                        $wrapRows.Add($detailCount)
+                        $wrapLines.Add([int][math]::Min($script:XRayDetailKeyMaxLines, [math]::Ceiling($kw / $keyAvail)))
+                    }
+                    if ($firstOfNode) {
+                        $nm = [string]$n.Name
+                        if ($nm.Length -gt 32000 -or $nm -match $rx) { $nm = ConvertTo-CellText $nm -SingleLine }
+                        $groupRows.Add($detailCount)
+                        , @($n.Row, $nm, $byKey[$n.Category].Label, $key, $null, $null, $null, $null, $val)
+                        $firstOfNode = $false
+                    } else {
+                        , @($null, $null, $null, $key, $null, $null, $null, $null, $val)
+                    }
+                    $detailCount++
                 }
-                if ($firstOfNode) {
-                    $nm = [string]$n.Name
-                    if ($nm.Length -gt 32000 -or $rx.IsMatch($nm)) { $nm = ConvertTo-CellText $nm -SingleLine }
-                    $groupRows.Add($detailRows.Count)
-                    $detailRows.Add(@($n.Row, $nm, $byKey[$n.Category].Label, $key, $null, $null, $null, $null, $val))
-                    $firstOfNode = $false
-                } else {
-                    $detailRows.Add(@($null, $null, $null, $key, $null, $null, $null, $null, $val))
-                }
-            }
-        }
+            })
         if ($detailRows.Count -gt 0) {
             $dFirst = $row
             [void](Write-XlsxRows -Sheet $Ws -Row $dFirst -Col 1 -Rows $detailRows -AsText)
@@ -728,18 +748,18 @@ function Write-TraceSheet {
 function Write-IndexSheet {
     param($Wb, $Ws, $IndexRows, $Theme, [string]$Region)
     $T = $Theme
-    Set-XlsxCell -Sheet $Ws -Row 1 -Col 1 -Value 'AWS X-RAY  トレース一覧' -AsText
+    Set-XlsxCell -Sheet $Ws -Row 1 -Col 1 -Value 'AWS X-Ray  トレース一覧' -AsText
     Set-XlsxStyle -Sheet $Ws -R1 1 -C1 1 -FontSize 9 -FontColor $T.Sub -Bold $true
     Set-XlsxCell -Sheet $Ws -Row 2 -Col 1 -Value ('{0} トレース' -f $IndexRows.Count) -AsText
     Set-XlsxStyle -Sheet $Ws -R1 2 -C1 1 -FontSize 18 -Bold $true
     Set-XlsxRowHeight -Sheet $Ws -Row 2 -Height 30
-    Set-XlsxCell -Sheet $Ws -Row 3 -Col 1 -Value ('作成 {0:yyyy-MM-dd HH:mm}   ·   シート名をクリックすると各トレースへ移動   ·   所要[ms] は経過時間。分類の [ms] は自己時間の合計。空欄はその分類のノードはあるが自己時間を算出できない。DB初期接続[件] は件数。' -f (Get-Date)) -AsText
+    Set-XlsxCell -Sheet $Ws -Row 3 -Col 1 -Value ('作成 {0:yyyy-MM-dd HH:mm}   ·   シート名をクリックすると各トレースへ移動します   ·   所要[ms] は経過時間、分類ごとの [ms] は自己時間の合計です。空欄は、その分類の処理はあるものの自己時間を算出できなかったことを示します。DB初期接続[件] は件数です。' -f (Get-Date)) -AsText
     Set-XlsxStyle -Sheet $Ws -R1 3 -C1 1 -FontColor $T.Sub
 
     # 列: トレースの情報 → 分類ごとの自己時間 (分類の定義 XRayCategoryDefs の順。見出しは IndexTitle) → DB 初期接続の件数 → ノード数 → URL・ファイル
     $noW = 5.0
     if ($IndexRows.Count -ge 1000) { $noW = 7.0 } elseif ($IndexRows.Count -ge 100) { $noW = 6.0 }
-    $urlW = Get-XRayFitWidth (@('ルート URL') + @($IndexRows | ForEach-Object { $_.RootUrl })) 30 110 3
+    $urlW = Get-XRayFitWidth (@('入口の URL') + @($IndexRows | ForEach-Object { $_.RootUrl })) 30 110 3
     $srcW = Get-XRayFitWidth (@('ソースファイル') + @($IndexRows | ForEach-Object { $_.Source })) 20 60 3
     $shW = Get-XRayFitWidth (@('シート') + @($IndexRows | ForEach-Object { $_.Sheet })) 16 34 3
     $heads = [System.Collections.Generic.List[string]]::new()
@@ -751,10 +771,10 @@ function Write-IndexSheet {
     $selfCol2 = $heads.Count
     $connectCol = $heads.Count + 1
     $heads.Add('DB初期接続[件]'); $iw.Add(12)
-    foreach ($h in @(@('Seg', 6), @('Sub', 6), @('Fault', 7), @('Error', 7), @('Throttle', 9), @('処理中', 8))) { $heads.Add($h[0]); $iw.Add($h[1]) }
+    foreach ($h in @(@('セグメント', 6), @('サブセグメント', 6), @('Fault', 7), @('Error', 7), @('Throttle', 9), @('処理中', 8))) { $heads.Add($h[0]); $iw.Add($h[1]) }
     $faultCol = $heads.Count - 3
     $pendingCol = $heads.Count
-    $heads.Add('ルート URL'); $iw.Add($urlW)
+    $heads.Add('入口の URL'); $iw.Add($urlW)
     $heads.Add('ソースファイル'); $iw.Add($srcW)
     $ncol = $heads.Count
 

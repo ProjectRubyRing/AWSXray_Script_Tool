@@ -104,7 +104,7 @@ function Save-RawJsonText {
             $traceId = Get-XRayTraceIdFast -TraceInfo $trace
         }
     } catch {
-        Write-Host ("  X-RayのJSONとして解釈できません: {0}" -f $_.Exception.Message) -ForegroundColor Red
+        Write-Host ("  Raw data (JSON) として読み取れません: {0}" -f $_.Exception.Message) -ForegroundColor Red
         Write-Host '  Raw data の表示欄で Ctrl+A → Ctrl+C を使い、先頭の { から末尾の } まで全体をコピーしてください。' -ForegroundColor Yellow
         return 'invalid'
     }
@@ -152,10 +152,12 @@ function Import-ClipboardText {
     # 戻り値: 'json' / 'tracelist' (保存した種類) / 'duplicate' / 'invalid' / 'ignored'
     param([string]$Text, [switch]$Quiet)
     if ([string]::IsNullOrWhiteSpace($Text)) {
-        if (-not $Quiet) { Write-Host '  クリップボードが空です。X-Rayの Raw data またはトレース一覧をコピーしてください。' -ForegroundColor Yellow }
+        if (-not $Quiet) { Write-Host '  クリップボードが空です。X-Ray の Raw data またはトレース一覧をコピーしてください。' -ForegroundColor Yellow }
         return 'ignored'
     }
     $kind = Get-ClipboardContentKind $Text
+    # 自動取り込みでは、X-Ray のキーを含まない JSON やプログラムの一部 ({ や " を含むコピー) は「その他」として無視する (警告音も鳴らさない)
+    if ($Quiet -and $kind -eq 'json' -and -not (Test-XRayRawDataText $Text)) { $kind = $null }
     if ($kind -eq 'tracelist') {
         $r = Save-TraceListText $Text
         if ($r -eq 'saved') { return 'tracelist' }

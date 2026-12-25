@@ -87,6 +87,9 @@ function ConvertTo-Ms {
     return $v / 1000.0   # µs / μs / us
 }
 
+# 時間の表記 → ミリ秒 (変換できた表記だけ)。一覧では同じ表記が何度も出るので、同じ文字列を解析し直さない
+$MsCache = [System.Collections.Generic.Dictionary[string, double]]::new([StringComparer]::Ordinal)
+
 function Read-TraceListRecords {
     param([string[]]$Lines, [string]$Source)
     $records = [System.Collections.Generic.List[object]]::new()
@@ -189,18 +192,24 @@ function ConvertTo-TraceEntry {
 }
 
 # CSV / 見出し付き TSV は列名でマッピングする。位置や値の見た目では推測しない。
-$TraceListHeaders = @{
-    'Trace ID' = 'TraceId'; 'トレース ID' = 'TraceId'; 'トレースID' = 'TraceId'; 'ID' = 'TraceId'
-    'Trace status' = 'Status'; 'Status' = 'Status'; 'ステータス' = 'Status'; 'トレースステータス' = 'Status'
-    'Timestamp (Age)' = 'Timestamp'; 'Timestamp' = 'Timestamp'; 'Start time' = 'Timestamp'; 'タイムスタンプ' = 'Timestamp'; 'タイムスタンプ (経過時間)' = 'Timestamp'; '開始時刻' = 'Timestamp'
-    'Age' = 'Age'; '経過時間' = 'Age'; '経過(Age)' = 'Age'
-    'Response code' = 'Code'; 'レスポンスコード' = 'Code'; 'HTTP status code' = 'Code'; 'HTTP status' = 'Code'; 'Status code' = 'Code'; 'ステータスコード' = 'Code'; 'HTTP ステータスコード' = 'Code'; 'レスポンス' = 'Code'
-    'Response time' = 'ResponseMs'; 'レスポンスタイム' = 'ResponseMs'; '応答時間' = 'ResponseMs'
-    'Response time [ms]' = 'ResponseMsNumber'; 'Response time (ms)' = 'ResponseMsNumber'; 'レスポンスタイム[ms]' = 'ResponseMsNumber'; 'レスポンスタイム (ms)' = 'ResponseMsNumber'; '応答時間[ms]' = 'ResponseMsNumber'; '応答時間 [ms]' = 'ResponseMsNumber'
-    'Duration' = 'DurationMs'; '所要時間' = 'DurationMs'; 'Duration [ms]' = 'DurationMsNumber'; 'Duration[ms]' = 'DurationMsNumber'; 'Duration (ms)' = 'DurationMsNumber'; '所要時間[ms]' = 'DurationMsNumber'; '所要時間 [ms]' = 'DurationMsNumber'
-    'HTTP method' = 'Method'; 'Method' = 'Method'; 'HTTPメソッド' = 'Method'; 'HTTP メソッド' = 'Method'; 'メソッド' = 'Method'
-    'URL address' = 'Url'; 'URL' = 'Url'; 'URI' = 'Url'; 'URL アドレス' = 'Url'; 'URLアドレス' = 'Url'
-    'Client IP' = 'ClientIp'; 'クライアント IP' = 'ClientIp'; 'クライアントIP' = 'ClientIp'; 'クライアント IP アドレス' = 'ClientIp'
+# 見出しは空白を除いて比べる (「トレース ID」と「トレースID」、「HTTP メソッド」と「HTTPメソッド」など、コンソールの表示言語や時期による表記の差を同じとみなす)
+function ConvertTo-TraceListHeaderKey { param([string]$Label) return ($Label.Trim().Trim('"') -replace '\s+', '') }
+$TraceListHeaders = @{}
+foreach ($names in @(
+        @('TraceId', 'Trace ID', 'トレース ID', 'ID'),
+        @('Status', 'Trace status', 'Status', 'ステータス', 'トレースステータス', 'トレースのステータス'),
+        @('Timestamp', 'Timestamp (Age)', 'Timestamp', 'Start time', 'タイムスタンプ', 'タイムスタンプ (経過時間)', '開始時刻'),
+        @('Age', 'Age', '経過時間', '経過(Age)'),
+        @('Code', 'Response code', 'レスポンスコード', 'HTTP status code', 'HTTP status', 'Status code', 'ステータスコード', 'HTTP ステータスコード', 'レスポンス'),
+        @('ResponseMs', 'Response time', 'レスポンスタイム', 'レスポンス時間', '応答時間'),
+        @('ResponseMsNumber', 'Response time [ms]', 'Response time (ms)', 'レスポンスタイム[ms]', 'レスポンスタイム (ms)', '応答時間[ms]', '応答時間 (ms)'),
+        @('DurationMs', 'Duration', '所要時間', '期間'),
+        @('DurationMsNumber', 'Duration [ms]', 'Duration (ms)', '所要時間[ms]', '所要時間 (ms)'),
+        @('Method', 'HTTP method', 'Method', 'HTTP メソッド', 'メソッド'),
+        @('Url', 'URL address', 'URL', 'URI', 'URL アドレス'),
+        @('ClientIp', 'Client IP', 'クライアント IP', 'クライアント IP アドレス')
+    )) {
+    for ($i = 1; $i -lt $names.Count; $i++) { $TraceListHeaders[(ConvertTo-TraceListHeaderKey $names[$i])] = $names[0] }
 }
 
 $script:TraceListInvalidRows = 0
@@ -217,6 +226,7 @@ function ConvertTo-TraceListMsNumber {
 function Split-TsvLineFields {
     # ブラウザからコピーした TSV には CSV 引用符規則に従わない「"」が含まれることがある。
     # タブ区切りでは TextFieldParser に頼らず行単位で分割し、正しく引用符で囲まれたセルだけ外す。
+    # (「"」の無い行は、呼び出し側が分割だけで済ませる)
     param([string]$Line)
     $raw = $Line.Split([char]"`t")
     for ($i = 0; $i -lt $raw.Count; $i++) {
@@ -283,7 +293,7 @@ function Read-TabularTraceEntries {
         }
         if ($null -eq $header) { throw "見出し行が見つかりません: $Source" }
         # 既知でない列も空のプレースホルダーを保持し、後続列の位置をずらさない。
-        $fields = @($header | ForEach-Object { [string]$TraceListHeaders[$_.Trim()] })
+        $fields = @($header | ForEach-Object { [string]$TraceListHeaders[(ConvertTo-TraceListHeaderKey $_)] })
         if (@($fields | Where-Object { $_ -eq 'TraceId' }).Count -ne 1) {
             throw "Trace ID 列を1つ含む見出しが必要です: $Source"
         }
@@ -295,7 +305,10 @@ function Read-TabularTraceEntries {
             $seenFields[$key] = $true
         }
         $invalid = 0
+        $tab = [char]"`t"
+        $rxFullId = $script:IdFullRx
         $idColumn = [array]::IndexOf($fields, 'TraceId')
+        $idHeader = $header[$idColumn].Trim()
         $baseFields = [string[]]::new($fields.Count); $checked = [bool[]]::new($fields.Count); $isTime = [bool[]]::new($fields.Count)
         for ($i = 0; $i -lt $fields.Count; $i++) {
             $baseFields[$i] = $fields[$i] -replace 'Number\z'
@@ -306,8 +319,9 @@ function Read-TabularTraceEntries {
             if ($isTsv) {
                 if ($tsvPos -ge $tsvLines.Count) { break }
                 $ln = $tsvLines[$tsvPos]; $tsvPos++
-                if ([string]::IsNullOrWhiteSpace($ln)) { continue }
-                $values = Split-TsvLineFields $ln
+                if ($ln -notmatch '\S') { continue }
+                # 性能: 引用符の無い行 (ほとんどの行) は分割するだけでよい (前後の空白は下で除く)
+                if ($ln -match '"') { $values = Split-TsvLineFields $ln } else { $values = $ln.Split($tab) }
             } else {
                 if ($parser.EndOfData) { break }
                 try { $values = $parser.ReadFields() }
@@ -315,48 +329,48 @@ function Read-TabularTraceEntries {
             }
             if ($null -eq $values) { continue }
             $blank = $true
-            foreach ($v in $values) { if (-not [string]::IsNullOrWhiteSpace($v)) { $blank = $false; break } }
+            foreach ($v in $values) { if ($v -match '\S') { $blank = $false; break } }
             if ($blank) { continue }
             # 区切り文字の無い 1 項目だけの行 (ページごとに一緒にコピーされた表のタイトルなど) はデータではないので読み飛ばす
             if ($values.Count -eq 1 -and $header.Count -gt 1 -and $null -eq (Get-TraceIdKind $values[0])) { continue }
             if ($values.Count -ne $header.Count) { $invalid++; continue }
             # 複数ページを追記したファイルには途中にも同じ見出しが入る。
-            if ([string]::Equals($values[$idColumn].Trim(), $header[$idColumn].Trim(), [StringComparison]::OrdinalIgnoreCase) -and (Test-SameHeaderRow $values $header)) { continue }
+            if ($values[$idColumn].Trim() -eq $idHeader -and (Test-SameHeaderRow $values $header)) { continue }
             $e = New-TraceEntry $Source
             $other = [System.Collections.Generic.List[string]]::new()
             for ($i = 0; $i -lt $values.Count; $i++) {
                 $v = $values[$i].Trim()
                 if (-not $v) { continue }
                 # AWS コンソールで値が無いセルのハイフン表記 ("-" / "—" 等) は欠測として扱う (未知列はそのまま保持)
-                if ($fields[$i] -and $DashPlaceholderRx.IsMatch($v)) { continue }
-                switch ($fields[$i]) {
-                    'TraceId' {
-                        $kind = Get-TraceIdKind $v
-                        if ($kind -eq 'full') { $e.TraceId = $v.Trim().ToLowerInvariant() }
-                        elseif ($kind -eq 'abbreviated') { $e.TraceId = $v.Trim(); $e.IdAbbreviated = $true }
-                    }
-                    'Code' { if ($v -match '^[1-5]\d{2}\z') { $e.Code = [int]$v } }
-                    'Method' { $e.Method = $v.ToUpperInvariant() }
-                    'ResponseMs' { $e.ResponseMs = ConvertTo-Ms $v }
-                    'DurationMs' { $e.DurationMs = ConvertTo-Ms $v }
-                    'ResponseMsNumber' { $e.ResponseMs = ConvertTo-TraceListMsNumber $v }
-                    'DurationMsNumber' { $e.DurationMs = ConvertTo-TraceListMsNumber $v }
-                    'Timestamp' {
-                        $m = $TimestampInCellRx.Match($v)
-                        if ($m.Success) {
-                            $e.Timestamp = $m.Groups[2].Value.Trim()
-                            if (-not $e.Age) { $e.Age = $m.Groups[1].Value.Trim() }
-                        } else {
-                            $m2 = $TimestampFirstInCellRx.Match($v)
-                            if ($m2.Success) {
-                                $e.Timestamp = $m2.Groups[1].Value.Trim()
-                                if (-not $e.Age) { $e.Age = $m2.Groups[2].Value.Trim() }
+                $field = $fields[$i]
+                if ($field -and $v -match $DashPlaceholderRx) { continue }
+                if ($field -eq 'ResponseMs' -or $field -eq 'DurationMs') {
+                    $ms = $MsCache[$v]
+                    if ($null -eq $ms) { $ms = ConvertTo-Ms $v; if ($null -ne $ms) { $MsCache[$v] = $ms } }
+                    $e.$field = $ms
+                } else {
+                    switch ($field) {
+                        'TraceId' {
+                            if ($v -match $rxFullId) { $e.TraceId = $v.ToLowerInvariant() }
+                            elseif ((Get-TraceIdKind $v) -eq 'abbreviated') { $e.TraceId = $v; $e.IdAbbreviated = $true }
+                        }
+                        'Code' { if ($v -match '^[1-5]\d{2}\z') { $e.Code = [int]$v } }
+                        'Method' { $e.Method = $v.ToUpperInvariant() }
+                        'ResponseMsNumber' { $e.ResponseMs = ConvertTo-TraceListMsNumber $v }
+                        'DurationMsNumber' { $e.DurationMs = ConvertTo-TraceListMsNumber $v }
+                        'Timestamp' {
+                            if ($v -match $TimestampInCellRx) {
+                                $e.Timestamp = $Matches[2].Trim()
+                                if (-not $e.Age) { $e.Age = $Matches[1].Trim() }
+                            } elseif ($v -match $TimestampFirstInCellRx) {
+                                $e.Timestamp = $Matches[1].Trim()
+                                if (-not $e.Age) { $e.Age = $Matches[2].Trim() }
                             } else { $e.Timestamp = $v }
                         }
-                    }
-                    default {
-                        if ($fields[$i]) { $e.($fields[$i]) = $v }
-                        else { $other.Add($v) }
+                        default {
+                            if ($field) { $e.$field = $v }
+                            else { $other.Add($v) }
+                        }
                     }
                 }
                 if ($checked[$i] -and $null -eq $e.($baseFields[$i])) {
@@ -391,7 +405,7 @@ function Find-TraceListHeader {
         foreach ($delimiter in $Delimiters) {
             if (-not $line.Contains($delimiter)) { continue }
             foreach ($label in $line.Split([char]$delimiter)) {
-                if ($TraceListHeaders[$label.Trim().Trim('"')] -eq 'TraceId') { return , @($i, $delimiter) }
+                if ($TraceListHeaders[(ConvertTo-TraceListHeaderKey $label)] -eq 'TraceId') { return , @($i, $delimiter) }
             }
         }
         $cells = @(Split-LineCells $line)
@@ -417,15 +431,6 @@ function Read-TraceListEntries {
     # .csv は見出し必須 (見出しが無い場合は Read-TabularTraceEntries が理由を示して失敗する)
     if ($Csv) { Read-TabularTraceEntries -Text $Text -Source $Source -Delimiter ','; return }
     foreach ($r in (Read-TraceListRecords -Lines $lines -Source $Source)) { ConvertTo-TraceEntry $r }
-}
-
-function Get-UrlKey {
-    param([string]$Url)
-    if (-not $Url) { return '(URLなし)' }
-    $u = $Url
-    $q = $u.IndexOf('?')
-    if ($q -ge 0) { $u = $u.Substring(0, $q) }
-    return $u
 }
 
 # ================================================================ 入力
@@ -466,7 +471,7 @@ $parsedEntries = if ($useClipboard) {
     }
     Write-Host '入力: クリップボード'
     if ((Get-ClipboardContentKind $text) -eq 'json') { $rawJsonInputs++ }
-    else { Read-TraceListEntries -Text $text -Source '(clipboard)' }
+    else { Read-TraceListEntries -Text $text -Source 'クリップボード' }
 } else {
     foreach ($f in $fileList) {
         Write-Host ("入力: {0}" -f $f.FullName)
@@ -579,28 +584,31 @@ if ($abbrevCount -gt 0) {
 # ================================================================ 集計
 $groups = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
 foreach ($e in $entries) {
-    $key = ('{0} {1}' -f $e.Method, (Get-UrlKey $e.Url)).Trim()
-    if (-not $groups.ContainsKey($key)) {
-        $groups[$key] = [pscustomobject]@{
+    # メソッド + URL (クエリ文字列を除く)
+    $u = [string]$e.Url
+    if (-not $u) { $u = '(URLなし)' } else { $q = $u.IndexOf('?'); if ($q -ge 0) { $u = $u.Substring(0, $q) } }
+    $key = ([string]$e.Method + ' ' + $u).Trim()
+    $g = $groups[$key]
+    if ($null -eq $g) {
+        $g = [pscustomobject]@{
             Count = 0; Fault = 0; Error = 0; Throttle = 0
             Times = [System.Collections.Generic.List[double]]::new()
             Sum = 0.0
         }
+        $groups[$key] = $g
     }
-    $g = $groups[$key]
     $g.Count++
-    switch -Regex ($e.Status) {
-        '^(Fault|障害)\z' { $g.Fault++ }
-        '^(Error|エラー)\z' { $g.Error++ }
-        '^(Throttle|Throttled|スロットル|スロットリング)\z' { $g.Throttle++ }
-    }
+    $st = $e.Status
+    if ($st -match '^(?:Fault|障害)\z') { $g.Fault++ }
+    elseif ($st -match '^(?:Error|エラー)\z') { $g.Error++ }
+    elseif ($st -match '^(?:Throttle|Throttled|スロットル|スロットリング)\z') { $g.Throttle++ }
     if ($null -ne $e.ResponseMs) {
         $g.Times.Add($e.ResponseMs)
         $g.Sum += $e.ResponseMs
     }
 }
 $summaryRows = [System.Collections.Generic.List[object]]::new()
-$summaryRows.Add(@('メソッド + URL(クエリ除く)', '件数', 'Fault', 'Error', 'Throttle', '平均応答[ms]', '最小[ms]', 'P95[ms]', '最大[ms]', '応答時間有効件数'))
+$summaryRows.Add(@('メソッド + URL (クエリ文字列を除く)', '件数', 'Fault', 'Error', 'Throttle', '平均応答[ms]', '最小[ms]', 'P95[ms]', '最大[ms]', '応答時間の集計件数'))
 foreach ($k in ($groups.psbase.Keys | Sort-Object { - $groups[$_].Count }, { $_ })) {
     $g = $groups[$k]
     $rt = $g.Times
@@ -650,43 +658,36 @@ $OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -WriteW
     $wb = New-XlsxWorkbook -DefaultFontName $T.Font -DefaultFontSize $T.FontSize
     $ws = Add-XlsxWorksheet -Workbook $wb -Name 'トレース一覧'
 
-    $rows = [System.Collections.Generic.List[object]]::new()
     $headerRow = @('No', 'トレースID', 'ステータス', 'タイムスタンプ', '経過(Age)', 'メソッド', 'URL', 'レスポンスコード', 'レスポンスタイム[ms]', 'Duration[ms]', 'クライアントIP', 'その他', 'ソース')
     # 省略表記の ID があるときだけ「ID表記」列を末尾に付ける (通常の出力の列構成は変えない)
     $withIdNote = $abbrevCount -gt 0
     if ($withIdNote) { $headerRow += 'ID表記' }
-    $rows.Add($headerRow)
-    $urlTexts = [System.Collections.Generic.List[string]]::new(); $urlTexts.Add('URL')
-    $ipTexts = [System.Collections.Generic.List[string]]::new(); $ipTexts.Add('クライアントIP')
-    $otherTexts = [System.Collections.Generic.List[string]]::new(); $otherTexts.Add('その他')
-    $srcTexts = [System.Collections.Generic.List[string]]::new(); $srcTexts.Add('ソース')
-    $noteTexts = [System.Collections.Generic.List[string]]::new(); $noteTexts.Add('ID表記')
     $rx = $script:XRayAnyCtrlRegex
-    $no = 1
-    foreach ($e in $entries) {
-        $idCell = $e.TraceId
-        $linkId = $null
-        if (-not $e.IdAbbreviated) { $linkId = $e.TraceId } elseif ($e.ResolvedId) { $linkId = $e.ResolvedId }
-        if ($linkId) {
-            $traceUrl = Get-XRayConsoleTraceUrl $Region $linkId
-            if ($traceUrl) {
-                $formula = New-XRayLinkFormula $traceUrl ([string]$e.TraceId)
+    # リンク先は ID の部分だけが行ごとに違う (URL の組み立てと検査は 1 回だけ)。リンクを付ける ID は、読み込んだときに完全な形式と確かめて小文字にしてある
+    $sampleId = '1-00000000-000000000000000000000000'
+    $urlPrefix = (Get-XRayConsoleTraceUrl $Region $sampleId).Replace($sampleId, '')
+    $no = 0
+    $dataRows = @(foreach ($e in $entries) {
+            $no++
+            $idCell = $e.TraceId
+            $linkId = $null
+            if (-not $e.IdAbbreviated) { $linkId = $e.TraceId } elseif ($e.ResolvedId) { $linkId = $e.ResolvedId }
+            if ($linkId) {
+                $formula = New-XRayLinkFormula ($urlPrefix + $linkId) ([string]$e.TraceId)
                 if ($formula) { $idCell = $formula }
             }
-        }
-        $texts = @($e.Timestamp, $e.Age, $e.Url, $e.Other, $e.Source, $e.IdNote)
-        for ($k = 0; $k -lt $texts.Count; $k++) {
-            $s = [string]$texts[$k]
-            if ($s.Length -gt 32000 -or $rx.IsMatch($s)) { $s = ConvertTo-CellText $s -SingleLine }
-            $texts[$k] = $s
-        }
-        $line = @($no, $idCell, $e.Status, $texts[0], $texts[1], $e.Method, $texts[2],
+            $texts = @($e.Timestamp, $e.Age, $e.Url, $e.Other, $e.Source, $e.IdNote)
+            for ($k = 0; $k -lt 6; $k++) {
+                $s = [string]$texts[$k]
+                if ($s.Length -gt 32000 -or $s -match $rx) { $s = ConvertTo-CellText $s -SingleLine }
+                $texts[$k] = $s
+            }
+            $line = @($no, $idCell, $e.Status, $texts[0], $texts[1], $e.Method, $texts[2],
                 $e.Code, $e.ResponseMs, $e.DurationMs, $e.ClientIp, $texts[3], $texts[4])
-        if ($withIdNote) { $line += $texts[5]; $noteTexts.Add([string]$e.IdNote) }
-        $rows.Add($line)
-        $urlTexts.Add([string]$e.Url); $ipTexts.Add([string]$e.ClientIp); $otherTexts.Add([string]$e.Other); $srcTexts.Add([string]$e.Source)
-        $no++
-    }
+            if ($withIdNote) { $line += $texts[5] }
+            , $line
+        })
+    $rows = @(, $headerRow) + $dataRows
     $rng = Write-XlsxRows -Sheet $ws -Row 1 -Col 1 -Rows $rows -AsText -HeaderRows 1 -FormulaColumns @(1)
     $last = $rows.Count
     Set-XlsxStyle -Sheet $ws -R1 2 -C1 9 -R2 $last -C2 10 -NumFmt '#,##0.0_)'
@@ -713,14 +714,15 @@ $OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -WriteW
         [pscustomobject]@{ Operator = 7; Value = 500; Fill = $null; FontColor = $T.StatusFill['Fault']; Bold = $true }
     )
 
-    $urlW = Get-XRayFitWidth $urlTexts 30 110 3
-    $ipW = Get-XRayFitWidth $ipTexts 16 42 3
-    $otherW = Get-XRayFitWidth $otherTexts 14 60 3
-    $srcW = Get-XRayFitWidth $srcTexts 18 48 3
+    # 列幅 (見出しの行も含めて測る)
+    $urlW = Get-XRayFitWidth @(foreach ($r in $rows) { $r[6] }) 30 110 3
+    $ipW = Get-XRayFitWidth @(foreach ($r in $rows) { $r[10] }) 16 42 3
+    $otherW = Get-XRayFitWidth @(foreach ($r in $rows) { $r[11] }) 14 60 3
+    $srcW = Get-XRayFitWidth @(foreach ($r in $rows) { $r[12] }) 18 48 3
     # ステータス列: 出し得る状態の表記 (異常は条件付き書式で太字になる。スロットリング・Throttled・部分的 など) が切れない幅。下で見出しの幅とも比べる
     $statusW = Get-XRayFitWidth $statusWords 12 30 3 -Bold
     $w = @(6, 38, $statusW, 22, 12, 10, $urlW, 18, 22, 15, $ipW, $otherW, $srcW)
-    if ($withIdNote) { $w += (Get-XRayFitWidth $noteTexts 20 80 3) }
+    if ($withIdNote) { $w += (Get-XRayFitWidth @(foreach ($r in $rows) { $r[13] }) 20 80 3) }
     for ($c = 0; $c -lt $w.Count; $c++) { $w[$c] = [math]::Max([double]$w[$c], (Get-XRayHeaderWidth ([string]$rows[0][$c]))) }
     for ($c = 0; $c -lt $w.Count; $c++) { Set-XlsxColumnWidth -Sheet $ws -Col ($c + 1) -Width ([double]$w[$c]) }
     Set-XlsxView -Sheet $ws -SplitRow 1

@@ -23,7 +23,17 @@ function Assert-Equal { param($Expected, $Actual, [string]$What = '')
     if (($null -eq $Expected) -ne ($null -eq $Actual)) { throw ("{0}: expected <{1}> but was <{2}>" -f $What, $Expected, $Actual) }
     if ($Expected -is [double] -or $Actual -is [double]) {
         if ([math]::Abs([double]$Expected - [double]$Actual) -gt 1e-6) { throw ("{0}: expected <{1}> but was <{2}>" -f $What, $Expected, $Actual) }
-    } elseif ($Expected -ne $Actual) { throw ("{0}: expected <{1}> but was <{2}>" -f $What, $Expected, $Actual) }
+    } elseif ($Expected -ne $Actual) {
+        if ($Expected -is [string] -and $Actual -is [string] -and ($Expected.Length + $Actual.Length) -gt 600) {
+            # 長い文字列 (シートの XML など) は、最初に違う位置の前後だけを示す
+            $at = 0; $min = [math]::Min($Expected.Length, $Actual.Length)
+            while ($at -lt $min -and $Expected[$at] -ceq $Actual[$at]) { $at++ }
+            $from = [math]::Max(0, $at - 60)
+            $cut = { param([string]$s) $s.Substring([math]::Min($from, $s.Length), [math]::Max(0, [math]::Min(160, $s.Length - $from))) }
+            throw ("{0}: first difference at {1}`n         expected ...{2}...`n         but was  ...{3}..." -f $What, $at, (& $cut $Expected), (& $cut $Actual))
+        }
+        throw ("{0}: expected <{1}> but was <{2}>" -f $What, $Expected, $Actual)
+    }
 }
 function Assert-True { param($Cond, [string]$What) if (-not $Cond) { throw "$What : expected true" } }
 function Join-Root { param([string]$Rel) return (Join-Path $root ($Rel.Replace('\', [IO.Path]::DirectorySeparatorChar))) }
@@ -41,16 +51,85 @@ function ConvertFrom-RgbHexToBgr {
     return ($r + ($g * 256) + ($b * 65536))
 }
 
-function ConvertFrom-CellRef {
-    param([string]$Ref)
-    $i = 0; $col = 0
-    while ($i -lt $Ref.Length -and $Ref[$i] -ge 'A' -and $Ref[$i] -le 'Z') {
-        $col = $col * 26 + ([int]$Ref[$i] - [int][char]'A' + 1)
-        $i++
+# 性能: シートのセルは数万〜数十万個ある。[xml] の要素を PowerShell で 1 つずつたどると、Windows PowerShell 5.1 では
+# 2,000 ノードのブックの読み取りだけで 1 分以上かかっていた。セル (sheetData) だけを C# の XmlReader で読む。
+$script:SheetReaderSource = @'
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Xml;
+namespace XRayTest {
+    public sealed class Xf {
+        public string nf; public int fc = -1; public int fill = -1; public bool b, i, u;
+        public string ha, va; public bool wrap; public int ind; public object[] bd;
     }
-    $row = [int]$Ref.Substring($i)
-    return @($row, $col)
+    public sealed class Cell {
+        public int r, c; public object v; public string display; public bool isFormula;
+        public string nf; public int fc; public int fill; public bool b, i, u;
+        public string ha, va; public bool wrap; public int ind; public object[] bd;
+    }
+    public sealed class SheetCells {
+        public readonly List<Cell> Cells = new List<Cell>();
+        public readonly Dictionary<long, Cell> Map = new Dictionary<long, Cell>();
+        public readonly Dictionary<int, double> Heights = new Dictionary<int, double>();
+    }
+    public static class SheetReader {
+        public static long Key(int r, int c) { return ((long)r << 20) | (long)(uint)c; }
+        // xml: <sheetData> 〜 </sheetData>。値の無いセル (塗り・罫線だけ) も含める
+        public static SheetCells Read(string xml, string[] shared, Xf[] xfs) {
+            var inv = CultureInfo.InvariantCulture;
+            var res = new SheetCells();
+            using (var rd = XmlReader.Create(new StringReader(xml))) {
+                Cell cell = null; string type = null; string value = null; string formula = null; string tag = null;
+                while (rd.Read()) {
+                    if (rd.NodeType == XmlNodeType.Element) {
+                        string name = rd.LocalName;
+                        if (name == "row") {
+                            string ht = rd.GetAttribute("ht");
+                            if (!string.IsNullOrEmpty(ht)) res.Heights[int.Parse(rd.GetAttribute("r"), inv)] = double.Parse(ht, inv);
+                        } else if (name == "c") {
+                            cell = new Cell();
+                            string a = rd.GetAttribute("r"); int p = 0; int col = 0;
+                            while (p < a.Length && a[p] >= 'A' && a[p] <= 'Z') { col = col * 26 + (a[p] - 'A' + 1); p++; }
+                            cell.c = col; cell.r = int.Parse(a.Substring(p), inv);
+                            string s = rd.GetAttribute("s");
+                            Xf x = xfs[string.IsNullOrEmpty(s) ? 0 : int.Parse(s, inv)];
+                            cell.nf = x.nf; cell.fc = x.fc; cell.fill = x.fill; cell.b = x.b; cell.i = x.i; cell.u = x.u;
+                            cell.ha = x.ha; cell.va = x.va; cell.wrap = x.wrap; cell.ind = x.ind; cell.bd = x.bd;
+                            type = rd.GetAttribute("t"); value = null; formula = null; tag = null;
+                            if (rd.IsEmptyElement) { Add(res, cell); cell = null; }
+                        } else if (cell != null && (name == "v" || name == "f")) {
+                            tag = name;
+                            if (name == "v") value = ""; else formula = "";
+                            if (rd.IsEmptyElement) tag = null;
+                        }
+                    } else if (rd.NodeType == XmlNodeType.EndElement) {
+                        if (rd.LocalName == "v" || rd.LocalName == "f") { tag = null; }
+                        else if (rd.LocalName == "c" && cell != null) {
+                            if (formula != null) { cell.isFormula = true; cell.v = "=" + formula; cell.display = value; }
+                            else if (type == "s") cell.v = shared[int.Parse(value, inv)];
+                            else if (value != null) cell.v = double.Parse(value, inv);
+                            Add(res, cell); cell = null;
+                        }
+                    } else if (tag != null && (rd.NodeType == XmlNodeType.Text || rd.NodeType == XmlNodeType.SignificantWhitespace || rd.NodeType == XmlNodeType.Whitespace)) {
+                        if (tag == "v") value += rd.Value; else formula += rd.Value;
+                    }
+                }
+            }
+            return res;
+        }
+        static void Add(SheetCells res, Cell cell) {
+            long k = Key(cell.r, cell.c);
+            if (res.Map.ContainsKey(k)) throw new InvalidDataException("duplicate cell r" + cell.r + "c" + cell.c);
+            res.Map[k] = cell; res.Cells.Add(cell);
+        }
+    }
 }
+'@
+$sheetReaderRef = @{}
+if ($PSVersionTable.PSEdition -eq 'Desktop') { $sheetReaderRef['ReferencedAssemblies'] = 'System.Xml' }
+if (-not ('XRayTest.SheetReader' -as [type])) { Add-Type -TypeDefinition $script:SheetReaderSource @sheetReaderRef -ErrorAction Stop }
 
 function Read-XlsxWorkbook {
     param([Parameter(Mandatory)][string]$Path)
@@ -59,12 +138,18 @@ function Read-XlsxWorkbook {
     try {
         $zip = [IO.Compression.ZipArchive]::new($fs, [IO.Compression.ZipArchiveMode]::Read)
         try {
-            $readXml = {
+            $readText = {
                 param([string]$EntryName)
                 $en = $zip.GetEntry($EntryName)
                 if ($null -eq $en) { return $null }
                 $sr = [IO.StreamReader]::new($en.Open(), [Text.Encoding]::UTF8)
-                try { return [xml]$sr.ReadToEnd() } finally { $sr.Dispose() }
+                try { return $sr.ReadToEnd() } finally { $sr.Dispose() }
+            }
+            $readXml = {
+                param([string]$EntryName)
+                $xmlText = & $readText $EntryName
+                if ($null -eq $xmlText) { return $null }
+                return [xml]$xmlText
             }
             foreach ($req in @('[Content_Types].xml', '_rels/.rels', 'xl/workbook.xml', 'xl/styles.xml', 'xl/sharedStrings.xml')) {
                 if ($null -eq $zip.GetEntry($req)) { throw "必須パーツがありません: $req" }
@@ -120,7 +205,7 @@ function Read-XlsxWorkbook {
                 }
                 $borders.Add($sides)
             }
-            $xfs = [System.Collections.Generic.List[object]]::new()
+            $xfs = [System.Collections.Generic.List[XRayTest.Xf]]::new()
             foreach ($xf in $stDoc.styleSheet.cellXfs.xf) {
                 if ($null -eq $xf) { continue }
                 $nfId = [int]$xf.numFmtId
@@ -133,12 +218,18 @@ function Read-XlsxWorkbook {
                     $wrap = ($xf.alignment.wrapText -eq '1')
                     if ($xf.alignment.indent) { $ind = [int]$xf.alignment.indent }
                 }
-                $xfs.Add([pscustomobject]@{
-                    nf = $(if ($numFmts.ContainsKey($nfId)) { $numFmts[$nfId] } else { 'General' })
-                    font = $fonts[$fId]; fill = $fills[$flId]; bd = $borders[$bId]
-                    ha = $ha; va = $va; wrap = $wrap; ind = $ind
-                })
+                $x = [XRayTest.Xf]::new()
+                $x.nf = $(if ($numFmts.ContainsKey($nfId)) { $numFmts[$nfId] } else { 'General' })
+                $x.fc = $fonts[$fId].fc; $x.b = $fonts[$fId].b; $x.i = $fonts[$fId].i; $x.u = $fonts[$fId].u
+                $x.fill = $fills[$flId]
+                if ($null -ne $ha) { $x.ha = $ha }
+                if ($null -ne $va) { $x.va = $va }
+                $x.wrap = $wrap; $x.ind = $ind
+                $bd = $borders[$bId]
+                if ($null -ne $bd[0] -or $null -ne $bd[1] -or $null -ne $bd[2] -or $null -ne $bd[3]) { $x.bd = $bd }
+                $xfs.Add($x)
             }
+            $sharedArr = $shared.ToArray(); $xfArr = $xfs.ToArray()
             # workbook & rels
             $wbDoc = & $readXml 'xl/workbook.xml'
             $wbRelsDoc = & $readXml 'xl/_rels/workbook.xml.rels'
@@ -157,8 +248,14 @@ function Read-XlsxWorkbook {
                 if ($null -eq $shNode) { continue }
                 $rid = $shNode.GetAttribute('id', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships')
                 $target = 'xl/' + $relMap[$rid].TrimStart('/')
-                $wsDoc = & $readXml $target
-                $wsEl = $wsDoc.worksheet
+                $wsText = & $readText $target
+                $sd1 = $wsText.IndexOf('<sheetData>', [StringComparison]::Ordinal)
+                $sd2 = $wsText.IndexOf('</sheetData>', [StringComparison]::Ordinal)
+                if ($sd1 -lt 0 -or $sd2 -lt $sd1) { throw "sheetData がありません: $target" }
+                $sdLen = $sd2 - $sd1 + '</sheetData>'.Length
+                $parsedCells = [XRayTest.SheetReader]::Read($wsText.Substring($sd1, $sdLen), $sharedArr, $xfArr)
+                # セル以外 (列幅・枠固定・条件付き書式・結合など) は [xml] で読む
+                $wsEl = ([xml]($wsText.Remove($sd1, $sdLen).Insert($sd1, '<sheetData/>'))).worksheet
                 $tab = -1
                 if ($null -ne $wsEl.sheetPr -and $null -ne $wsEl.sheetPr.tabColor -and $wsEl.sheetPr.tabColor.rgb) {
                     $tab = ConvertFrom-RgbHexToBgr $wsEl.sheetPr.tabColor.rgb
@@ -179,40 +276,6 @@ function Read-XlsxWorkbook {
                         for ($cc = [int]$col.min; $cc -le [int]$col.max; $cc++) {
                             $colWidths[$cc] = $w
                             $colWidths[[string]$cc] = $w
-                        }
-                    }
-                }
-                $cells = [System.Collections.Generic.List[object]]::new()
-                $rowHeights = @{}
-                if ($null -ne $wsEl.sheetData -and $null -ne $wsEl.sheetData.row) {
-                    foreach ($rowNode in $wsEl.sheetData.row) {
-                        if ($null -eq $rowNode) { continue }
-                        if ($rowNode.ht) { $rowHeights[[int]$rowNode.r] = [double]::Parse($rowNode.ht, $inv) }
-                        foreach ($cNode in $rowNode.c) {
-                            if ($null -eq $cNode) { continue }
-                            $rc = ConvertFrom-CellRef $cNode.r
-                            $sIdx = if ($cNode.s) { [int]$cNode.s } else { 0 }
-                            $st = $xfs[$sIdx]
-                            $ct = [string]$cNode.t
-                            $isFormula = ($null -ne $cNode.f)
-                            $val = $null
-                            $disp = $null
-                            if ($isFormula) {
-                                $fText = if ($cNode.f -is [System.Xml.XmlElement]) { $cNode.f.InnerText } else { [string]$cNode.f }
-                                $val = '=' + $fText
-                                if ($null -ne $cNode.v) { $disp = [string]$cNode.v }
-                            } elseif ($ct -eq 's') {
-                                $val = $shared[[int]$cNode.v]
-                            } elseif ($null -ne $cNode.v) {
-                                $val = [double]::Parse([string]$cNode.v, $inv)
-                            }
-                            $hasBd = ($null -ne $st.bd[0] -or $null -ne $st.bd[1] -or $null -ne $st.bd[2] -or $null -ne $st.bd[3])
-                            $cells.Add([pscustomobject]@{
-                                r = $rc[0]; c = $rc[1]; v = $val; display = $disp; isFormula = $isFormula
-                                nf = $st.nf; fc = $st.font.fc; fill = $st.fill; b = $st.font.b; i = $st.font.i; u = $st.font.u
-                                ha = $st.ha; va = $st.va; wrap = $st.wrap; ind = $st.ind
-                                bd = $(if ($hasBd) { $st.bd } else { $null })
-                            })
                         }
                     }
                 }
@@ -254,9 +317,9 @@ function Read-XlsxWorkbook {
                 $sheets.Add([pscustomobject]@{
                     name = [string]$shNode.name; tab = $tab; gridlines = $gridlines
                     freeze = $freeze; splitRow = $splitRow; splitCol = $splitCol
-                    colWidths = $colWidths; cells = $cells; tables = $tables; cfs = $cfs
+                    colWidths = $colWidths; cells = $parsedCells.Cells; cellMap = $parsedCells.Map; tables = $tables; cfs = $cfs
                     autofilter = $(if ($null -ne $wsEl.autoFilter) { [string]$wsEl.autoFilter.ref } else { $null })
-                    merges = $merges.ToArray(); rowHeights = $rowHeights
+                    merges = $merges.ToArray(); rowHeights = $parsedCells.Heights
                 })
             }
             return [pscustomobject]@{ activeTab = $activeTab; sheets = $sheets.ToArray() }
@@ -266,8 +329,9 @@ function Read-XlsxWorkbook {
 
 function Get-XlsxCell {
     param($Sheet, [int]$Row, [int]$Col)
-    foreach ($c in $Sheet.cells) { if ($c.r -eq $Row -and $c.c -eq $Col) { return $c } }
-    return $null
+    $found = $null
+    [void]$Sheet.cellMap.TryGetValue([XRayTest.SheetReader]::Key($Row, $Col), [ref]$found)
+    return $found
 }
 
 function Read-XlsxEntries {
@@ -284,6 +348,13 @@ function Read-XlsxEntries {
         } finally { $zip.Dispose() }
     } finally { $fs.Dispose() }
     return $map
+}
+
+function Get-ComparableXml {
+    # 2 つのブックの XML を比べるときに、Index の「作成 yyyy-MM-dd HH:mm」を除く。
+    # 2 回の書き出しの間に分が変わると、同じ内容でも一致しない (テストが時刻によって失敗する)
+    param([string]$Xml)
+    return [regex]::Replace($Xml, '作成 \d{4}-\d{2}-\d{2} \d{2}:\d{2}', '作成 (時刻)')
 }
 
 # リンクは HYPERLINK 関数として書き込む
@@ -1473,7 +1544,7 @@ try {
         Assert-Equal $eCs.Count $ePs.Count 'same entry count'
         foreach ($k in $eCs.Keys) {
             Assert-True $ePs.ContainsKey($k) ("missing entry in PS: $k")
-            Assert-Equal $eCs[$k] $ePs[$k] ("XML parity: $k")
+            Assert-Equal (Get-ComparableXml $eCs[$k]) (Get-ComparableXml $ePs[$k]) ("XML parity: $k")
         }
         $wb = Read-XlsxWorkbook $pCs
         Assert-Equal 2 $wb.sheets.Count 'sheet count'
@@ -1493,7 +1564,7 @@ try {
         $eCs = Read-XlsxEntries $pCs
         $ePs = Read-XlsxEntries $pPs
         Assert-Equal $eCs.Count $ePs.Count 'same entry count'
-        foreach ($k in $eCs.Keys) { Assert-Equal $eCs[$k] $ePs[$k] ("XML parity: $k") }
+        foreach ($k in $eCs.Keys) { Assert-Equal (Get-ComparableXml $eCs[$k]) (Get-ComparableXml $ePs[$k]) ("XML parity: $k") }
         $wb = Read-XlsxWorkbook $pCs
         Assert-Equal 6 $wb.sheets.Count 'Index + 5 traces'
         Assert-True (@($wb.sheets[5].merges).Count -ge 1) 'merged key cell written'
@@ -1511,7 +1582,7 @@ try {
         $idx = (Read-XlsxWorkbook $path).sheets[0]
         $heads = @($idx.cells | Where-Object { $_.r -eq 5 -and $null -ne $_.v } | Sort-Object c | ForEach-Object { [string]$_.v })
         $expected = @('No', 'シート', 'トレースID', '開始時刻 (ローカル)', '所要[ms]', '状態') + @(@(Get-XRayCategoryDefs) | ForEach-Object { $_.IndexTitle }) +
-            @('DB初期接続[件]', 'Seg', 'Sub', 'Fault', 'Error', 'Throttle', '処理中', 'ルート URL', 'ソースファイル')
+            @('DB初期接続[件]', 'セグメント', 'サブセグメント', 'Fault', 'Error', 'Throttle', '処理中', '入口の URL', 'ソースファイル')
         Assert-Equal ($expected -join '|') ($heads -join '|') 'Index columns'
         $col = @{}
         for ($c = 0; $c -lt $heads.Count; $c++) { $col[$heads[$c]] = $c + 1 }
@@ -1532,7 +1603,7 @@ try {
         Assert-Equal 1.0 (Get-XlsxCell $idx 8 $col['Throttle']).v 'throttled node'
         Assert-Equal 1.0 (Get-XlsxCell $idx 9 $col['処理中']).v 'pending-only trace'
         $note = [string](Get-XlsxCell $idx 3 1).v
-        Assert-True ($note.Contains('所要[ms] は経過時間。分類の [ms] は自己時間の合計。空欄はその分類のノードはあるが自己時間を算出できない。DB初期接続[件] は件数。')) ('note: ' + $note)
+        Assert-True ($note.Contains('所要[ms] は経過時間、分類ごとの [ms] は自己時間の合計です。空欄は、その分類の処理はあるものの自己時間を算出できなかったことを示します。DB初期接続[件] は件数です。')) ('note: ' + $note)
         # 書式: 自己時間は #,##0.0、紫の強調は件数の列、見出しは切れない幅
         Assert-Equal '#,##0.0_)' (Get-XlsxCell $idx 7 $col['DB初期接続[ms]']).nf 'self time format'
         $connectRef = Get-XRayAddress 6 $col['DB初期接続[件]'] 9 $col['DB初期接続[件]']
@@ -1995,7 +2066,7 @@ try {
         $values = @($sh.cells | ForEach-Object { $_.v })
         Assert-True ($values -contains '151.3 ms') 'summary total'
         Assert-Equal 0 @($values | Where-Object { $_ -is [string] -and $_ -like '*151.2 ms*' }).Count 'no text shown as 151.2'
-        Assert-True ($values -contains '1 件   所要合計 151.3 ms   最大所要 151.3 ms   (うち 50ms 以上: 1 件)') 'borrow summary'
+        Assert-True ($values -contains '1 件   所要合計 151.3 ms   最大所要 151.3 ms   (うち 50ms 以上かかり、初期接続の記録がないもの: 1 件)') 'borrow summary'
         # 内訳の「最大所要」もタイムラインの所要と同じ値 (丸め前の 151.2498... ではない)
         $borrowRow = @($sh.cells | Where-Object { $_.v -eq (Get-XRayCategoryDef 'DbBorrow').Description })[0].r
         Assert-Equal 151.25 (Get-XlsxCell $sh $borrowRow 8).v 'breakdown max'
@@ -2063,7 +2134,7 @@ try {
         $log = & (Join-Path (Join-Path $tool 'scripts') 'ConvertTo-XRayExcel.ps1') -NoOpen *>&1 | Out-String
         Assert-Equal 1 $LASTEXITCODE 'exit code (no JSON yet)'
         Assert-True (Test-Path -LiteralPath (Join-Path (Join-Path $tool 'input') 'json') -PathType Container) 'input\json created'
-        Assert-True ($log.Contains('JSONファイルが見つかりません')) 'guidance shown'
+        Assert-True ($log.Contains('JSON ファイルが見つかりません')) 'guidance shown'
     }
     It 'トレース ID が省略表記 (...cfifcaa6065bc2f6c06c6684) でもトレース一覧を整形できる (見出しあり/なし・日本語見出し)' {
         $ell = [string][char]0x2026
@@ -2936,6 +3007,158 @@ try {
             catch { $err = $_.Exception.Message }
             Assert-True ($err -like '*Excel で開いている場合は閉じてください*') ("friendly lock message: $err")
         } finally { $h.Dispose() }
+    }
+
+    Write-Host '追加回帰テスト (11 回目のレビュー)'
+    It '片方だけのサロゲート (\ud83d) を含む JSON を PowerShell 7 でも読み、5.1 と同じ U+FFFD にする (トレース全体を失敗させない)' {
+        $bad = [string][char]0xFFFD
+        $o = ConvertFrom-JsonText ('{"a":"cut \ud83d","pair":"\ud83d\ude00","k\ud83d":"q\"\\\n\t\/","raw":"x' + [char]0xD83D + '"}')
+        Assert-Equal ('cut ' + $bad) $o['a'] 'escaped lone surrogate'
+        Assert-Equal ([char]::ConvertFromUtf32(0x1F600)) $o['pair'] 'valid pair kept'
+        Assert-Equal ("q`"\`n`t/") $o[('k' + $bad)] 'other escapes, and a property name with a lone surrogate'
+        Assert-Equal ('x' + $bad) $o['raw'] 'lone surrogate written as a character'
+        # Raw data の Document (文字列) の中の属性にあっても、そのトレースを変換できる
+        $doc = '{\"id\":\"a\",\"name\":\"svc\",\"start_time\":1,\"end_time\":2,\"metadata\":{\"default\":{\"msg\":\"cut \\ud83d\"}}}'
+        $m = Get-Model ('{"Id":"1-a","Segments":[{"Id":"a","Document":"' + $doc + '"}]}')
+        Assert-Equal ('cut ' + $bad) (@(Get-NodeDetailRows $m.Nodes[0] | Where-Object { $_[0] -eq 'metadata.default.msg' })[0][1]) 'attribute kept'
+    }
+    It '壊れた JSON の理由は日本語で示し、英語の例外や入力の本文をそのまま見せない' {
+        foreach ($json in @('{"Id":"secret-value","Segments":[', '{"a":"cut')) {
+            $msg = ''
+            try { [void](ConvertFrom-JsonText $json) } catch { $msg = $_.Exception.Message }
+            Assert-True ($msg -like 'JSON を解析できません*コピーが途中で切れていないか*') ("message: $msg")
+            Assert-True ($msg -notlike '*secret-value*' -and $msg -notmatch 'Expected|Parse|end of data') ("no raw exception text: $msg")
+        }
+    }
+    It 'クリップボード自動取り込み: X-Ray と無関係な JSON・プログラムの一部・角括弧で始まる文章は無視し、途中で切れた Raw data だけを知らせる' {
+        $clip = @{ Pos = 0; Seq = @('public class A { string s = "x"; }', '{"name":"app","version":"1.0"}', '[注意] 明日の会議は 10 時からです', '{"Id":"1-a","Segments":[{"Id":"b","Document":"{\"id\":\"b\",\"start_time\":1') }
+        $stash = Join-Path $outDir 'watch-unrelated'
+        $log = & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -OutputDir $stash -TraceListDir $stash -PollMs 100 -MaxPolls 4 -ClipboardProvider {
+            $v = $clip.Seq[[math]::Min($clip.Pos, 3)]; $clip.Pos++; $v
+        } 6>&1 | ForEach-Object { "$_" }
+        Assert-Equal 3 @($log | Where-Object { $_ -like '*X-Ray のデータではないコピーを無視しました*' }).Count 'unrelated copies ignored'
+        Assert-Equal 1 @($log | Where-Object { $_ -like '*Raw data (JSON) として読み取れません*' }).Count 'only the truncated Raw data is reported'
+        Assert-Equal 0 @(Get-ChildItem -LiteralPath $stash -File).Count 'nothing saved'
+        # 自分で取り込みを指示したとき (Enter / -Once) は、無関係な JSON でも理由を示す
+        $log = & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -Once -OutputDir $stash -TraceListDir $stash -ClipboardProvider { '{"name":"app"}' } 6>&1 | ForEach-Object { "$_" }
+        Assert-Equal 1 $LASTEXITCODE 'explicit import fails'
+        Assert-Equal 1 @($log | Where-Object { $_ -like '*Raw data (JSON) として読み取れません*' }).Count 'reason shown'
+    }
+    It 'C# を使えない環境 (ノードの作成・属性の展開・書き出しがすべて PowerShell) でも、同じ入力から同じブックになる' {
+        $special = '{"Id":"1-sp","Segments":[{"Id":"a","Document":{"id":"a","name":" padded ","start_time":1765281100.1234567,"end_time":1765281100.75,"http":{"response":{"status":200.0}},' +
+            '"annotations":{"b":true,"n":null,"e":"","tiny":1e-7,"huge":1e300,"dec":1.50,"big":12345678901234},' +
+            '"metadata":{"default":{"Keys":1,"Count":{"Values":[1,2]},"":{"x":1},"mixed":[1,"two",null,false,2.5],"nested":[{"k":[]},[1,[2]],{}],"ctl":"a\u0001b\tc","lines":"1\n2"}},' +
+            '"subsegments":[{"id":"b","name":"DynamoDB","namespace":"aws","start_time":1765281100.2,"end_time":1765281100.3,"fault":true,"cause":"nowhere"},{"id":"c","name":"x","start_time":1765281100.3,"in_progress":true},{"id":"d","name":"y","start_time":1765281100.25,"end_time":1765281100.2}]}}]}'
+        $make = {
+            param([string]$Path)
+            $models = [System.Collections.Generic.List[object]]::new()
+            foreach ($s in 'sample_trace_fault.json', 'sample_trace_ok_object_doc.json') { $models.Add([pscustomobject]@{ SheetBase = $s; Model = (Get-Model ([IO.File]::ReadAllText((Join-Root ('samples\' + $s)))) $s) }) }
+            $models.Add([pscustomobject]@{ SheetBase = 'special'; Model = (Get-Model $special 'special') })
+            [void](Export-XRayTraceWorkbook -Models $models -OutputPath $Path -Buckets 20 -Region 'ap-northeast-1')
+            return $models[2].Model.Nodes[0].GetType().Name
+        }
+        $pNative = Join-Path $outDir 'native-all.xlsx'; $pPure = Join-Path $outDir 'pure-ps-all.xlsx'
+        Assert-Equal 'TraceNode' (& $make $pNative) 'C# node type'
+        $ready = $script:XlsxSerializerReady
+        try { $script:XlsxSerializerReady = $false; Assert-Equal 'PSCustomObject' (& $make $pPure) 'PowerShell node type' } finally { $script:XlsxSerializerReady = $ready }
+        $a = Read-XlsxEntries $pNative; $b = Read-XlsxEntries $pPure
+        Assert-Equal $a.Count $b.Count 'same parts'
+        foreach ($k in $a.Keys) { Assert-Equal (Get-ComparableXml $a[$k]) (Get-ComparableXml $b[$k]) ("same XML: $k") }
+        $vals = @{}
+        foreach ($r in (Get-NodeDetailRows (Get-Model $special).Nodes[0])) { $vals[$r[0]] = $r[1] }
+        Assert-Equal '1.50' $vals['annotations.dec'] 'decimal text kept'
+        Assert-Equal '1, two, , false, 2.5' $vals['metadata.default.mixed'] 'flat array joined'
+        Assert-Equal '2' $vals['metadata.default.nested[1][1]'] 'nested array expanded'
+        Assert-Equal '[]' $vals['metadata.default.nested[0].k'] 'empty array'
+        Assert-Equal '{}' $vals['metadata.default.nested[2]'] 'empty object'
+    }
+    It '文字列として書いた数字に Excel の緑の三角 (数値が文字列として保存されています) を付けない指定を、全シートの使用範囲に書く' {
+        $models = [System.Collections.Generic.List[object]]::new()
+        $models.Add([pscustomobject]@{ SheetBase = 'syn'; Model = $syn })
+        $path = Join-Path $outDir 'ignored-errors.xlsx'
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $path -Buckets 20)
+        $e = Read-XlsxEntries $path
+        foreach ($n in 1, 2) {
+            $x = $e["xl/worksheets/sheet$n.xml"]
+            $dim = [regex]::Match($x, '<dimension ref="([^"]+)"/>').Groups[1].Value
+            $at = $x.IndexOf('<ignoredErrors><ignoredError sqref="' + $dim + '" numberStoredAsText="1"/></ignoredErrors>')
+            Assert-True ($at -gt $x.IndexOf('<pageMargins')) "sheet$n : after pageMargins (schema order)"
+            if ($x.Contains('<drawing ')) { Assert-True ($at -lt $x.IndexOf('<drawing ')) "sheet$n : before drawing (schema order)" }
+        }
+    }
+    It 'サマリとエラー欄の文言: 遅い借り受けの件数の条件・サイズ上限の超過・例外の記録がないノードを誤解なく書く' {
+        $cellsOf = {
+            param($Model, [string]$Name)
+            $wb = New-XlsxWorkbook; $ws = Add-XlsxWorksheet -Workbook $wb -Name $Name
+            [void](Write-TraceSheet $wb $ws $Model 10 (Get-XRayTheme))
+            $p = Join-Path $outDir ($Name + '-words.xlsx')
+            Save-XlsxWorkbook -Workbook $wb -Path $p
+            return (Read-XlsxWorkbook $p).sheets[0]
+        }
+        $valueOf = { param($Sheet, [string]$Label) (Get-XlsxCell $Sheet (@($Sheet.cells | Where-Object { $_.c -eq 2 -and $_.v -eq $Label })[0].r) 3).v }
+        # 合成サンプル: 50ms 以上の借り受けは 2 件 (90 ms と 65 ms)。数えるのは初期接続の記録がない 1 件だけなので、条件を書く
+        $sh = & $cellsOf $syn 'syn'
+        Assert-Equal 2 @($syn.Analysis.DbEvents | Where-Object { $_.Category -eq 'DbBorrow' -and $_.DurationMs -ge 50 }).Count 'two borrows of 50 ms or more'
+        Assert-Equal '3 件   所要合計 156.4 ms   最大所要 90.0 ms   (うち 50ms 以上かかり、初期接続の記録がないもの: 1 件)' (& $valueOf $sh 'DB プール借り受け') 'condition stated'
+        Assert-Equal 'なし' (& $valueOf $sh 'サイズ上限の超過 (LimitExceeded)') 'LimitExceeded = false'
+        $ok = Get-Model ([IO.File]::ReadAllText((Join-Root 'samples\sample_trace_ok_object_doc.json')))
+        Assert-Equal '(JSON に記載なし)' (& $valueOf (& $cellsOf $ok 'ok') 'サイズ上限の超過 (LimitExceeded)') 'no LimitExceeded in the JSON'
+        $ok.LimitExceeded = $true
+        Assert-Equal 'あり (一部のセグメントが欠けている可能性があります)' (& $valueOf (& $cellsOf $ok 'cut') 'サイズ上限の超過 (LimitExceeded)') 'LimitExceeded = true'
+        # 障害サンプル: 例外の記録がある行とない行
+        $sh = & $cellsOf (Get-Model ([IO.File]::ReadAllText((Join-Root 'samples\sample_trace_fault.json')))) 'fault'
+        $msgs = @($sh.cells | Where-Object { $_.c -eq 5 -and $_.v -is [string] } | ForEach-Object { $_.v })
+        Assert-True ($msgs -contains 'HTTP 502 (例外の記録なし)') 'status only'
+        Assert-True ($msgs -contains '(例外の記録なし)') 'nothing recorded'
+        Assert-True (@($msgs | Where-Object { $_ -like 'PaymentGatewayError : *' }).Count -eq 1) 'recorded exception'
+        Assert-Equal 0 @($msgs | Where-Object { $_ -eq 'Fault' -or $_ -like 'Fault : *' }).Count 'the status is not shown as an exception name'
+        # 参照先の例外 ID だけが記録され、その内容が同じトレースに無い
+        $sh = & $cellsOf (Get-Model '{"id":"a","name":"svc","start_time":1,"end_time":2,"fault":true,"cause":"ex99","http":{"response":{"status":500}}}') 'causeid'
+        Assert-Equal 1 @($sh.cells | Where-Object { $_.v -eq 'HTTP 500 例外 ID ex99 を参照 (このトレースに内容の記録なし)' }).Count 'unresolved exception id'
+    }
+    It 'トレースマップ: 大文字小文字だけが違うサービスを 1 つの円にまとめず、旧 SDK の名前と複数テーブルの対象も表示する' {
+        $json = '{"Id":"T","Segments":[{"Id":"a","Document":{"id":"a","name":"Orders","origin":"AWS::ECS::Container","start_time":1,"end_time":2,"subsegments":[' +
+            '{"id":"c","name":"orders","namespace":"remote","start_time":1.1,"end_time":1.2},' +
+            '{"id":"d","name":"DynamoDB","namespace":"aws","start_time":1.3,"end_time":1.4,"aws":{"operation":"BatchGetItem","table_names":["Orders","Items"]}},' +
+            '{"id":"q","name":"AmazonSQS","namespace":"aws","start_time":1.5,"end_time":1.6}]}},' +
+            '{"Id":"b","Document":{"id":"b","parent_id":"c","name":"orders","origin":"AWS::ECS::Container","start_time":1.1,"end_time":1.2}}]}'
+        $m = Get-Model $json
+        $g = New-XRayTraceMapGraph $m
+        Assert-Equal 'Client,Orders,orders,DynamoDB,AmazonSQS' (($g.Nodes | ForEach-Object { $_.Name }) -join ',') 'Orders and orders are separate services'
+        Assert-Equal 'AWS::SQS::Queue' $g.Nodes[4].Type 'type of an old SDK name'
+        Assert-Equal 'BatchGetItem (Orders, Items)' (Get-Node $m 'd').Resource 'table_names'
+    }
+    It '折り返しは、枠が 1 文字より狭くても必ず進み (無限ループにしない)、文字を失わない' {
+        $lone = [string][char]0xDE00
+        foreach ($s in @(('a' + $lone), ($lone + $lone + 'b'), ('x' + [char]0xD83D + 'y' + $lone), [char]::ConvertFromUtf32(0x1F600), 'abc')) {
+            foreach ($w in 1.0, 13.0, 20.0) { Assert-True (((Split-XRayMapText $s 7.5 $w) -join '') -ceq $s) ('width {0}' -f $w) }
+        }
+        $none = Split-XRayMapText '' 7.5 100
+        Assert-Equal 0 $none.Count 'empty text has no lines'
+    }
+    It '一覧の見出しは、空白の有無や表記の違い (トレースのステータス・期間・レスポンス時間など) があっても列名で読む' {
+        $txt = Join-Path $outDir 'header-variants.txt'; $out = Join-Path $outDir 'header-variants.xlsx'
+        [IO.File]::WriteAllText($txt, ("トレース  ID`tトレースのステータス`t期間`tレスポンス時間`tHTTPメソッド`tURLアドレス`r`n" +
+            "1-67571503-00112233445566778899aab1`t障害`t2.5 s`t12 ms`tPOST`thttps://example.com/a`r`n"), (New-Object Text.UTF8Encoding($false)))
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $txt -OutputPath $out -NoOpen *>&1 | Out-Null
+        Assert-Equal 0 $LASTEXITCODE 'read by the header'
+        $sh = (Read-XlsxWorkbook $out).sheets[0]
+        Assert-Equal '障害' (Get-XlsxCell $sh 2 3).v 'status'
+        Assert-Equal 12.0 (Get-XlsxCell $sh 2 9).v 'response time'
+        Assert-Equal 2500.0 (Get-XlsxCell $sh 2 10).v 'duration'
+        Assert-Equal 'POST' (Get-XlsxCell $sh 2 6).v 'method'
+    }
+    It '設定の数値が数字でないときは項目名を示し、ドライブ名のない絶対パスは PowerShell のカレントのドライブを基準にする' {
+        $tool = (New-Item -ItemType Directory -Path (Join-Path $outDir 'bad-config')).FullName
+        Copy-Item -LiteralPath (Join-Root 'scripts') -Destination $tool -Recurse
+        [IO.File]::WriteAllText((Join-Path $tool 'config.psd1'), "@{ TimelineBuckets = 'many' }")
+        $msg = ''
+        try { & (Join-Path $tool 'scripts\ConvertTo-XRayExcel.ps1') -InputDir (Join-Root 'samples') -NoOpen } catch { $msg = $_.Exception.Message }
+        Assert-True ($msg -like '*TimelineBuckets*数値を指定*many*') ("message: $msg")
+        if ([IO.Path]::DirectorySeparatorChar -eq '\') {
+            Push-Location $outDir
+            try { Assert-Equal ([IO.Path]::GetPathRoot($outDir) + 'x\a.xlsx') (Resolve-ToolPath '\x\a.xlsx') 'root of the current drive' } finally { Pop-Location }
+        }
     }
     It 'Build-GuideWorkbook.ps1 が Excel 互換のテーブル名でガイドブックを生成でき、配布ファイルと一致する' {
         $guideOut = Join-Path $outDir 'guide-rebuilt.xlsx'

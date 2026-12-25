@@ -17,9 +17,10 @@ AWS マネジメントコンソール（CloudWatch ＞ X-Ray トレース ＞ �
 | **特定 URL パスを含む POST** | `http.method = "POST" AND http.url CONTAINS "/orders"` |
 | **GET 以外のリクエスト** | `http.method != "GET"` |
 | **HTTP ステータス 502 または 504** | `http.status = 502 OR http.status = 504` |
-| **スロットリング (429) が発生** | `throttle` |
+| **リクエスト全体がスロットリング (429)** | `throttle` |
 | **特定サービスを通り、リクエスト全体がエラー** | `service("orders-fn") AND (error OR fault)` |
 | **特定サービス内部で fault** | `service("orders-fn") { fault }` |
+| **どこかのサービスで fault（途中で処理されたものを含む）** | `service() { fault }` |
 | **特定アノテーション値で絞り込み** | `annotation[tenant] = "acme" AND fault` |
 | **特定クライアント IP からのアクセス** | `http.clientip = "203.0.113.10"` |
 
@@ -31,12 +32,14 @@ AWS マネジメントコンソール（CloudWatch ＞ X-Ray トレース ＞ �
 
 | キーワード | 意味 |
 |---|---|
-| `ok` | HTTP 2xx（正常終了）のトレース |
-| `error` | HTTP 4xx（クライアントエラー）を含むトレース |
-| `fault` | HTTP 5xx（サーバーエラー / 例外）を含むトレース |
-| `throttle` | HTTP 429（スロットリング）を含むトレース |
+| `ok` | リクエスト全体の結果が HTTP 2xx（正常終了） |
+| `error` | リクエスト全体の結果が HTTP 4xx（クライアントエラー） |
+| `fault` | リクエスト全体の結果が HTTP 5xx（サーバーエラー） |
+| `throttle` | リクエスト全体の結果が HTTP 429（スロットリング） |
 | `partial` | 未完了（`in_progress`）セグメントを含むトレース |
-| `inferred` | 推論された（計装されていない）ノードを含むトレース |
+| `inferred` | 推論された（計装されていない）セグメントを含むトレース |
+
+> **注意**: `error` / `fault` / `throttle` を単独で使うと、利用者に返った最終的な結果だけを検索します。下流で起きて途中で処理されたエラーは見つかりません。特定のサービスは `service("名前") { fault }`、どこかで起きた障害すべては `service() { fault }` で探します。
 
 ### 数値キーワード
 
@@ -92,4 +95,5 @@ annotation[isAdmin] = true
 - **文字列演算子**: `BEGINSWITH`（前方一致）、`ENDSWITH`（後方一致）、`CONTAINS`（部分一致）
 - **論理演算子**: `AND`、`OR`、`!`（否定）、`( )`（グルーピング）
 - **文字列リテラル**: ダブルクォート `"` で囲みます（例: `"POST"`）。シングルクォートは使いません。
-- 単独の `fault` はリクエスト全体の結果を検索します。下流の障害を上流で処理した場合は、対象のサービスに `service("名前") { fault }` を指定します。[AWS 公式のフィルタ式リファレンス](https://docs.aws.amazon.com/xray/latest/devguide/xray-console-filters.html)
+- 条件を並べると AND と同じ意味になります（例: `ok !partial`）。
+- 詳しくは [AWS 公式のフィルタ式リファレンス](https://docs.aws.amazon.com/xray/latest/devguide/xray-console-filters.html) を参照してください。

@@ -16,6 +16,11 @@ param(
 $ErrorActionPreference = 'Stop'
 function Resolve-LocalPath {
     param([string]$Path)
+    if ([IO.Path]::DirectorySeparatorChar -eq '\' -and $Path -match '^[\\/](?![\\/])') {
+        # ドライブ名のない "\フォルダ\ファイル" は、PowerShell のカレントのドライブを基準にする
+        $drive = [IO.Path]::GetPathRoot($ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath)
+        return [IO.Path]::GetFullPath([IO.Path]::Combine($drive, $Path.TrimStart([char[]]'\/')))
+    }
     if ([IO.Path]::IsPathRooted($Path) -and $Path -notmatch '^[A-Za-z]:[^\\/]') { return [IO.Path]::GetFullPath($Path) }
     if ([IO.Path]::IsPathRooted($Path)) { return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path) }
     return [IO.Path]::GetFullPath([IO.Path]::Combine($ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath, $Path))
@@ -58,3 +63,4 @@ Write-Host ("作成しました: {0}" -f $OutputPath) -ForegroundColor Green
 $sha = [System.Security.Cryptography.SHA256]::Create()
 try { $hex = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') } finally { $sha.Dispose() }
 Write-Host ("元ファイル SHA256: {0}" -f $hex)
+exit 0

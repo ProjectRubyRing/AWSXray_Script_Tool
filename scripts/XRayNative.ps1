@@ -149,6 +149,20 @@ namespace XRayTool {
         public readonly List<object> Children = new List<object>();
     }
 
+    // トレース一覧の 1 行 (Format-TraceList.ps1 が作る)。行数の多い一覧で [pscustomobject] の作成負荷を避ける
+    public sealed class TraceListEntry {
+        public string TraceId = "", Status = "", Timestamp = "", Age = "", Method = "", Url = "", ClientIp = "", Other = "", Source = "", IdNote = "", ResolvedId = "";
+        public object Code, ResponseMs, DurationMs;
+        public bool IdAbbreviated;
+    }
+
+    // HYPERLINK 数式 1 つ (XRayCommon.ps1 の New-XRayLinkFormula が作る)。入力の文字列と区別する
+    public sealed class LinkFormula {
+        public string Location, Text, Formula;
+        public LinkFormula() { }
+        public LinkFormula(string location, string text, string formula) { Location = location; Text = text; Formula = formula; }
+    }
+
     // ノードの属性を「キー.パス, 値」の行に展開する (XRayCommon.ps1 の Expand-XRayDetailRows の PowerShell 版と同じ規則・同じ結果)。
     // 属性の多いトレースでは数万行になり、PowerShell のループでは秒単位かかる
     public static class DetailFlattener {
@@ -230,6 +244,165 @@ namespace XRayTool {
         public string[,] Strs;
         public double[,] Nums;
         public string[,] Displays;
+    }
+
+    public sealed class XlsxRowBlockResult {
+        public XlsxRowBlock Block;
+        public byte[] ColKinds;     // 0=text, 1=num, 2=formula
+    }
+
+    // Write-XlsxRows のセル配列 (Kinds / Strs / Nums / Displays) を C# で構築する (XRayXlsx.ps1 の PowerShell 版と同じ規則)
+    public static class XlsxRowBlockBuilder {
+        static string CleanCellText(string s) {
+            if (string.IsNullOrEmpty(s)) return "";
+            bool needClean = s.Length > 32000;
+            if (!needClean) {
+                for (int i = 0; i < s.Length; i++) {
+                    char c = s[i];
+                    if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') { needClean = true; break; }
+                }
+            }
+            if (!needClean) return s;
+            StringBuilder sb = null;
+            for (int i = 0; i < s.Length; i++) {
+                char c = s[i];
+                if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') {
+                    if (sb == null) { sb = new StringBuilder(s.Length); sb.Append(s, 0, i); }
+                } else if (sb != null) {
+                    sb.Append(c);
+                }
+            }
+            string res = sb == null ? s : sb.ToString();
+            if (res.Length > 32000) {
+                int len = 32000;
+                if (char.IsHighSurrogate(res[len - 1])) len--;
+                res = res.Substring(0, len) + "...(truncated)";
+            }
+            return res;
+        }
+
+        static string ScalarText(object v) {
+            if (v == null) return "";
+            if (v is bool) return (bool)v ? "true" : "false";
+            var f = v as IFormattable;
+            return f != null ? f.ToString(null, CultureInfo.InvariantCulture) : v.ToString();
+        }
+
+        static bool TryAsNumber(object v, out double d) {
+            if (v is double) { d = (double)v; return true; }
+            if (v is int) { d = (int)v; return true; }
+            if (v is long) { d = (long)v; return true; }
+            if (v is decimal) { d = (double)(decimal)v; return true; }
+            if (v is float) { d = (float)v; return true; }
+            d = 0.0;
+            return false;
+        }
+
+        // PSObject の LinkFormula 等が混在した場合は null を返し、呼び出し側で PowerShell 実装へフォールバックする
+        public static XlsxRowBlockResult Build(object[] rows, int row, int col, bool asText, int headerRows, int[] formulaColumns) {
+            int rowCount = rows.Length;
+            if (rowCount == 0) return null;
+            int maxC = 0;
+            var rLists = new IList[rowCount];
+            for (int i = 0; i < rowCount; i++) {
+                var rObj = rows[i];
+                if (rObj == null) continue;
+                var rList = rObj as IList;
+                if (rList == null) return null;
+                rLists[i] = rList;
+                if (rList.Count > maxC) maxC = rList.Count;
+            }
+            if (maxC == 0) return null;
+            if (row < 1 || col < 1 || ((long)row + rowCount - 1) > 1048576 || ((long)col + maxC - 1) > 16384) {
+                throw new InvalidOperationException("Excel の行数・列数上限を超えています。入力を分割してください。");
+            }
+            var isFormula = new bool[maxC];
+            if (formulaColumns != null) {
+                for (int i = 0; i < formulaColumns.Length; i++) {
+                    int fc = formulaColumns[i];
+                    if (fc >= 0 && fc < maxC) isFormula[fc] = true;
+                }
+            }
+            var kinds = new byte[rowCount, maxC];
+            var strs = new string[rowCount, maxC];
+            var nums = new double[rowCount, maxC];
+            var disps = new string[rowCount, maxC];
+            var hasNum = new bool[maxC];
+            var hasStr = new bool[maxC];
+            var hasObj = new bool[maxC];
+
+            for (int i = 0; i < rowCount; i++) {
+                var rList = rLists[i];
+                if (rList == null) continue;
+                bool isData = i >= headerRows;
+                int n = rList.Count;
+                for (int j = 0; j < n; j++) {
+                    object v = rList[j];
+                    if (v == null) continue;
+                    var lf = v as LinkFormula;
+                    if (lf != null) {
+                        if (isData && isFormula[j]) {
+                            string f = lf.Formula ?? "";
+                            if (f.StartsWith("=", StringComparison.Ordinal)) f = f.Substring(1);
+                            kinds[i, j] = 3;
+                            strs[i, j] = f;
+                            disps[i, j] = lf.Text ?? "";
+                            continue;
+                        }
+                        return null;
+                    }
+                    var s = v as string;
+                    if (s != null) {
+                        kinds[i, j] = 1;
+                        strs[i, j] = CleanCellText(s);
+                        if (isData && !isFormula[j]) hasStr[j] = true;
+                        continue;
+                    }
+                    double d;
+                    if (TryAsNumber(v, out d)) {
+                        if (!double.IsNaN(d) && !double.IsInfinity(d)) {
+                            kinds[i, j] = 2;
+                            nums[i, j] = d;
+                            if (isData) hasNum[j] = true;
+                        }
+                        continue;
+                    }
+                    // PSObject / PSCustomObject がそのまま渡された場合は安全に PowerShell 側へフォールバック
+                    if (v.GetType().FullName == "System.Management.Automation.PSObject") return null;
+                    kinds[i, j] = 1;
+                    strs[i, j] = CleanCellText(ScalarText(v));
+                    if (isData) hasObj[j] = true;
+                }
+            }
+
+            byte[] colKinds = null;
+            if (asText) {
+                colKinds = new byte[maxC];
+                for (int j = 0; j < maxC; j++) {
+                    if (isFormula[j]) colKinds[j] = 2;
+                    else if (hasNum[j] && !hasStr[j] && !hasObj[j]) colKinds[j] = 1;
+                    else colKinds[j] = 0;
+                    int upto = headerRows;
+                    if (colKinds[j] == 0 && hasNum[j]) upto = rowCount;
+                    if (upto > rowCount) upto = rowCount;
+                    for (int i = 0; i < upto; i++) {
+                        if (kinds[i, j] == 2) {
+                            kinds[i, j] = 1;
+                            strs[i, j] = nums[i, j].ToString(null, CultureInfo.InvariantCulture);
+                            nums[i, j] = 0.0;
+                        }
+                    }
+                }
+            }
+
+            return new XlsxRowBlockResult {
+                Block = new XlsxRowBlock {
+                    Row = row, Col = col, RowCount = rowCount, ColCount = maxC,
+                    Kinds = kinds, Strs = strs, Nums = nums, Displays = disps
+                },
+                ColKinds = colKinds
+            };
+        }
     }
 
     public sealed class XlsxSingleCell {
@@ -633,68 +806,83 @@ namespace XRayTool {
             // その組み合わせごとに、書き出す列と列ごとのスタイル番号を 1 回だけ求めて使い回す。
             // スタイルの登録順 (styles.xml の番号) は、組み合わせが最初に現れたセルで登録するので、使い回さない場合と同じ。
             var caches = new Dictionary<string, RowStyleCache>(StringComparer.Ordinal);
+            RowStyleCache emptyCache = null;
             var sig = new StringBuilder();
             var slots = new CellSlot[maxCol + 1];
             var hasSlot = new bool[maxCol + 1];
+            var buf = new StringBuilder(65536);
 
-            writer.Write("<sheetData>");
+            buf.Append("<sheetData>");
             for (int r = 1; r <= maxRow; r++) {
                 List<int> rStyles = stylesByRow[r];
                 List<int> rBorders = bordersByRow[r];
-                sig.Clear();
-                if (rStyles != null) {
-                    for (int i = 0; i < rStyles.Count; i++) sig.Append(rStyles[i]).Append(',');
-                }
-                sig.Append('|');
-                if (rBorders != null) {
-                    for (int i = 0; i < rBorders.Count; i++) {
-                        var op = borderOps[rBorders[i]];
-                        int m = op.EdgeMask;
-                        int f = 0;
-                        if ((m & 4) != 0 && (op.RowSet != null || r == op.R1)) f |= 1;
-                        if ((m & 8) != 0 && (op.RowSet != null || r == op.R2)) f |= 2;
-                        if ((m & 16) != 0 && op.RowSet == null && r < op.R2) f |= 4;
-                        sig.Append(rBorders[i]).Append(':').Append(f).Append(',');
-                    }
-                }
-                string key = sig.ToString();
                 RowStyleCache cache;
-                if (!caches.TryGetValue(key, out cache)) {
-                    cache = new RowStyleCache();
-                    cache.Active = new bool[maxCol + 1];
-                    cache.MinC = maxCol + 1;
-                    cache.MaxC = 0;
-                    cache.Xf = new int[maxCol + 1];
-                    cache.XfFormula = new int[maxCol + 1];
-                    for (int c = 0; c <= maxCol; c++) { cache.Xf[c] = -1; cache.XfFormula[c] = -1; }
-                    if (rStyles != null) {
-                        for (int i = 0; i < rStyles.Count; i++) {
-                            var op = styleOps[rStyles[i]];
-                            if (!string.IsNullOrEmpty(op.FillRgb)) {
-                                for (int c = op.C1; c <= op.C2; c++) { cache.Active[c] = true; }
-                                if (op.C1 < cache.MinC) cache.MinC = op.C1;
-                                if (op.C2 > cache.MaxC) cache.MaxC = op.C2;
-                            }
-                        }
+                if (rStyles == null && rBorders == null) {
+                    if (emptyCache == null) {
+                        emptyCache = new RowStyleCache();
+                        emptyCache.Active = new bool[maxCol + 1];
+                        emptyCache.MinC = maxCol + 1;
+                        emptyCache.MaxC = 0;
+                        emptyCache.Xf = new int[maxCol + 1];
+                        emptyCache.XfFormula = new int[maxCol + 1];
+                        for (int c = 0; c <= maxCol; c++) { emptyCache.Xf[c] = -1; emptyCache.XfFormula[c] = -1; }
                     }
+                    cache = emptyCache;
+                } else {
+                    sig.Clear();
+                    if (rStyles != null) {
+                        for (int i = 0; i < rStyles.Count; i++) sig.Append(rStyles[i]).Append(',');
+                    }
+                    sig.Append('|');
                     if (rBorders != null) {
                         for (int i = 0; i < rBorders.Count; i++) {
                             var op = borderOps[rBorders[i]];
                             int m = op.EdgeMask;
-                            bool horiz = ((m & 4) != 0 && (op.RowSet != null || r == op.R1))
-                                      || ((m & 8) != 0 && (op.RowSet != null || r == op.R2))
-                                      || ((m & 16) != 0 && op.RowSet == null && r < op.R2);
-                            if (horiz || (m & 32) != 0) {
-                                for (int c = op.C1; c <= op.C2; c++) { cache.Active[c] = true; }
-                                if (op.C1 < cache.MinC) cache.MinC = op.C1;
-                                if (op.C2 > cache.MaxC) cache.MaxC = op.C2;
-                            } else {
-                                if ((m & 1) != 0) { cache.Active[op.C1] = true; if (op.C1 < cache.MinC) cache.MinC = op.C1; if (op.C1 > cache.MaxC) cache.MaxC = op.C1; }
-                                if ((m & 2) != 0) { cache.Active[op.C2] = true; if (op.C2 < cache.MinC) cache.MinC = op.C2; if (op.C2 > cache.MaxC) cache.MaxC = op.C2; }
-                            }
+                            int f = 0;
+                            if ((m & 4) != 0 && (op.RowSet != null || r == op.R1)) f |= 1;
+                            if ((m & 8) != 0 && (op.RowSet != null || r == op.R2)) f |= 2;
+                            if ((m & 16) != 0 && op.RowSet == null && r < op.R2) f |= 4;
+                            sig.Append(rBorders[i]).Append(':').Append(f).Append(',');
                         }
                     }
-                    caches[key] = cache;
+                    string key = sig.ToString();
+                    if (!caches.TryGetValue(key, out cache)) {
+                        cache = new RowStyleCache();
+                        cache.Active = new bool[maxCol + 1];
+                        cache.MinC = maxCol + 1;
+                        cache.MaxC = 0;
+                        cache.Xf = new int[maxCol + 1];
+                        cache.XfFormula = new int[maxCol + 1];
+                        for (int c = 0; c <= maxCol; c++) { cache.Xf[c] = -1; cache.XfFormula[c] = -1; }
+                        if (rStyles != null) {
+                            for (int i = 0; i < rStyles.Count; i++) {
+                                var op = styleOps[rStyles[i]];
+                                if (!string.IsNullOrEmpty(op.FillRgb)) {
+                                    for (int c = op.C1; c <= op.C2; c++) { cache.Active[c] = true; }
+                                    if (op.C1 < cache.MinC) cache.MinC = op.C1;
+                                    if (op.C2 > cache.MaxC) cache.MaxC = op.C2;
+                                }
+                            }
+                        }
+                        if (rBorders != null) {
+                            for (int i = 0; i < rBorders.Count; i++) {
+                                var op = borderOps[rBorders[i]];
+                                int m = op.EdgeMask;
+                                bool horiz = ((m & 4) != 0 && (op.RowSet != null || r == op.R1))
+                                          || ((m & 8) != 0 && (op.RowSet != null || r == op.R2))
+                                          || ((m & 16) != 0 && op.RowSet == null && r < op.R2);
+                                if (horiz || (m & 32) != 0) {
+                                    for (int c = op.C1; c <= op.C2; c++) { cache.Active[c] = true; }
+                                    if (op.C1 < cache.MinC) cache.MinC = op.C1;
+                                    if (op.C2 > cache.MaxC) cache.MaxC = op.C2;
+                                } else {
+                                    if ((m & 1) != 0) { cache.Active[op.C1] = true; if (op.C1 < cache.MinC) cache.MinC = op.C1; if (op.C1 > cache.MaxC) cache.MaxC = op.C1; }
+                                    if ((m & 2) != 0) { cache.Active[op.C2] = true; if (op.C2 < cache.MinC) cache.MinC = op.C2; if (op.C2 > cache.MaxC) cache.MaxC = op.C2; }
+                                }
+                            }
+                        }
+                        caches[key] = cache;
+                    }
                 }
                 List<XlsxRowBlock> rBlocks = blocksByRow[r];
                 List<XlsxSingleCell> rSingles;
@@ -739,22 +927,19 @@ namespace XRayTool {
                 bool hasHt = rowHeights != null && rowHeights.TryGetValue(r, out ht);
                 if (maxC == 0 && !hasHt) continue;
 
-                writer.Write("<row r=\"");
-                writer.Write(r);
-                writer.Write('"');
+                buf.Append("<row r=\"").Append(r).Append('"');
                 if (hasHt) {
-                    writer.Write(" ht=\"");
-                    writer.Write(ht.ToString("R", CultureInfo.InvariantCulture));
-                    writer.Write('"');
+                    buf.Append(" ht=\"").Append(ht.ToString("R", CultureInfo.InvariantCulture)).Append('"');
                     if (customHeightRows != null && customHeightRows.Contains(r)) {
-                        writer.Write(" customHeight=\"1\"");
+                        buf.Append(" customHeight=\"1\"");
                     }
                 }
                 if (maxC == 0) {
-                    writer.Write("/>");
+                    buf.Append("/>");
+                    if (buf.Length >= 32768) { writer.Write(buf.ToString()); buf.Clear(); }
                     continue;
                 }
-                writer.Write('>');
+                buf.Append('>');
 
                 for (int c = minC; c <= maxC; c++) {
                     if (!hasSlot[c] && !cache.Active[c]) continue;
@@ -767,42 +952,55 @@ namespace XRayTool {
                         xfs[c] = xfId;
                     }
 
-                    writer.Write("<c r=\"");
-                    writer.Write(ColName(c));
-                    writer.Write(r);
-                    writer.Write('"');
-                    if (xfId != 0) { writer.Write(" s=\""); writer.Write(xfId); writer.Write('"'); }
+                    buf.Append("<c r=\"").Append(ColName(c)).Append(r).Append('"');
+                    if (xfId != 0) { buf.Append(" s=\"").Append(xfId).Append('"'); }
 
                     if (kind == 0) {
-                        writer.Write("/>");
+                        buf.Append("/>");
                     } else if (kind == 1) {
                         int ssId = reg.InternString(slots[c].Str);
-                        writer.Write(" t=\"s\"><v>");
-                        writer.Write(ssId);
-                        writer.Write("</v></c>");
+                        buf.Append(" t=\"s\"><v>").Append(ssId).Append("</v></c>");
                     } else if (kind == 2) {
                         double d = slots[c].Num;
                         if (double.IsNaN(d) || double.IsInfinity(d)) {
-                            writer.Write("/>");
+                            buf.Append("/>");
                         } else {
                             if (d == 0.0) d = 0.0;
-                            writer.Write("><v>");
-                            writer.Write(d.ToString("R", CultureInfo.InvariantCulture));
-                            writer.Write("</v></c>");
+                            buf.Append("><v>").Append(d.ToString("R", CultureInfo.InvariantCulture)).Append("</v></c>");
                         }
                     } else if (kind == 3) {
-                        writer.Write(" t=\"str\"><f>");
-                        writer.Write(XlsxStyleRegistry.EscapeXml(slots[c].Str, false));
-                        writer.Write("</f><v>");
-                        writer.Write(XlsxStyleRegistry.EscapeXml(slots[c].Display ?? "", false));
-                        writer.Write("</v></c>");
+                        buf.Append(" t=\"str\"><f>")
+                           .Append(XlsxStyleRegistry.EscapeXml(slots[c].Str, false))
+                           .Append("</f><v>")
+                           .Append(XlsxStyleRegistry.EscapeXml(slots[c].Display ?? "", false))
+                           .Append("</v></c>");
                     }
 
                     hasSlot[c] = false;
                 }
-                writer.Write("</row>");
+                buf.Append("</row>");
+                if (buf.Length >= 32768) { writer.Write(buf.ToString()); buf.Clear(); }
             }
-            writer.Write("</sheetData>");
+            buf.Append("</sheetData>");
+            writer.Write(buf.ToString());
+        }
+
+        public static void WriteSharedStrings(TextWriter writer, XlsxStyleRegistry reg) {
+            var buf = new StringBuilder(65536);
+            buf.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"")
+               .Append(reg.SharedStringCount)
+               .Append("\" uniqueCount=\"")
+               .Append(reg.SharedStrings.Count)
+               .Append("\">");
+            var list = reg.SharedStrings;
+            for (int i = 0; i < list.Count; i++) {
+                buf.Append("<si><t xml:space=\"preserve\">")
+                   .Append(XlsxStyleRegistry.EscapeSharedString(list[i]))
+                   .Append("</t></si>");
+                if (buf.Length >= 32768) { writer.Write(buf.ToString()); buf.Clear(); }
+            }
+            buf.Append("</sst>");
+            writer.Write(buf.ToString());
         }
     }
 

@@ -1291,7 +1291,7 @@ It 'フロント・バック・クライアント直接の合成サンプル: �
     $direct = Get-Node $m 'e000000000000001'
     Assert-Equal 'Segment' $direct.Kind 'the direct call is recorded as a segment'
     Assert-Equal 'DbQuery' $direct.Category 'classified as a DB query'
-    Assert-Equal 'どのサービスの処理にも属さない呼び出し (親の記録がなく、呼び出しだけが 1 つのセグメントになっている)。記録したサービス: order-batch' $direct.Note 'where the direct call came from'
+    Assert-Equal 'どのサービスの処理にも属さない呼び出し (親の記録がなく、呼び出し単独でセグメントとして記録)。記録したサービス: order-batch' $direct.Note 'where the direct call came from'
     foreach ($id in 'c000000000000001', 'd000000000000001', 'c000000000000012') { Assert-True ((Get-Node $m $id).Note -notlike '*属さない*') "no such note on $id" }
     $g = New-XRayTraceMapGraph $m
     Assert-Equal 'Client,front-container,back-container,SQS' (@($g.Nodes | Where-Object { -not $_.IsDb } | ForEach-Object { $_.Name }) -join ',') 'the DB call is not drawn as a service'
@@ -1849,7 +1849,7 @@ try {
         Assert-Equal 1.0 (Get-XlsxCell $idx 8 $col['Throttle']).v 'throttled node'
         Assert-Equal 1.0 (Get-XlsxCell $idx 9 $col['処理中']).v 'pending-only trace'
         $note = [string](Get-XlsxCell $idx 3 1).v
-        Assert-True ($note.Contains('所要[ms] は経過時間、分類ごとの [ms] は自己時間の合計です。空欄は、その分類の処理はあるものの自己時間を算出できなかったことを示します。DB初期接続[件] は件数です。')) ('note: ' + $note)
+        Assert-True ($note.Contains('所要[ms] は経過時間、分類ごとの [ms] は自己時間の合計です。空欄は、その分類の処理はあるものの自己時間を算出できなかったことを示します。DB初期接続[件] は物理接続の新規作成と判定された件数です。')) ('note: ' + $note)
         # 書式: 自己時間は #,##0.0、紫の強調は件数の列、見出しは切れない幅
         Assert-Equal '#,##0.0_)' (Get-XlsxCell $idx 7 $col['DB初期接続[ms]']).nf 'self time format'
         $connectRef = Get-XRayAddress 6 $col['DB初期接続[件]'] 9 $col['DB初期接続[件]']
@@ -2409,7 +2409,7 @@ try {
         $values = @($sh.cells | ForEach-Object { $_.v })
         Assert-True ($values -contains '151.3 ms') 'summary total'
         Assert-Equal 0 @($values | Where-Object { $_ -is [string] -and $_ -like '*151.2 ms*' }).Count 'no text shown as 151.2'
-        Assert-True ($values -contains '1 件   所要合計 151.3 ms   最大所要 151.3 ms   (うち 50ms 以上かかり、初期接続の記録がないもの: 1 件)') 'borrow summary'
+        Assert-True ($values -contains '1 件   所要合計 151.3 ms   最大所要 151.3 ms   (うち 50 ms 以上かかり、初期接続の記録がないもの: 1 件)') 'borrow summary'
         # 内訳の「最大所要」もタイムラインの所要と同じ値 (丸め前の 151.2498... ではない)
         $borrowRow = @($sh.cells | Where-Object { $_.v -eq (Get-XRayCategoryDef 'DbBorrow').Description })[0].r
         Assert-Equal 151.25 (Get-XlsxCell $sh $borrowRow 8).v 'breakdown max'
@@ -3439,10 +3439,10 @@ try {
             return (Read-XlsxWorkbook $p).sheets[0]
         }
         $valueOf = { param($Sheet, [string]$Label) (Get-XlsxCell $Sheet (@($Sheet.cells | Where-Object { $_.c -eq 2 -and $_.v -eq $Label })[0].r) 3).v }
-        # 合成サンプル: 50ms 以上の借り受けは 2 件 (90 ms と 65 ms)。数えるのは初期接続の記録がない 1 件だけなので、条件を書く
+        # 合成サンプル: 50 ms 以上の借り受けは 2 件 (90 ms と 65 ms)。数えるのは初期接続の記録がない 1 件だけなので、条件を書く
         $sh = & $cellsOf $syn 'syn'
         Assert-Equal 2 @($syn.Analysis.DbEvents | Where-Object { $_.Category -eq 'DbBorrow' -and $_.DurationMs -ge 50 }).Count 'two borrows of 50 ms or more'
-        Assert-Equal '3 件   所要合計 156.4 ms   最大所要 90.0 ms   (うち 50ms 以上かかり、初期接続の記録がないもの: 1 件)' (& $valueOf $sh 'DB プール借り受け') 'condition stated'
+        Assert-Equal '3 件   所要合計 156.4 ms   最大所要 90.0 ms   (うち 50 ms 以上かかり、初期接続の記録がないもの: 1 件)' (& $valueOf $sh 'DB プール借り受け') 'condition stated'
         Assert-Equal 'なし' (& $valueOf $sh 'サイズ上限の超過 (LimitExceeded)') 'LimitExceeded = false'
         $ok = Get-Model ([IO.File]::ReadAllText((Join-Root 'samples\sample_trace_ok_object_doc.json')))
         Assert-Equal '(JSON に記載なし)' (& $valueOf (& $cellsOf $ok 'ok') 'サイズ上限の超過 (LimitExceeded)') 'no LimitExceeded in the JSON'
@@ -3564,6 +3564,133 @@ try {
             Assert-True $eRebuilt.ContainsKey($k) ("missing guide entry: $k")
             Assert-Equal $eShip[$k] $eRebuilt[$k] ("guide XML matches shipped: $k")
         }
+    }
+
+    Write-Host '追加回帰テスト (13 回目のレビュー)'
+    It '親の無い呼び出しセグメント (DB / 外部 HTTP) が子サブセグメントを持っても自己ループや X=0 への矢印を作らない' {
+        $json = '{"Id":"1-67571584-5e1f00c0ffee000000000099","Duration":0.1,"Segments":[{"Id":"s1","Document":{"id":"s1","name":"orderdb","trace_id":"1-67571584-5e1f00c0ffee000000000099","start_time":1000.0,"end_time":1000.1,"namespace":"remote","sql":{"sanitized_query":"SELECT 1"},"subsegments":[{"id":"s2","name":"orderdb","start_time":1000.01,"end_time":1000.09,"namespace":"remote","sql":{"sanitized_query":"SELECT 1"}}]}}]}'
+        $m = Get-Model $json
+        $g = New-XRayTraceMapGraph $m
+        Assert-Equal 2 $g.Nodes.Count 'Client + orderdb only'
+        Assert-Equal 1 $g.Edges.Count 'single edge Client -> orderdb (no self-loop)'
+        Assert-Equal 0 $g.Edges[0].From 'from Client'
+        Assert-Equal 1 $g.Edges[0].To 'to orderdb'
+        Assert-Equal 1 $g.Nodes[1].Count 'not double-counted'
+        Assert-Equal 100.0 ([math]::Round($g.Nodes[1].TotalMs, 3)) 'outer duration only'
+        $dbClient = @($g.Parts | Where-Object { $_.Key -eq 'DbClient' })[0]
+        Assert-Equal 100.0 ([math]::Round($dbClient.Ms, 3)) 'all self time attributed to DbClient'
+        Assert-Equal 1 $g.Parts.Count 'no Net leak'
+        $lay = Get-XRayTraceMapLayout $g
+        Assert-Equal 1 $lay.Paths.Count 'single path'
+        foreach ($cmd in $lay.Paths[0].Commands) {
+            for ($k = 1; $k -lt $cmd.Count; $k += 2) { Assert-True ($cmd[$k] -gt 0) ('path X stays positive: ' + ($cmd -join ',')) }
+        }
+    }
+    It '凡例キャッシュは PowerShell 経路と C# 経路を切り替えても図形の型不整合で落ちない' {
+        $m = Get-Model ([IO.File]::ReadAllText((Join-Root 'samples\sample_trace_java_db_synthetic.json')))
+        $g = New-XRayTraceMapGraph $m
+        $T = Get-XRayTheme
+        $saved = $script:XlsxSerializerReady
+        try {
+            $script:XlsxSerializerReady = $false
+            $wb1 = New-XlsxWorkbook -DefaultFontName $T.Font -DefaultFontSize $T.FontSize
+            $script:XlsxSerializerReady = $false
+            $ws1 = Add-XlsxWorksheet $wb1 'ps'
+            [void](Write-XRayTraceMapSection $ws1 $g 5 54 $T)
+            Save-XlsxWorkbook -Workbook $wb1 -Stream ([IO.MemoryStream]::new()) -ForcePowerShell
+            $script:XlsxSerializerReady = $null
+            [void](Initialize-XlsxSerializer)
+            $wb2 = New-XlsxWorkbook -DefaultFontName $T.Font -DefaultFontSize $T.FontSize
+            $ws2 = Add-XlsxWorksheet $wb2 'cs'
+            [void](Write-XRayTraceMapSection $ws2 $g 5 54 $T)
+            Save-XlsxWorkbook -Workbook $wb2 -Stream ([IO.MemoryStream]::new())
+        } finally {
+            $script:XlsxSerializerReady = $saved
+        }
+        Assert-True $true 'switched cleanly from PS fallback cache to native C# serializer'
+    }
+    It '円柱の状態分割で極小割合があっても各状態のスライス色と配列長がずれない' {
+        $pieces = Get-XRayMapCylinderOutline 100.0 100.0 30.0 35.0 7.0 ([double[]]@(0.9999999999999999, 1e-17, 1e-17))
+        Assert-Equal 3 $pieces.Count '1-to-1 alignment with shares'
+    }
+    It 'DynamoDB の table_names・Amazon DynamoDB・空白の db.statement・OTel 新属性・孤立推論 DB セグメントを正しく分類する' {
+        $m = Get-Model ('{"Segments":[{"Document":{"id":"s1","name":"app","origin":"AWS::ECS::Container","start_time":0,"end_time":1,"subsegments":[' +
+            '{"id":"d1","name":"custom-ddb","namespace":"aws","start_time":0.1,"end_time":0.2,"aws":{"operation":"BatchGetItem","table_names":["Orders","Items"]},"subsegments":[' +
+                '{"id":"d2","name":"custom-ddb","namespace":"aws","start_time":0.11,"end_time":0.15,"aws":{"operation":"BatchGetItem","table_names":["Users"]}}]},' +
+            '{"id":"d3","name":"Amazon DynamoDB","namespace":"aws","start_time":0.2,"end_time":0.3,"aws":{"operation":"GetItem"}},' +
+            '{"id":"b1","name":"pool-wait","start_time":0.3,"end_time":0.4,"metadata":{"default":{"db.system.name":"postgresql","db.operation.name":"getConnection","db.query.text":"   ","code.namespace":"com.zaxxer.hikari.HikariDataSource","code.function.name":"getConnection"}}}]}},' +
+            '{"Document":{"id":"inf1","name":"orphan-rds","inferred":true,"origin":"Database::SQL","start_time":0.5,"end_time":0.6}}]}')
+        Assert-Equal 'DbQuery' (Get-Node $m 'd1').Category 'table_names triggers DbQuery'
+        Assert-Equal 'DbQuery' (Get-Node $m 'd2').Category 'nested different table_names'
+        Assert-Equal 'DbQuery' (Get-Node $m 'd3').Category 'Amazon DynamoDB with space'
+        Assert-Equal 'DbBorrow' (Get-Node $m 'b1').Category 'blank db.query.text does not override DbBorrow; OTel code.function.name & db.operation.name recognized'
+        Assert-Equal 'DbQuery' (Get-Node $m 'inf1').Category 'orphan inferred Database::SQL segment'
+        Assert-Equal 4 $m.Analysis.Stats['DbQuery'].Events 'd1, d2 (different table_names), d3, inf1 are 4 distinct DB queries'
+    }
+    It '整形済み配列 JSON の長いインデント・X-Ray キー誤検知防止・config.psd1 の動的式拒否を正しく扱う' {
+        $spaced = "Raw data`r`n[`r`n                    {`"id`":`"a`",`"start_time`":1,`"end_time`":2},`r`n                    {`"id`":`"b`",`"start_time`":2,`"end_time`":3}`r`n] [Copy]"
+        $extracted = Get-XRayClipboardJsonText $spaced
+        Assert-True ($extracted.StartsWith('[') -and $extracted.EndsWith(']')) ('outer brackets preserved: ' + $extracted)
+        $arr = ConvertFrom-JsonText $extracted
+        Assert-Equal 2 $arr.Count 'both array elements parsed'
+        Assert-True (-not (Test-XRayRawDataText '{"myDocument": 1, "custom_start_time": 2}')) 'non-X-Ray suffix keys ignored'
+        Assert-True (Test-XRayRawDataText '{"Id": "1-675714fb-3a1b2c3d4e5f60718293a4b5", "Duration": 0.5') 'truncated Raw data with X-Ray Id detected'
+        Assert-True (Test-XRayRawDataText '{"LimitExceeded": false') 'truncated Raw data with LimitExceeded detected'
+        $badCfg = Join-Path $outDir 'dynamic-config.psd1'
+        [IO.File]::WriteAllText($badCfg, '@{ Region = (Get-Date) }', [Text.UTF8Encoding]::new($false))
+        $cfgErr = ''
+        try { [void](Read-ToolDataFile -Path $badCfg) } catch { $cfgErr = $_.Exception.Message }
+        Assert-True ($cfgErr -like '*定数*') ('dynamic expression rejected in Japanese: ' + $cfgErr)
+    }
+    It 'トレース一覧: 不正 ID 行では他列の空欄警告や二重計上を出さず、既存 Age を上書きしない' {
+        $tsvPath = Join-Path $outDir 'bad-id-row.tsv'
+        $outXlsx = Join-Path $outDir 'bad-id-row.xlsx'
+        [IO.File]::WriteAllText($tsvPath, (@(
+            "Trace ID`tResponse code`tResponse time",
+            "1-675714fb-3a1b2c3d4e5f60718293a4b5`t200`t12 ms",
+            '""' + "`t" + '""' + "`t" + '""',
+            "TOTAL`tnot-a-code`tnot-a-time"
+        ) -join "`r`n"), [Text.UTF8Encoding]::new($false))
+        $warns = @()
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $tsvPath -OutputPath $outXlsx -NoOpen -Force -WarningVariable warns 3>&1 | Out-Null
+        Assert-Equal 3 $LASTEXITCODE 'partial failure exit code 3'
+        $warnText = ($warns | ForEach-Object { [string]$_ }) -join "`n"
+        Assert-True ($warnText -notlike '*空欄として扱います*') ('no per-column warning for dropped bad-ID row: ' + $warnText)
+        Assert-True ($warnText -like '*1 件ありました*') ('counted once, not triple-counted: ' + $warnText)
+        # 見出しなし一覧: 既に Age がある行で "(2025-12-09 20:50:35)" のような括弧だけ時刻が出ても Age を消さない
+        $headless = Join-Path $outDir 'headless-age.txt'
+        $outHeadless = Join-Path $outDir 'headless-age.xlsx'
+        [IO.File]::WriteAllText($headless, "1-675714fb-3a1b2c3d4e5f60718293a4b5`tOK`t3 min ago`t(2025-12-09 20:50:35)`t200`t12 ms`t15 ms`tGET`t/ok", [Text.UTF8Encoding]::new($false))
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $headless -OutputPath $outHeadless -NoOpen -Force | Out-Null
+        Assert-Equal 0 $LASTEXITCODE 'headless ok'
+        $sh = (Read-XlsxWorkbook $outHeadless).sheets[0]
+        Assert-Equal '3 min ago' (Get-XlsxCell $sh 2 5).v 'existing Age preserved'
+        Assert-Equal '2025-12-09 20:50:35' (Get-XlsxCell $sh 2 4).v 'timestamp extracted'
+    }
+    It 'XlsxRowBlockBuilder (C#) と Pure PowerShell パスが LinkFormula・混在型・長い文字列を含め同一の XML を生成する' {
+        $makeBook = {
+            param([switch]$ForcePs)
+            $saved = $script:XlsxSerializerReady
+            if ($ForcePs) { $script:XlsxSerializerReady = $false }
+            try {
+                $wb = New-XlsxWorkbook
+                $ws = Add-XlsxWorksheet $wb 'S'
+                $rows = [System.Collections.Generic.List[object]]::new()
+                $rows.Add(@('ID', 'Num', 'Mix', 'Bool', 'Long'))
+                $rows.Add(@((New-XRayLinkFormula 'https://example.com/?a=1&b=2' 'L1'), 12.5, 42, $true, ("a`x01b" + ('x' * 32010))))
+                $rows.Add(@('plain', $null, 'text', $false, 'ok'))
+                [void](Write-XlsxRows -Sheet $ws -Row 1 -Col 1 -Rows $rows -AsText -HeaderRows 1 -FormulaColumns @(0))
+                $ms = [IO.MemoryStream]::new()
+                Save-XlsxWorkbook -Workbook $wb -Stream $ms -ForcePowerShell:$ForcePs
+                $p = Join-Path $outDir ('rb-' + $(if ($ForcePs) { 'ps' } else { 'cs' }) + '.xlsx')
+                [IO.File]::WriteAllBytes($p, $ms.ToArray())
+                return (Read-XlsxEntries $p)
+            } finally { $script:XlsxSerializerReady = $saved }
+        }
+        $csEntries = & $makeBook
+        $psEntries = & $makeBook -ForcePs
+        Assert-Equal $psEntries.Count $csEntries.Count 'entry count'
+        foreach ($k in $psEntries.Keys) { Assert-Equal $psEntries[$k] $csEntries[$k] ("identical XML: $k") }
     }
 } finally {
     Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue

@@ -278,7 +278,8 @@ try {
                     $last = $text
                     $lastAt = Get-Date
                     if ($force -or -not [string]::IsNullOrWhiteSpace($text)) {
-                        Write-Host ('{0:HH:mm:ss} クリップボードが変わりました' -f (Get-Date))
+                        $watchMsg = if ($force) { 'クリップボードを再取り込みします' } else { 'クリップボードが変わりました' }
+                        Write-Host ('{0:HH:mm:ss} {1}' -f (Get-Date), $watchMsg)
                         try {
                             $result = Import-ClipboardText $text -Quiet:(-not $force)
                             Add-Count $result

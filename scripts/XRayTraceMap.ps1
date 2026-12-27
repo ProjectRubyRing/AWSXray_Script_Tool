@@ -155,6 +155,9 @@ function New-XRayTraceMapGraph {
         $p = $x.Parent
         if ($x.Kind -eq 'Segment') {
             $owner[$o] = $x
+            # 親の無い呼び出しそのものがセグメントとして記録された場合 (OTel の CLIENT スパンなど)、
+            # その内側のサブセグメントは同じ呼び出しの一部であり、呼び出し先からの新たな下流呼び出しにしない
+            if (Test-XRayCallSegment $x) { $outerCall[$o] = $x }
             if ($null -ne $p) {
                 $hasSegChild[$p.Order] = $true
                 # 呼び出しの入れ子 (AWS SDK の呼び出しの中の HTTP 呼び出しなど) の内側に下流のセグメントがあるときは、
@@ -175,7 +178,7 @@ function New-XRayTraceMapGraph {
         $own = $owner[$po]
         if ($null -eq $own) { $own = $p; while ($own.Kind -ne 'Segment' -and $null -ne $own.Parent) { $own = $own.Parent } }   # 念のため (親が後にあるとき)
         $owner[$o] = $own
-        if ($p.Kind -ne 'Segment') { $outerCall[$o] = $outerCall[$po] }
+        if ($p.Kind -ne 'Segment' -or $null -ne $outerCall[$po]) { $outerCall[$o] = $outerCall[$po] }
         if ($isCall[$o] -and $null -eq $outerCall[$o]) { $outerCall[$o] = $x }
     }
 
@@ -283,6 +286,7 @@ function New-XRayTraceMapGraph {
                 if ($null -eq $target) { $target = & $newNode $key ([string]$x.Name) $type 'Inferred' $o; $target.IsDb = $isDb }
                 $calleeOf[$callKey] = $target
             }
+            if ($src -eq $target) { continue }
             $target.Count++
             if ($null -ne $ms) { $target.TotalMs += $ms; $target.TimedCount++; if ($null -eq $target.MaxMs -or $ms -gt $target.MaxMs) { $target.MaxMs = $ms } }
             if ($null -ne $x.Start -and $x.Start -lt $target.FirstStart) { $target.FirstStart = $x.Start }
@@ -1180,6 +1184,7 @@ function Get-XRayTraceMapLayout {
     $laneH = [object[]]::new($n); $laneSpan = [double[]]::new($n); $rightOf = [object[]]::new($n)
     for ($i = 0; $i -lt $n; $i++) { $laneH[$i] = [System.Collections.Generic.List[double]]::new(); $rightOf[$i] = [System.Collections.Generic.List[int]]::new() }
     foreach ($e in $edges) {
+        if ($e.From -eq $e.To) { continue }
         $a = [int]$e.From; $b = [int]$e.To; $rev = $false
         if ($nodes[$b].Layer -lt $nodes[$a].Layer) { $a = [int]$e.To; $b = [int]$e.From; $rev = $true }
         $ids = [System.Collections.Generic.List[int]]::new(); $ids.Add($a)
@@ -1679,7 +1684,7 @@ function Get-XRayMapCylinderOutline {
             $sx = $px[$i - 1] + ($px[$i] - $px[$i - 1]) * $rate; $sy = $py[$i - 1] + ($py[$i] - $py[$i - 1]) * $rate
             $cmds.Add(@('L', $sx, $sy))
         }
-        if ($cmds.Count -gt 1) { $out.Add($cmds) }
+        if ($cmds.Count -gt 1) { $out.Add($cmds) } else { $out.Add($null) }
         $from = $to
     }
     return , $out
@@ -1708,6 +1713,7 @@ function Add-XRayMapCylinder {
         $shares = [double[]]@(foreach ($pc in $parts) { $pc[0] / $total })
         $pieces = Get-XRayMapCylinderOutline $cx $cy $halfW $halfH $cap $shares
         for ($i = 0; $i -lt $pieces.Count; $i++) {
+            if ($null -eq $pieces[$i]) { continue }
             Add-XlsxPath -Sheet $Target -Commands $pieces[$i] -LineColor (Get-XRayMapStatusColor $parts[$i][1] $T) -LineWidth ($line * 0.75) -NoArrow -Name ('{0} {1}' -f $name, $parts[$i][1]) -Description ('{0}: {1} / {2}' -f $parts[$i][1], $parts[$i][0], $g.Count)
         }
     }
@@ -1753,7 +1759,7 @@ function Add-XRayMapStrips {
     }
     if ($track.Count -eq 0) { return }
     Add-XlsxBars -Sheet $Target -Rects $track.ToArray() -FillColor $Theme.MapTrack -Name 'Time track' -Description '時間の帯の地 (トレースの開始〜終了)'
-    foreach ($key in $byTone.psbase.Keys) {
+    foreach ($key in $byTone.get_Keys()) {
         $tone, $role = $key -split '\|'
         $desc = '処理していた時間'; if ($tone -eq 'Wait') { $desc = '呼び出し先の応答を待っていた時間' }
         Add-XlsxBars -Sheet $Target -Rects $byTone[$key].ToArray() -FillColor (Get-XRayMapToneColor $tone $role $Theme) -Name ('Time ' + ($tone + ' ' + $role).Trim()) -Description $desc
@@ -1908,7 +1914,7 @@ function Get-XRayTraceMapTimeLayout {
         $items.Add($tb); $y += $tb.Height + 1.0
     }
     $box = Get-XRayMapItemsSize $items
-    return [pscustomobject]@{ Width = $box[0]; Height = ($box[1] + 2.0); Items = $items; Shapes = $null }
+    return [pscustomobject]@{ Width = $box[0]; Height = ($box[1] + 2.0); Items = $items; Shapes = $null; ShapesNative = $false }
 }
 
 $script:XRayMapLegendCache = @{}
@@ -1973,7 +1979,7 @@ function Get-XRayTraceMapLegendLayout {
     if ($Layout.Style -eq 'Compact') { $how = '名前の下: 所要の合計・回数・種類' }
     foreach ($note in @(
             $how, ('名前の下の帯: いつ動いていたか (左端 0 ms 〜 右端 {0})。濃い色は自身の処理、薄い色は呼び出し先の応答待ち' -f $total),
-            '自身の処理: 下流の呼び出しを除いた、そのサービスだけの時間', '矢印の数字: 呼び出し側で測った値 (円と同じなら省略)')) {
+            '自身の処理: 下流の呼び出しを除いた、そのサービスだけの時間', '矢印の数字: 呼び出し側で測った値 (DB 以外は円と同じなら省略)')) {
         $tb = New-XRayMapTextItem 2.0 $y $note 7.0 $false $T.Sub 'Legend note' $MaxWidth
         $items.Add($tb)
         $y += $tb.Height + 1.0
@@ -1981,16 +1987,17 @@ function Get-XRayTraceMapLegendLayout {
     $counts = New-XRayMapTextItem 2.0 ($y + 1.0) ('ノード {0} / 呼び出し {1} 回' -f $Services, $Calls) 7.5 $true $T.Ink 'Legend counts' $MaxWidth 14.0
     $items.Add($counts)
     $box = Get-XRayMapItemsSize $items
-    $legend = [pscustomobject]@{ Width = $box[0]; Height = ($box[1] + 2.0); Items = $items; Shapes = $null }
+    $legend = [pscustomobject]@{ Width = $box[0]; Height = ($box[1] + 2.0); Items = $items; Shapes = $null; ShapesNative = $false }
     $script:XRayMapLegendCache[$cacheKey] = $legend
     return $legend
 }
 
 function Add-XRayTraceMapItems {
     # 図の見方・時間の表を図形で描く。Target: シートまたはグループ (左上が 0,0)。Spec: Get-XRayTraceMapLegendLayout / Get-XRayTraceMapTimeLayout の戻り値
-    # 作った図形は Spec に覚えておき、同じ Spec を使う次のシートではそのまま追加する (図形は書き出すまで変わらない)
+    # 作った図形は Spec に覚えておき、同じ Spec を使う次のシートではそのまま追加する (C# 版と PowerShell 版の型が一致するときだけ再利用する)
     param($Target, $Spec, $Theme)
-    if ($null -ne $Spec.Shapes) { $Target.Shapes.AddRange($Spec.Shapes); return }
+    $isNative = [bool]$script:XlsxSerializerReady
+    if ($null -ne $Spec.Shapes -and $Spec.ShapesNative -eq $isNative) { $Target.Shapes.AddRange($Spec.Shapes); return }
     $before = $Target.Shapes.Count
     $font = $Theme.Font
     foreach ($it in $Spec.Items) {
@@ -2010,4 +2017,5 @@ function Add-XRayTraceMapItems {
         }
     }
     $Spec.Shapes = [object[]]$Target.Shapes.GetRange($before, $Target.Shapes.Count - $before).ToArray()
+    $Spec.ShapesNative = $isNative
 }

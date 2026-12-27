@@ -280,7 +280,7 @@ function Write-XRayTraceMapSection {
     $mapRows = [int][math]::Ceiling([math]::Max($panelH * 1.025 + 6.0, $layout.Height * 1.025 + 2.0) / $rowPx)
     $height = $mapRows * $rowPx
     $note = 'このトレースの Raw data から、X-Ray コンソールのトレースマップを再現した図です。図の数字は概数 (10 ms 以上は整数ミリ秒、1 秒以上は秒) なので、正確な値はタイムラインで確認してください。' +
-        'DB のプール借り受け・接続は矢印にせず、サービスの「DB 接続」の時間に含めます。'
+        'DB のプール借り受け・接続は矢印にせず、サービスの「自身の処理」(うち DB 接続) の時間に含めます。'
     Write-XRaySectionTitle -Ws $Ws -Row $Row -Text 'トレースマップ' -Note $note -LastCol $LastCol -Theme $T
     if ($null -ne $timeSpec) {
         $timeGroup = Add-XlsxShapeGroup -Sheet $Ws -Col 1 -Row $first -OffsetX 6 -OffsetY 4 -Width $timeSpec.Width -Height $timeSpec.Height -Name 'Trace map time' -Description 'どこで時間がかかったか (場所ごとの自己時間)'
@@ -308,7 +308,7 @@ function Write-XRayTraceMapSection {
         Add-XRayTraceMapShapes -Target $map -Layout $layout -Theme $T
     } else {
         # 図にできるノードがない (空のグループは Excel が修復対象にするため作らない)
-        Set-XlsxCell -Sheet $Ws -Row $first -Col 3 -Value '図にできる呼び出しがありません (タイムラインを参照)' -AsText
+        Set-XlsxCell -Sheet $Ws -Row $first -Col 3 -Value 'トレースマップに表示できるサービスや呼び出しがありません (タイムラインを参照してください)' -AsText
         Set-XlsxStyle -Sheet $Ws -R1 $first -C1 3 -FontColor $T.Sub -FontSize 9
     }
     return [pscustomobject]@{ FirstRow = $first; LastRow = $last; Layout = $layout; Services = $services; Calls = $calls; Height = $height }
@@ -440,8 +440,8 @@ function Write-TraceSheet {
         return $text
     }
     $borrowText = & $fmtStat $st['DbBorrow']
-    # 数えるのは「しきい値以上かかり、内側に初期接続の記録がない」借り受けだけ。「{0}ms 以上」だけでは、初期接続を伴う借り受けも含むように読めて件数が合わない
-    if ($an.SlowBorrows -gt 0) { $borrowText += ('   (うち {0}ms 以上かかり、初期接続の記録がないもの: {1} 件)' -f $an.SlowBorrowMs, $an.SlowBorrows) }
+    # 数えるのは「しきい値以上かかり、内側に初期接続の記録がない」借り受けだけ。「{0} ms 以上」だけでは、初期接続を伴う借り受けも含むように読めて件数が合わない
+    if ($an.SlowBorrows -gt 0) { $borrowText += ('   (うち {0} ms 以上かかり、初期接続の記録がないもの: {1} 件)' -f $an.SlowBorrowMs, $an.SlowBorrows) }
     $connectText = & $fmtStat $st['DbConnect']
     $summary = [System.Collections.Generic.List[object]]::new()
     $summary.Add(@($null, 'ソースファイル', (ConvertTo-CellText $Model.SourceName -SingleLine)))
@@ -625,7 +625,7 @@ function Write-TraceSheet {
     Write-XRaySectionTitle -Ws $Ws -Row $row -Text 'エラー / 例外' -Note 'Fault・Error・Throttle のノードと、例外 (cause) が記録されたノードです。No はタイムラインの No と同じです。' -LastCol $lastCol -Theme $T
     $row++
     $eh = [System.Collections.Generic.List[object]]::new()
-    $eh.Add(@('No', '名前', '分類', '状態', '例外の種類 : メッセージ  (次の行はスタックの上位 32 フレーム。残りは詳細属性の cause)'))
+    $eh.Add(@('No', '名前', '分類', '状態', '例外の種類 : メッセージ  (次行はスタック上位 32 フレーム。残りは詳細属性の cause を参照)'))
     [void](Write-XlsxRows -Sheet $Ws -Row $row -Col 1 -Rows $eh -AsText -HeaderRows 1)
     Set-XRayHeaderRow -Ws $Ws -Row $row -C1 1 -C2 $lastCol -Theme $T
     $row++
@@ -684,6 +684,7 @@ function Write-TraceSheet {
         # D〜H に 1 行で入らないキーの行 (detailRows の位置) と折り返した行数。値 (I 列から右へ表示) の手前でキーが切れないよう、D〜H を結合して折り返す
         $wrapRows = [System.Collections.Generic.List[int]]::new()
         $wrapLines = [System.Collections.Generic.List[int]]::new()
+        $needWrapCheck = $keyMax -gt $keyAvail
         $detailRows = @(for ($ni = 0; $ni -lt $nodes.Count; $ni++) {
                 $n = $nodes[$ni]
                 $firstOfNode = $true
@@ -691,11 +692,13 @@ function Write-TraceSheet {
                     $key = [string]$kv[0]; $val = [string]$kv[1]
                     if ($key.Length -gt 32000 -or $key -match $rx) { $key = ConvertTo-CellText $key -SingleLine }
                     if ($val.Length -gt 32000 -or $val -match $rx) { $val = ConvertTo-CellText $val -SingleLine }
-                    $kw = $keyWidths[$key]
-                    if ($null -eq $kw) { $kw = Get-XRayTextWidth $key }
-                    if ($kw -gt $keyAvail) {
-                        $wrapRows.Add($detailCount)
-                        $wrapLines.Add([int][math]::Min($script:XRayDetailKeyMaxLines, [math]::Ceiling($kw / $keyAvail)))
+                    if ($needWrapCheck) {
+                        $kw = $keyWidths[$key]
+                        if ($null -eq $kw) { $kw = Get-XRayTextWidth $key }
+                        if ($kw -gt $keyAvail) {
+                            $wrapRows.Add($detailCount)
+                            $wrapLines.Add([int][math]::Min($script:XRayDetailKeyMaxLines, [math]::Ceiling($kw / $keyAvail)))
+                        }
                     }
                     if ($firstOfNode) {
                         $nm = [string]$n.Name
@@ -791,7 +794,7 @@ function Write-IndexSheet {
     Set-XlsxCell -Sheet $Ws -Row 2 -Col 1 -Value ('{0} トレース' -f $IndexRows.Count) -AsText
     Set-XlsxStyle -Sheet $Ws -R1 2 -C1 1 -FontSize 18 -Bold $true
     Set-XlsxRowHeight -Sheet $Ws -Row 2 -Height 30
-    Set-XlsxCell -Sheet $Ws -Row 3 -Col 1 -Value ('作成 {0:yyyy-MM-dd HH:mm}   ·   シート名をクリックすると各トレースへ移動します   ·   所要[ms] は経過時間、分類ごとの [ms] は自己時間の合計です。空欄は、その分類の処理はあるものの自己時間を算出できなかったことを示します。DB初期接続[件] は件数です。' -f (Get-Date)) -AsText
+    Set-XlsxCell -Sheet $Ws -Row 3 -Col 1 -Value ('作成 {0:yyyy-MM-dd HH:mm}   ·   シート名をクリックすると各トレースへ移動します   ·   所要[ms] は経過時間、分類ごとの [ms] は自己時間の合計です。空欄は、その分類の処理はあるものの自己時間を算出できなかったことを示します。DB初期接続[件] は物理接続の新規作成と判定された件数です。' -f (Get-Date)) -AsText
     Set-XlsxStyle -Sheet $Ws -R1 3 -C1 1 -FontColor $T.Sub
 
     # 列: トレースの情報 → 分類ごとの自己時間 (分類の定義 XRayCategoryDefs の順。見出しは IndexTitle) → DB 初期接続の件数 → ノード数 → URL・ファイル

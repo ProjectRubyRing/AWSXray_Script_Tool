@@ -33,7 +33,7 @@ Open-XRayWarmUpGate
 
 $root = Get-ToolRoot
 $cfg = Get-ToolConfig
-if (-not $PSBoundParameters.ContainsKey('SortBy')) { $SortBy = [string]$cfg.TraceListSortBy }
+if (-not $PSBoundParameters.ContainsKey('SortBy')) { $SortBy = ([string]$cfg.TraceListSortBy).Trim() }
 if ($SortBy -notin @('InputOrder', 'ResponseTime', 'Duration')) { throw 'TraceListSortBy は InputOrder、ResponseTime、Duration のいずれかを指定してください。' }
 if (-not $Region) { $Region = [string]$cfg.Region }
 $Region = $Region.Trim()
@@ -119,8 +119,13 @@ function Read-TraceListRecords {
 }
 
 function New-TraceEntry {
-    # 一覧の 1 行 (空の値で初期化)
+    # 一覧の 1 行 (空の値で初期化)。C# 型を使えるときは [pscustomobject] の作成負荷を避ける
     param([string]$Source)
+    if ($script:XlsxSerializerReady) {
+        $entry = [XRayTool.TraceListEntry]::new()
+        $entry.Source = $Source
+        return $entry
+    }
     return [pscustomobject]@{
         TraceId = ''; Status = ''; Timestamp = ''; Age = ''; Method = ''; Url = ''; Code = $null
         ResponseMs = $null; DurationMs = $null; ClientIp = ''; Other = ''; Source = $Source
@@ -164,7 +169,8 @@ function ConvertTo-TraceEntry {
         if ($DashPlaceholderRx.IsMatch($c)) { continue }
         $mAge = $TimestampInCellRx.Match($c)
         if ($mAge.Success -and -not $e.Timestamp) {
-            $e.Age = $mAge.Groups[1].Value.Trim()
+            $agePart = $mAge.Groups[1].Value.Trim()
+            if (-not $e.Age -and $agePart) { $e.Age = $agePart }
             $e.Timestamp = $mAge.Groups[2].Value.Trim()
             continue
         }
@@ -314,80 +320,152 @@ function Read-TabularTraceEntries {
         $rxFullId = $script:IdFullRx
         $idColumn = [array]::IndexOf($fields, 'TraceId')
         $idHeader = $header[$idColumn].Trim()
-        $baseFields = [string[]]::new($fields.Count); $checked = [bool[]]::new($fields.Count); $isTime = [bool[]]::new($fields.Count)
-        for ($i = 0; $i -lt $fields.Count; $i++) {
-            $baseFields[$i] = $fields[$i] -replace 'Number\z'
-            $isTime[$i] = $baseFields[$i] -eq 'ResponseMs' -or $baseFields[$i] -eq 'DurationMs'
-            $checked[$i] = $isTime[$i] -or $baseFields[$i] -eq 'Code'
-        }
+        $useEntryClass = Initialize-XlsxSerializer
         while ($true) {
             if ($isTsv) {
                 if ($tsvPos -ge $tsvLines.Count) { break }
                 $ln = $tsvLines[$tsvPos]; $tsvPos++
                 if ($ln -notmatch '\S') { continue }
                 # 性能: 引用符の無い行 (ほとんどの行) は分割するだけでよい (前後の空白は下で除く)
-                if ($ln -match '"') { $values = Split-TsvLineFields $ln } else { $values = $ln.Split($tab) }
+                if ($ln -match '"') {
+                    $values = Split-TsvLineFields $ln
+                    $blank = $true
+                    foreach ($v in $values) { if ($v -match '\S') { $blank = $false; break } }
+                    if ($blank) { continue }
+                } else { $values = $ln.Split($tab) }
             } else {
                 if ($parser.EndOfData) { break }
                 try { $values = $parser.ReadFields() }
                 catch [Microsoft.VisualBasic.FileIO.MalformedLineException] { $invalid++; continue }
+                if ($null -eq $values) { continue }
+                $blank = $true
+                foreach ($v in $values) { if ($v -match '\S') { $blank = $false; break } }
+                if ($blank) { continue }
             }
-            if ($null -eq $values) { continue }
-            $blank = $true
-            foreach ($v in $values) { if ($v -match '\S') { $blank = $false; break } }
-            if ($blank) { continue }
             # 区切り文字の無い 1 項目だけの行 (ページごとに一緒にコピーされた表のタイトルなど) はデータではないので読み飛ばす
             if ($values.Count -eq 1 -and $header.Count -gt 1 -and $null -eq (Get-TraceIdKind $values[0])) { continue }
             if ($values.Count -ne $header.Count) { $invalid++; continue }
             # 複数ページを追記したファイルには途中にも同じ見出しが入る。
-            if ($values[$idColumn].Trim() -eq $idHeader -and (Test-SameHeaderRow $values $header)) { continue }
-            $e = New-TraceEntry $Source
-            $other = [System.Collections.Generic.List[string]]::new()
+            $idVal = $values[$idColumn].Trim()
+            if ($idVal -eq $idHeader -and (Test-SameHeaderRow $values $header)) { continue }
+            # トレース ID が不正・空の行は他列の警告を出す前に除外する (除外行に対する誤警告・二重計上を防ぐ)
+            $traceIdVal = ''
+            $idAbbrev = $false
+            if ($idVal -match $rxFullId) { $traceIdVal = $idVal.ToLowerInvariant() }
+            elseif ((Get-TraceIdKind $idVal) -eq 'abbreviated') { $traceIdVal = $idVal; $idAbbrev = $true }
+            else { $invalid++; continue }
+
+            if ($useEntryClass) {
+                $e = [XRayTool.TraceListEntry]::new()
+                $e.Source = $Source
+            } else {
+                $e = New-TraceEntry $Source
+            }
+            $e.TraceId = $traceIdVal
+            $e.IdAbbreviated = $idAbbrev
+            $other = $null
             for ($i = 0; $i -lt $values.Count; $i++) {
+                if ($i -eq $idColumn) { continue }
                 $v = $values[$i].Trim()
                 if (-not $v) { continue }
                 # AWS コンソールで値が無いセルのハイフン表記 ("-" / "—" 等) は欠測として扱う (未知列はそのまま保持)
                 $field = $fields[$i]
-                if ($field -and $v -match $DashPlaceholderRx) { continue }
-                if ($field -eq 'ResponseMs' -or $field -eq 'DurationMs') {
+                if ($field -and $v.Length -le 2 -and ($v -ceq '-' -or $v -ceq '--' -or $v -ceq '–' -or $v -ceq '—')) { continue }
+                if ($field -eq 'ResponseMs') {
                     $ms = $MsCache[$v]
                     if ($null -eq $ms) { $ms = ConvertTo-Ms $v; if ($null -ne $ms) { $MsCache[$v] = $ms } }
-                    $e.$field = $ms
+                    if ($null -eq $ms) {
+                        if ($null -eq $other) { $other = [System.Collections.Generic.List[string]]::new() }
+                        $other.Add(('{0} を読み取れません: {1}' -f $header[$i], $v))
+                        $script:TraceListInvalidRows++
+                        Write-Warning ('{0}: 「{1}」の値を読み取れないため、空欄として扱います: {2}' -f $Source, $header[$i], $v)
+                    } else {
+                        $e.ResponseMs = $ms
+                        if ($v[0] -eq '<') {
+                            if ($null -eq $other) { $other = [System.Collections.Generic.List[string]]::new() }
+                            $other.Add(('{0}: {1} (上限値で集計)' -f $header[$i], $v))
+                        }
+                    }
+                } elseif ($field -eq 'DurationMs') {
+                    $ms = $MsCache[$v]
+                    if ($null -eq $ms) { $ms = ConvertTo-Ms $v; if ($null -ne $ms) { $MsCache[$v] = $ms } }
+                    if ($null -eq $ms) {
+                        if ($null -eq $other) { $other = [System.Collections.Generic.List[string]]::new() }
+                        $other.Add(('{0} を読み取れません: {1}' -f $header[$i], $v))
+                        $script:TraceListInvalidRows++
+                        Write-Warning ('{0}: 「{1}」の値を読み取れないため、空欄として扱います: {2}' -f $Source, $header[$i], $v)
+                    } else {
+                        $e.DurationMs = $ms
+                        if ($v[0] -eq '<') {
+                            if ($null -eq $other) { $other = [System.Collections.Generic.List[string]]::new() }
+                            $other.Add(('{0}: {1} (上限値で集計)' -f $header[$i], $v))
+                        }
+                    }
                 } else {
                     switch ($field) {
-                        'TraceId' {
-                            if ($v -match $rxFullId) { $e.TraceId = $v.ToLowerInvariant() }
-                            elseif ((Get-TraceIdKind $v) -eq 'abbreviated') { $e.TraceId = $v; $e.IdAbbreviated = $true }
-                        }
-                        'Code' { if ($v -match '^[1-5]\d{2}\z') { $e.Code = [int]$v } }
+                        'Status' { $e.Status = $v }
+                        'Age' { $e.Age = $v }
                         'Method' { $e.Method = $v.ToUpperInvariant() }
-                        'ResponseMsNumber' { $e.ResponseMs = ConvertTo-TraceListMsNumber $v }
-                        'DurationMsNumber' { $e.DurationMs = ConvertTo-TraceListMsNumber $v }
+                        'Url' { $e.Url = $v }
+                        'ClientIp' { $e.ClientIp = $v }
+                        'Code' {
+                            if ($v -match '^[1-5]\d{2}\z') { $e.Code = [int]$v }
+                            else {
+                                if ($null -eq $other) { $other = [System.Collections.Generic.List[string]]::new() }
+                                $other.Add(('{0} を読み取れません: {1}' -f $header[$i], $v))
+                                $script:TraceListInvalidRows++
+                                Write-Warning ('{0}: 「{1}」の値を読み取れないため、空欄として扱います: {2}' -f $Source, $header[$i], $v)
+                            }
+                        }
+                        'ResponseMsNumber' {
+                            $ms = ConvertTo-TraceListMsNumber $v
+                            if ($null -eq $ms) {
+                                if ($null -eq $other) { $other = [System.Collections.Generic.List[string]]::new() }
+                                $other.Add(('{0} を読み取れません: {1}' -f $header[$i], $v))
+                                $script:TraceListInvalidRows++
+                                Write-Warning ('{0}: 「{1}」の値を読み取れないため、空欄として扱います: {2}' -f $Source, $header[$i], $v)
+                            } else {
+                                $e.ResponseMs = $ms
+                                if ($v[0] -eq '<') {
+                                    if ($null -eq $other) { $other = [System.Collections.Generic.List[string]]::new() }
+                                    $other.Add(('{0}: {1} (上限値で集計)' -f $header[$i], $v))
+                                }
+                            }
+                        }
+                        'DurationMsNumber' {
+                            $ms = ConvertTo-TraceListMsNumber $v
+                            if ($null -eq $ms) {
+                                if ($null -eq $other) { $other = [System.Collections.Generic.List[string]]::new() }
+                                $other.Add(('{0} を読み取れません: {1}' -f $header[$i], $v))
+                                $script:TraceListInvalidRows++
+                                Write-Warning ('{0}: 「{1}」の値を読み取れないため、空欄として扱います: {2}' -f $Source, $header[$i], $v)
+                            } else {
+                                $e.DurationMs = $ms
+                                if ($v[0] -eq '<') {
+                                    if ($null -eq $other) { $other = [System.Collections.Generic.List[string]]::new() }
+                                    $other.Add(('{0}: {1} (上限値で集計)' -f $header[$i], $v))
+                                }
+                            }
+                        }
                         'Timestamp' {
-                            if ($v -match $TimestampInCellRx) {
-                                $e.Timestamp = $Matches[2].Trim()
-                                if (-not $e.Age) { $e.Age = $Matches[1].Trim() }
-                            } elseif ($v -match $TimestampFirstInCellRx) {
-                                $e.Timestamp = $Matches[1].Trim()
-                                if (-not $e.Age) { $e.Age = $Matches[2].Trim() }
+                            if ($v.IndexOf('(') -ge 0) {
+                                if ($v -match $TimestampInCellRx) {
+                                    $e.Timestamp = $Matches[2].Trim()
+                                    if (-not $e.Age) { $e.Age = $Matches[1].Trim() }
+                                } elseif ($v -match $TimestampFirstInCellRx) {
+                                    $e.Timestamp = $Matches[1].Trim()
+                                    if (-not $e.Age) { $e.Age = $Matches[2].Trim() }
+                                } else { $e.Timestamp = $v }
                             } else { $e.Timestamp = $v }
                         }
                         default {
-                            if ($field) { $e.$field = $v }
-                            else { $other.Add($v) }
+                            if ($null -eq $other) { $other = [System.Collections.Generic.List[string]]::new() }
+                            $other.Add($v)
                         }
                     }
                 }
-                if ($checked[$i] -and $null -eq $e.($baseFields[$i])) {
-                    $other.Add(('{0} を読み取れません: {1}' -f $header[$i], $v))
-                    $script:TraceListInvalidRows++
-                    Write-Warning ('{0}: 「{1}」の値を読み取れないため、空欄として扱います: {2}' -f $Source, $header[$i], $v)
-                } elseif ($isTime[$i] -and $v.StartsWith('<', [StringComparison]::Ordinal)) {
-                    $other.Add(('{0}: {1} (上限値で集計)' -f $header[$i], $v))
-                }
             }
-            if (-not $e.TraceId) { $invalid++; continue }
-            $e.Other = $other -join ' ; '
+            if ($null -ne $other) { $e.Other = $other -join ' ; ' }
             $e
         }
         $script:TraceListInvalidRows += $invalid
@@ -564,9 +642,9 @@ if ($abbrevCount -gt 0) {
         $patterns["$left-$right"] = @($left, $right)
         $lookups[($parts -join '...')] = [pscustomobject]@{ Hits = 0; Id = '' }
     }
-    foreach ($pattern in $patterns.psbase.Values) {
+    foreach ($pattern in $patterns.get_Values()) {
         $left = $pattern[0]; $right = $pattern[1]
-        foreach ($candidate in $known.psbase.Keys) {
+        foreach ($candidate in $known.get_Keys()) {
             $key = $candidate.Substring(0, $left) + '...' + $candidate.Substring($candidate.Length - $right)
             $hit = $lookups[$key]
             if ($null -ne $hit) { $hit.Hits++; $hit.Id = $candidate }
@@ -615,7 +693,7 @@ foreach ($e in $entries) {
 }
 $summaryRows = [System.Collections.Generic.List[object]]::new()
 $summaryRows.Add(@('メソッド + URL (クエリ文字列を除く)', '件数', 'Fault', 'Error', 'Throttle', '平均応答[ms]', '最小[ms]', 'P95[ms]', '最大[ms]', '応答時間の集計件数'))
-foreach ($k in ($groups.psbase.Keys | Sort-Object { - $groups[$_].Count }, { $_ })) {
+foreach ($k in ($groups.get_Keys() | Sort-Object { - $groups[$_].Count }, { $_ })) {
     $g = $groups[$k]
     $rt = $g.Times
     $avg = $null; $min = $null; $max = $null; $p95 = $null
@@ -672,28 +750,38 @@ $OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -WriteW
     # リンク先は ID の部分だけが行ごとに違う (URL の組み立てと検査は 1 回だけ)。リンクを付ける ID は、読み込んだときに完全な形式と確かめて小文字にしてある
     $sampleId = '1-00000000-000000000000000000000000'
     $urlPrefix = (Get-XRayConsoleTraceUrl $Region $sampleId).Replace($sampleId, '')
+    $useNativeLink = [bool]$script:XlsxSerializerReady
     $no = 0
     $dataRows = @(foreach ($e in $entries) {
             $no++
-            $idCell = $e.TraceId
+            $idStr = [string]$e.TraceId
+            $idCell = $idStr
             $linkId = $null
-            if (-not $e.IdAbbreviated) { $linkId = $e.TraceId } elseif ($e.ResolvedId) { $linkId = $e.ResolvedId }
+            if (-not $e.IdAbbreviated) { $linkId = $idStr } elseif ($e.ResolvedId) { $linkId = $e.ResolvedId }
             if ($linkId) {
-                $formula = New-XRayLinkFormula ($urlPrefix + $linkId) ([string]$e.TraceId)
-                if ($formula) { $idCell = $formula }
+                $loc = $urlPrefix + $linkId
+                if ($useNativeLink -and $loc.Length -le 255 -and $idStr.Length -le 255 -and $idStr -notmatch $rx) {
+                    $idCell = [XRayTool.LinkFormula]::new($loc, $idStr, '=HYPERLINK("' + $loc + '","' + $idStr.Replace('"', '""') + '")')
+                } else {
+                    $formula = New-XRayLinkFormula $loc $idStr
+                    if ($formula) { $idCell = $formula }
+                }
             }
-            $texts = @($e.Timestamp, $e.Age, $e.Url, $e.Other, $e.Source, $e.IdNote)
-            for ($k = 0; $k -lt 6; $k++) {
-                $s = [string]$texts[$k]
-                if ($s.Length -gt 32000 -or $s -match $rx) { $s = ConvertTo-CellText $s -SingleLine }
-                $texts[$k] = $s
+            $ts = [string]$e.Timestamp; if ($ts.Length -gt 32000 -or $ts -match $rx) { $ts = ConvertTo-CellText $ts -SingleLine }
+            $ag = [string]$e.Age; if ($ag.Length -gt 32000 -or $ag -match $rx) { $ag = ConvertTo-CellText $ag -SingleLine }
+            $ul = [string]$e.Url; if ($ul.Length -gt 32000 -or $ul -match $rx) { $ul = ConvertTo-CellText $ul -SingleLine }
+            $ot = [string]$e.Other; if ($ot.Length -gt 32000 -or $ot -match $rx) { $ot = ConvertTo-CellText $ot -SingleLine }
+            $sr = [string]$e.Source; if ($sr.Length -gt 32000 -or $sr -match $rx) { $sr = ConvertTo-CellText $sr -SingleLine }
+            if ($withIdNote) {
+                $nt = [string]$e.IdNote; if ($nt.Length -gt 32000 -or $nt -match $rx) { $nt = ConvertTo-CellText $nt -SingleLine }
+                , @($no, $idCell, $e.Status, $ts, $ag, $e.Method, $ul, $e.Code, $e.ResponseMs, $e.DurationMs, $e.ClientIp, $ot, $sr, $nt)
+            } else {
+                , @($no, $idCell, $e.Status, $ts, $ag, $e.Method, $ul, $e.Code, $e.ResponseMs, $e.DurationMs, $e.ClientIp, $ot, $sr)
             }
-            $line = @($no, $idCell, $e.Status, $texts[0], $texts[1], $e.Method, $texts[2],
-                $e.Code, $e.ResponseMs, $e.DurationMs, $e.ClientIp, $texts[3], $texts[4])
-            if ($withIdNote) { $line += $texts[5] }
-            , $line
         })
-    $rows = @(, $headerRow) + $dataRows
+    $rows = [object[]]::new($dataRows.Count + 1)
+    $rows[0] = $headerRow
+    if ($dataRows.Count -gt 0) { [Array]::Copy($dataRows, 0, $rows, 1, $dataRows.Count) }
     $rng = Write-XlsxRows -Sheet $ws -Row 1 -Col 1 -Rows $rows -AsText -HeaderRows 1 -FormulaColumns @(1)
     $last = $rows.Count
     Set-XlsxStyle -Sheet $ws -R1 2 -C1 9 -R2 $last -C2 10 -NumFmt '#,##0.0_)'

@@ -54,7 +54,7 @@ if (-not $OutputPath) { $OutputPath = Join-Path (Join-Path $root 'output') ('XRa
 $OutputPath = Resolve-ToolPath $OutputPath
 if ([IO.Path]::GetExtension($OutputPath) -ne '.xlsx') { throw '出力には .xlsx ファイルを指定してください。' }
 if (-not $Force -and (Test-Path -LiteralPath $OutputPath)) { throw "同じ名前のファイルが既にあります。別の名前を指定するか、上書きする場合は -Force を付けてください: $OutputPath" }
-if ($Buckets -le 0) { $Buckets = [int]$cfg.TimelineBuckets }
+if ($Buckets -le 0) { $Buckets = [int][math]::Max(10.0, [math]::Min(200.0, [math]::Round([double]$cfg.TimelineBuckets))) }
 if ($Buckets -lt 10) { $Buckets = 10 }
 if ($Buckets -gt 200) { $Buckets = 200 }
 if ($SlowBorrowMs -lt 0) { $SlowBorrowMs = [double]$cfg.SlowBorrowMs }
@@ -120,6 +120,9 @@ try {
         try {
             if ($Clipboard) {
                 $clip = Get-Clipboard -Raw
+                if ([string]::IsNullOrWhiteSpace($clip)) {
+                    throw 'クリップボードが空です。X-Ray のトレース詳細で「Raw data」全体をコピーしてから再実行してください。'
+                }
                 if ((Get-ClipboardContentKind $clip) -eq 'tracelist') {
                     throw 'トレース一覧のようです。3_FormatTraceList_Clipboard.bat で整形してください。'
                 }

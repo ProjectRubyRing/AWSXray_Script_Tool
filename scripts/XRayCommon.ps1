@@ -16,9 +16,16 @@ function Read-ToolDataFile {
     $tokens = $null; $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseInput((Read-ToolTextFile -Path $Path), [ref]$tokens, [ref]$errors)
     if ($null -ne $errors -and $errors.Count -gt 0) { throw ('{0} の書き方が正しくありません ({1} 行目): {2}' -f $Path, $errors[0].Extent.StartLineNumber, $errors[0].Message) }
-    $hash = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.HashtableAst] }, $false)
+    $stmts = $ast.EndBlock.Statements
+    if ($null -ne $ast.BeginBlock -or $null -ne $ast.ProcessBlock -or $null -eq $stmts -or $stmts.Count -ne 1) {
+        throw ('{0} には @{{ ... }} の設定だけを記述してください。' -f $Path)
+    }
+    $pipe = $stmts[0] -as [System.Management.Automation.Language.PipelineAst]
+    $expr = if ($null -ne $pipe -and $pipe.PipelineElements.Count -eq 1) { $pipe.PipelineElements[0] -as [System.Management.Automation.Language.CommandExpressionAst] } else { $null }
+    $hash = if ($null -ne $expr) { $expr.Expression -as [System.Management.Automation.Language.HashtableAst] } else { $null }
     if ($null -eq $hash) { throw ('{0} に @{{ ... }} の設定がありません。' -f $Path) }
-    return $hash.SafeGetValue()
+    try { return $hash.SafeGetValue() }
+    catch { throw ('{0} には定数 (文字列・数値・$true/$false・配列) のみ指定できます: {1}' -f $Path, $_.Exception.Message) }
 }
 
 function Get-ToolConfig {
@@ -29,7 +36,7 @@ function Get-ToolConfig {
     $path = Join-Path (Get-ToolRoot) 'config.psd1'
     if (Test-Path -LiteralPath $path) {
         $user = Read-ToolDataFile -Path $path
-        foreach ($k in $user.psbase.Keys) { $cfg[$k] = $user[$k] }
+        foreach ($k in $user.get_Keys()) { $cfg[$k] = $user[$k] }
     }
     # 真偽の設定を 'false' のような文字列で書いても意図どおりにする ([bool]'false' は空でない文字列なので $true になる)
     foreach ($k in @('OpenOutput', 'ClipboardSound', 'TraceMap')) { $cfg[$k] = ConvertTo-ToolBool -Value $cfg[$k] -Name $k }
@@ -176,7 +183,8 @@ function ConvertFrom-JsonText {
     $p = @{ AsHashtable = $true; Depth = 1000 }
     # 日時らしい文字列を DateTime に変換させない (PowerShell 7.5 以降)
     if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $p['DateKind'] = 'String' }
-    return , (ConvertFrom-Json -InputObject $Text -NoEnumerate @p)
+    try { return , (ConvertFrom-Json -InputObject $Text -NoEnumerate @p) }
+    catch { throw (Get-XRayJsonErrorText '') }
 }
 
 function Get-XRayJsonErrorText {
@@ -302,7 +310,10 @@ function Get-XRayClipboardJsonText {
         $idx = $trim.IndexOfAny([char[]]@('{', '['), $pos)
         if ($idx -lt 0) { break }
         if ($trim[$idx] -eq '{') { $start = $idx; break }
-        $after = if ($idx + 1 -lt $len) { $trim.Substring($idx + 1, [math]::Min(16, $len - $idx - 1)) } else { '' }
+        # 整形された配列のインデント・改行が長くても先頭の JSON 値を見落とさないよう、空白を読み飛ばしてから判定する
+        $ws = $idx + 1
+        while ($ws -lt $len -and [char]::IsWhiteSpace($trim[$ws])) { $ws++ }
+        $after = if ($ws -lt $len) { $trim.Substring($ws, [math]::Min(6, $len - $ws)) } else { '' }
         if ($script:JsonArrayValueStartRx.IsMatch($after)) { $start = $idx; break }
         $pos = $idx + 1
     }
@@ -368,9 +379,10 @@ function Get-ClipboardContentKind {
 function Test-XRayRawDataText {
     # X-Ray の Raw data に出てくるキー (Document の中では \"start_time\": のようにエスケープされる) を含むか。
     # 自動取り込み中にコピーした他の JSON やプログラムの一部を、「取り込めない Raw data」として警告しないために使う
-    # (途中で切れた Raw data にもこれらのキーは残るので、そちらは従来どおり知らせる)
+    # (途中で切れた Raw data にもこれらのキーや X-Ray 形式の Id は残るので、そちらは従来どおり知らせる)
     param([string]$Text)
-    return $Text -cmatch '(?:Segments|Traces|UnprocessedTraceIds|Document|trace_id|start_time|subsegments)\\*"\s*:'
+    return ($Text -cmatch '\\*"(?:Segments|Traces|UnprocessedTraceIds|Document|trace_id|start_time|subsegments|LimitExceeded)\\*"\s*:' -or
+        $Text -cmatch '\\*"Id\\*"\s*:\s*\\*"1-[0-9a-fA-F]{8}-[0-9a-fA-F]{24}\\*"')
 }
 
 # ---------------------------------------------------------------- クリップボードの監視 (1_SaveRawJsonFromClipboard)
@@ -650,7 +662,7 @@ function New-XRayNode {
             # OpenTelemetry 形式の DB クエリ文字列 (metadata / annotations の db.query.text / db.statement) も表示する
             $meta = $src['metadata']
             if ($meta -is $IDict) {
-                foreach ($mns in $meta.psbase.Keys) {
+                foreach ($mns in $meta.get_Keys()) {
                     $md = $meta[$mns]
                     if ($md -isnot $IDict) { continue }
                     $q = $md['db.query.text']
@@ -922,10 +934,10 @@ function Get-XRaySortedKeys {
     # 辞書のキーを文字列として昇順に並べる (Sort-Object と同じ「カルチャ依存・大文字小文字を区別しない」順)。
     # 性能: Sort-Object のパイプラインは 1 回ごとの起動コストが大きく、属性の多いトレースで支配的だった。
     param($Dict)
-    # ユーザー属性に Keys や Count があっても辞書本体のプロパティを参照する。
-    $keys = [string[]]::new($Dict.psbase.Count)
+    # ユーザー属性に Keys や Count があっても辞書本体のプロパティを参照する (.get_Keys() / .get_Count() は .psbase の PSObject ラップを避ける)。
+    $keys = [string[]]::new($Dict.get_Count())
     $i = 0
-    foreach ($k in $Dict.psbase.Keys) { $keys[$i] = [string]$k; $i++ }
+    foreach ($k in $Dict.get_Keys()) { $keys[$i] = [string]$k; $i++ }
     if ($keys.Count -gt 1) { [Array]::Sort($keys, $script:XRayKeyComparer) }
     return , $keys
 }
@@ -984,11 +996,11 @@ function Expand-XRayDetailRows {
                 if ($v -is [string]) { , @($p, $v); continue }
                 if ($v -is [bool]) { if ($v) { , @($p, 'true') } else { , @($p, 'false') }; continue }
                 if ($v -is $IDict) {
-                    $cnt = $v.psbase.Count
+                    $cnt = $v.get_Count()
                     if ($cnt -eq 0) { , @($p, '{}'); continue }
                     # ユーザー属性に Keys や Count があっても辞書本体のプロパティを参照する
                     $ks = [string[]]::new($cnt); $j = 0
-                    foreach ($key in $v.psbase.Keys) { $ks[$j] = [string]$key; $j++ }
+                    foreach ($key in $v.get_Keys()) { $ks[$j] = [string]$key; $j++ }
                     if ($cnt -gt 1) { [Array]::Sort($ks, $cmp) }
                     $up = @($prefix, $list, $pos, $dict, $up)
                     $prefix = $p; $list = $ks; $pos = 0; $dict = $v
@@ -1131,12 +1143,16 @@ function New-XRayLinkFormula {
     $loc = $script:XRayAnyCtrlRegex.Replace($Location, '')
     $txt = $script:XRayAnyCtrlRegex.Replace(([string]$Text), ' ')
     if ([string]::IsNullOrEmpty($loc) -or $loc.Length -gt 255 -or $txt.Length -gt 255) { return $null }
-    # 入力に同じ数式文字列があっても区別できるよう、生成したリンクだけに型名を持たせる。
+    # 入力に同じ数式文字列があっても区別できるよう、生成したリンクだけに専用の型を持たせる。
+    $formula = '=HYPERLINK("' + $loc.Replace('"', '""') + '","' + $txt.Replace('"', '""') + '")'
+    if ($script:XlsxSerializerReady) {
+        return [XRayTool.LinkFormula]::new($loc, $txt, $formula)
+    }
     return [pscustomobject]@{
         PSTypeName = 'XRay.LinkFormula'
         Location   = $loc
         Text       = $txt
-        Formula    = '=HYPERLINK("' + $loc.Replace('"', '""') + '","' + $txt.Replace('"', '""') + '")'
+        Formula    = $formula
     }
 }
 

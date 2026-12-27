@@ -564,7 +564,7 @@ function Set-XlsxCell {
     if ($Value -is [string]) {
         $str = $Value
         if ($str.Length -gt 32000 -or $str -match $script:XRayCtrlRegex) { $str = ConvertTo-CellText $str }
-    } elseif ($Value.PSObject.TypeNames[0] -eq 'XRay.LinkFormula') {
+    } elseif (($script:XlsxSerializerReady -and $Value -is [XRayTool.LinkFormula]) -or $Value.PSObject.TypeNames[0] -eq 'XRay.LinkFormula') {
         $kind = [byte]3
         $f = [string]$Value.Formula
         if ($f.StartsWith('=')) { $f = $f.Substring(1) }
@@ -594,9 +594,48 @@ function Set-XlsxCell {
 function Write-XlsxRows {
     # object[] の配列を (Row, Col) 起点でシートに追加する。戻り値: @{ R1; C1; R2; C2; Ref }
     param($Sheet, [int]$Row, [int]$Col, $Rows, [switch]$AsText, [int]$HeaderRows = 0, [int[]]$FormulaColumns)
-    if ($Rows -is [System.Collections.Generic.List[object]]) { $list = $Rows.ToArray() } else { $list = @($Rows) }
+    if ($Rows -is [object[]]) { $list = $Rows }
+    elseif ($Rows -is [System.Collections.Generic.List[object]]) { $list = $Rows.ToArray() }
+    else { $list = @($Rows) }
     $rowCount = $list.Count
     if ($rowCount -eq 0) { return $null }
+
+    # 性能: C# が使えるときは最大列数・セルの走査・型判定・ブロック構築を 1 回の C# 呼び出しで行う (数万行で数十倍高速)。
+    # PowerShell の PSCustomObject が混在したときは null を返し、下の PowerShell 実装へフォールバックする。
+    $built = $null
+    if ($script:XlsxSerializerReady) {
+        $built = [XRayTool.XlsxRowBlockBuilder]::Build($list, $Row, $Col, [bool]$AsText, $HeaderRows, $FormulaColumns)
+    }
+    if ($null -ne $built) {
+        $maxC = $built.Block.ColCount
+        $lastRow = $Row + $rowCount - 1
+        $lastCol = $Col + $maxC - 1
+        if ($AsText) {
+            $dataRow = $Row + $HeaderRows
+            if ($HeaderRows -gt 0) {
+                Set-XlsxStyle -Sheet $Sheet -R1 $Row -C1 $Col -R2 ($dataRow - 1) -C2 $lastCol -NumFmt '@'
+            }
+            if ($dataRow -le $lastRow) {
+                $ck = $built.ColKinds
+                $j = 0
+                while ($j -lt $maxC) {
+                    $k = $j
+                    while ($k + 1 -lt $maxC -and $ck[$k + 1] -eq $ck[$j]) { $k++ }
+                    $nf = if ($ck[$j] -eq 0) { '@' } else { 'General' }
+                    Set-XlsxStyle -Sheet $Sheet -R1 $dataRow -C1 ($Col + $j) -R2 $lastRow -C2 ($Col + $k) -NumFmt $nf
+                    $j = $k + 1
+                }
+            }
+        }
+        $Sheet.RowBlocks.Add($built.Block)
+        if ($lastRow -gt $Sheet.MaxRow) { $Sheet.MaxRow = $lastRow }
+        if ($lastCol -gt $Sheet.MaxCol) { $Sheet.MaxCol = $lastCol }
+        return [pscustomobject]@{
+            R1 = $Row; C1 = $Col; R2 = $lastRow; C2 = $lastCol
+            Ref = Get-XRayAddress $Row $Col $lastRow $lastCol
+        }
+    }
+
     $maxC = 0
     foreach ($r in $list) { if ($r.Count -gt $maxC) { $maxC = $r.Count } }
     if ($maxC -eq 0) { return $null }
@@ -622,7 +661,7 @@ function Write-XlsxRows {
         for ($j = 0; $j -lt $n; $j++) {
             $v = $r[$j]
             if ($null -eq $v) { continue }
-            if ($isData -and $isFormula[$j] -and $v.PSObject.TypeNames[0] -eq 'XRay.LinkFormula') {
+            if ($isData -and $isFormula[$j] -and (($script:XlsxSerializerReady -and $v -is [XRayTool.LinkFormula]) -or $v.PSObject.TypeNames[0] -eq 'XRay.LinkFormula')) {
                 $f = [string]$v.Formula
                 if ($f.StartsWith('=')) { $f = $f.Substring(1) }
                 $kinds[$i, $j] = [byte]3
@@ -1289,12 +1328,13 @@ function Save-XlsxWorkbook {
         $zip = [System.IO.Compression.ZipArchive]::new($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
         try {
             # 1. 各シートとテーブルを先に書き出し、共有文字列・スタイル・dxf を確定させる
+            $utf8NoBom = [Text.UTF8Encoding]::new($false)
             for ($si = 0; $si -lt $Workbook.Sheets.Count; $si++) {
                 $ws = $Workbook.Sheets[$si]
                 $sheetNo = $si + 1
                 $pendingEntries = [System.Collections.Generic.List[object]]::new()
                 $sheetEntry = $zip.CreateEntry("xl/worksheets/sheet$sheetNo.xml", [System.IO.Compression.CompressionLevel]::Optimal)
-                $sw = [IO.StreamWriter]::new($sheetEntry.Open(), [Text.UTF8Encoding]::new($false))
+                $sw = [IO.StreamWriter]::new($sheetEntry.Open(), $utf8NoBom, 65536)
                 try {
                     $sw.Write('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
                     $sw.Write('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">')
@@ -1362,6 +1402,7 @@ function Save-XlsxWorkbook {
                         $csBlocks = [XRayTool.XlsxRowBlock[]]::new($ws.RowBlocks.Count)
                         for ($i = 0; $i -lt $ws.RowBlocks.Count; $i++) {
                             $b = $ws.RowBlocks[$i]
+                            if ($b -is [XRayTool.XlsxRowBlock]) { $csBlocks[$i] = $b; continue }
                             $cb = [XRayTool.XlsxRowBlock]::new()
                             $cb.Row = $b.Row; $cb.Col = $b.Col; $cb.RowCount = $b.RowCount; $cb.ColCount = $b.ColCount
                             $cb.Kinds = $b.Kinds; $cb.Strs = $b.Strs; $cb.Nums = $b.Nums; $cb.Displays = $b.Displays
@@ -1486,28 +1527,24 @@ function Save-XlsxWorkbook {
 
             # 2. xl/sharedStrings.xml
             $ssEntry = $zip.CreateEntry('xl/sharedStrings.xml', [System.IO.Compression.CompressionLevel]::Optimal)
-            $sw = [IO.StreamWriter]::new($ssEntry.Open(), [Text.UTF8Encoding]::new($false))
+            $sw = [IO.StreamWriter]::new($ssEntry.Open(), $utf8NoBom, 65536)
             try {
-                $sw.Write('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
-                $sw.Write('<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="')
-                $sw.Write($reg.SharedStringCount)
-                $sw.Write('" uniqueCount="')
-                $sw.Write($reg.SharedStrings.Count)
-                $sw.Write('">')
                 if ($useCs) {
-                    foreach ($s in $reg.SharedStrings) {
-                        $sw.Write('<si><t xml:space="preserve">')
-                        $sw.Write([XRayTool.XlsxStyleRegistry]::EscapeSharedString($s))
-                        $sw.Write('</t></si>')
-                    }
+                    [XRayTool.XlsxSheetWriter]::WriteSharedStrings($sw, $reg)
                 } else {
+                    $sw.Write('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
+                    $sw.Write('<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="')
+                    $sw.Write($reg.SharedStringCount)
+                    $sw.Write('" uniqueCount="')
+                    $sw.Write($reg.SharedStrings.Count)
+                    $sw.Write('">')
                     foreach ($s in $reg.SharedStrings) {
                         $sw.Write('<si><t xml:space="preserve">')
                         $sw.Write((ConvertTo-XlsxXmlText $s -SharedString))
                         $sw.Write('</t></si>')
                     }
+                    $sw.Write('</sst>')
                 }
-                $sw.Write('</sst>')
             } finally { $sw.Dispose() }
 
             # 3. xl/styles.xml

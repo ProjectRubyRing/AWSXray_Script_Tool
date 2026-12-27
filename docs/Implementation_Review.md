@@ -2,6 +2,53 @@
 
 手元の入力ファイルを読む Windows 向けツールです。AWS コンソールの「トレース」一覧と詳細の「Raw data」を入力に使い、レポートのリンクを利用者がクリックしたときにブラウザーで対応する詳細を開きます。[AWS 公式のトレース表示手順](https://docs.aws.amazon.com/xray/latest/devguide/xray-console-traces.html)
 
+## 13 回目の変更（全体点検・不具合修正・文言整理・高速化、基点 `18e4736`）
+
+### 見つかった不具合と修正
+
+| 事象（基点で再現） | 原因 | 修正 |
+|---|---|---|
+| 親の無い呼び出しセグメント（OTel の CLIENT スパンなど）が同名の小サブセグメントを持つと、トレースマップに自己ループ（`1 → 1`）・件数の二重計上・`X = 0` に戻る不正な曲線矢印が生じる | `New-XRayTraceMapGraph` で呼び出しセグメント（`Test-XRayCallSegment`）を `$outerCall` に設定しておらず、子サブセグメントが呼び出し先自身からの下流呼び出しとして再集計された | 呼び出しセグメントで `$outerCall[$o] = $x` を設定して子へ引き継ぎ、同一ノード間エッジの防御（`$src -eq $target` / `$e.From -eq $e.To`）を追加した |
+| PowerShell フォールバック経路と C# 経路を同一プロセスで切り替えると、トレースマップ凡例キャッシュの図形型不整合で例外になる | `XRayMapLegendCache` の `$Spec.Shapes` が作成時のシリアライザ種別（C# / PowerShell）を保持せず、そのまま `AddRange` していた | `ShapesNative` フラグを保持し、現在の `$script:XlsxSerializerReady` と一致するときだけキャッシュを再利用する |
+| 円柱の状態分割で極小割合のスライスが 1 点しか生成されない場合、後続スライスの色と状態ラベルがずれる | `Get-XRayMapCylinderOutline` が短いスライスを詰めて返していたため、`$parts` の添字とずれていた | `$null` プレースホルダーで配列長を `$Shares` と 1 対 1 に揃え、描画側で `$null` を読み飛ばす |
+| トレース一覧の表形式で不正 ID 行（合計行など）に数値でない列が混在すると、除外される行に対して「空欄として扱います」警告が列ごとに出て、`TraceListInvalidRows` も多重計上される | 全列を解析・警告した後に末尾で `TraceId` の有無を判定していた | 先に `TraceId` 列を検証し、不正・空の行は他列を処理する前に 1 件として除外する |
+| 見出しなしトレース一覧で、既に `Age` が埋まった行に `(2025-12-09 20:50:35)` のように時刻だけ括弧付きで現れると、既存の `Age` が空文字で上書きされる | `ConvertTo-TraceEntry` が `$mAge.Groups[1]` を無条件に `$e.Age` へ代入していた | `-not $e.Age -and $agePart` のときだけ代入する |
+| 整形済み配列 JSON で `[` の直後に 17 文字以上の改行・空白があると、クリップボード抽出が外側の `[` を見落とす | `Get-XRayClipboardJsonText` が `[` の後ろ 16 文字しか先読みしていなかった | 任意の長さの空白を読み飛ばしてから先頭トークンを判定する |
+| `Test-XRayRawDataText` が `myDocument` / `custom_start_time` など接尾辞一致の無関係な JSON に反応し得る一方、途中で切れた `{"Id":"1-...",` や `{"LimitExceeded":...` を拾えない | キーの直前の引用符を要求しておらず、`LimitExceeded` や X-Ray 形式の `Id` が対象外だった | 直前の引用符を必須にし、`LimitExceeded` と X-Ray 形式の `Id` パターンを追加した |
+| `config.psd1` に `TimelineBuckets = 1e20` のような巨大値を書くと、`[int]` キャストで `OverflowException` になる | `[int]$cfg.TimelineBuckets` に変換してから上下限（10〜200）で丸めていた | `[double]` のまま 10〜200 にクランプしてから `[int]` に変換する |
+| `config.psd1` に動的式や複数文を書いたときのエラーが英語例外になる、または余分な文が無視される | `Read-ToolDataFile` が AST 内の最初の `HashtableAst` だけを探し、`SafeGetValue()` の例外をそのまま投げていた | 単一のハッシュテーブル式であることを検証し、動的式には日本語エラーを返す |
+| DynamoDB の `table_names`（複数テーブル操作）や `Amazon DynamoDB`（スペース入り）、OpenTelemetry 新属性（`code.function.name` / `db.operation.name`）、孤立した推論 DB セグメント（`Database::*` / `AWS::RDS*`）が分類・重複除外から漏れ得る。空白だけの `db.statement` で `getConnection` が `DbQuery` に誤分類される | 名称正規表現・属性参照が一部パスで揃っておらず、`$null -ne` のみで判定していた | 判定ロジックを統一し、`-match '\S'` を必須にして `table_names`・OTel 新属性・孤立推論 DB セグメントに対応した |
+
+その他:
+- `ConvertTo-XRayExcel.ps1 -Clipboard` でクリップボードが空のときに分かりやすい日本語エラーを出すようにした。
+- `Format-TraceList.ps1` で `config.psd1` の `TraceListSortBy` の前後空白をトリムするようにした。
+- `Save-RawJsonFromClipboard.ps1` で Enter による再取り込み時に「クリップボードが変わりました」ではなく「クリップボードを再取り込みします」と表示するようにした。
+- `ConvertFrom-JsonText` の PowerShell 7 フォールバック（`ConvertFrom-Json`）失敗時も共通の日本語エラー（`Get-XRayJsonErrorText`）を返すようにした。
+
+### レポート文言の改善
+
+- Index シートの注記「`DB初期接続[件] は件数です。`」を「`DB初期接続[件] は物理接続の新規作成と判定された件数です。`」へ明確化。
+- タイムライン注記の重複表現（「`外側の〜の内側`」→「`外側の〜 (No.X) に含まれる処理 (件数・所要合計は外側で 1 回として集計)`」）、文体の統一（「`確認できない`」→「`確認できません`」、「`呼び出しだけが 1 つのセグメントになっている`」→「`呼び出し単独でセグメントとして記録`」）、単位表記の統一（`50ms` → `50 ms`）を実施。
+- トレースマップの注記・凡例・空表示メッセージ（「`サービスの「自身の処理」(うち DB 接続) の時間に含めます`」「`矢印の数字: 呼び出し側で測った値 (DB 以外は円と同じなら省略)`」「`トレースマップに表示できるサービスや呼び出しがありません (タイムラインを参照してください)`」）およびエラー見出し（「`次行はスタック上位 32 フレーム。残りは詳細属性の cause を参照`」）を分かりやすく整理。
+- 変更に合わせて `Build-GuideWorkbook.ps1`・`XRay_Guide.xlsx`・`XRay_Guide.xlsx.base64.txt`・`README.md` を更新。
+
+### 高速化
+
+- **`.psbase.Keys` / `.psbase.Count` の回避**: 新規生成された `Dictionary<string, object>` に対する `.psbase` アクセスが PowerShell の `PSObject` ラップを引き起こし、4,000 ノードの解析だけで 5.1 で約 1〜2 秒かかっていた。`.get_Keys()` / `.get_Count()` へ置き換え、ユーザー属性 `Keys` / `Count` との衝突耐性を保ったまま `Invoke-XRayTraceAnalysis` 単体で 5.1 約 8.3 倍（2,334 ms → 282 ms）、7.7.1 約 2.2 倍（1,303 ms → 587 ms）に短縮した。
+- **`Write-XlsxRows` の C# 化（`XlsxRowBlockBuilder`）と `LinkFormula` / `TraceListEntry` の C# クラス化**: 最大列数の走査・境界検証・セル型判定・ブロック構築を 1 回の C# 呼び出しへ集約し（Pure PowerShell 経路と同一の XML を生成することをテストで確認）、`sharedStrings.xml` / `sheetData` の書き出しも 64 KB バッファ付き `StringBuilder` + `StreamWriter` に統一した。
+- **トレース一覧・詳細属性のループ最適化**: `Format-TraceList.ps1` の 1 行構築・ハイフン判定・タイムスタンプ判定・`HYPERLINK` 生成・配列結合の割り当てを削減し、`XRayTraceWorkbook.ps1` の詳細属性ループで折り返し不要時のキー幅検索を省略した。
+
+| データ（プロセスの起動から保存まで。基点 `18e4736` → 今回、交互計測の平均） | PowerShell 7.7.1 | Windows PowerShell 5.1 |
+|---|---:|---:|
+| サンプル 4 トレース（3 回平均） | 4.4 秒 → 4.5 秒（中央値 4.6 → 4.4 秒） | 11.3 秒 → 9.1 秒（-18.8%） |
+| 1 トレース 4,001 ノード、半数に 12 属性（2 回平均） | 7.8 秒 → 5.5 秒（-29.3%） | 11.2 秒 → 8.7 秒（-22.5%） |
+| 一覧 3,000 行、見出し付き TSV（2 回平均） | 4.9 秒 → 3.2 秒（-34.3%） | 6.6 秒 → 4.5 秒（-32.1%） |
+
+### 検証（13 回目）
+
+- 自動テスト: Windows PowerShell 5.1.26100 と PowerShell 7.7.1 の両方で **194 件成功 / 0 件失敗**（187 → 194。7 件の回帰テストを追加）。
+- エンコーディング・配布物整合: 全 `.ps1`（15 ファイル）の UTF-8 BOM、全 `.bat` と `XRay_Guide.xlsx.base64.txt` の CRLF、`XRay_Guide.xlsx` と Base64 の SHA256 一致、および `Restore-XlsxFromBase64.ps1` の正常動作を確認。
+
 ## 12 回目の変更（DB へのアクセスの色分け・図の作り直し・高速化、基点 `e44d657`）
 
 ### 何を変えたか

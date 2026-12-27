@@ -5,7 +5,7 @@
 #  - Excel COM (Excel.Application) を起動せず、.NET 標準の System.IO.Compression.ZipArchive で本物の .xlsx を生成する。
 #  - Windows PowerShell 5.1 / PowerShell 7 のどちらでも同じ .xlsx を高速に生成でき、COM の 0x80080005・
 #    他ブック編集中の RPC_E_CALL_REJECTED・ロケール依存書式・先頭アポストロフィ除去などの問題を根本解消する。
-#  - シートデータの XML 書き出しには C# (Add-Type) の高速シリアライザを使用し、C# コンパイルが制限された
+#  - シートデータの XML 書き出しには C# (XRayNative.ps1) の高速シリアライザを使用し、C# コンパイルが制限された
 #    環境 (AppLocker 等) でも純 PowerShell (.NET BCL のみ) へ自動でフォールバックして同一の .xlsx を生成する。
 
 # 性能: Add-Type -AssemblyName は 1 回目に 0.2〜0.3 秒かかる (コンパイラなどの読み込み)。必要なのは .NET 標準のアセンブリだけなので直接読み込む。
@@ -17,691 +17,8 @@ if (-not ('System.IO.Compression.ZipArchive' -as [type])) {
 $script:XlsxXmlEscapeRx = [regex]::new('_x([0-9A-Fa-f]{4})_')
 # XML 1.0 で使えない文字 (制御文字・U+FFFE / U+FFFF・片方だけのサロゲート)
 $script:XlsxInvalidCharRx = [regex]::new('[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]')
-# 属性・文字にそのまま書けるか (エスケープも不正文字の除去も要らないか) を、関数を呼ばずに判定する
-$script:XlsxNeedEscapeRx = [regex]::new('[&<>"]|' + $script:XlsxInvalidCharRx.ToString())
 $script:XlsxHexCache = @{}   # 色 (Excel の整数値) → "RRGGBB"。図形・書式で同じ十数色を何度も使う
 $script:XlsxSerializerReady = $null
-
-# using は名前空間の中に書く (PowerShell 7 では JSON の読み取り部と 1 つのソースにまとめてコンパイルする。XRayCommon.ps1 の ConvertFrom-JsonText)
-$script:XlsxSerializerSource = @'
-namespace XRayTool {
-    using System;
-    using System.Collections;
-    using System.Collections.Generic;
-    using System.Globalization;
-    using System.IO;
-    using System.Text;
-    using System.Text.RegularExpressions;
-
-    // トレースのノード 1 つ (XRayCommon.ps1 の New-XRayNode が作る)。Excel の書き出しには使わないが、必ずコンパイルするこのソースに置く。
-    // 項目の多い [pscustomobject] は 1 個 0.1 ms 以上かかり、ノードの多いトレースでは秒単位になる
-    public sealed class TraceNode {
-        public object Id, ParentId, Name, Kind, Origin, Start, End, Status, Method, HttpStatus, Resource, Doc, Parent;
-        public object Category, DurationMs, SelfMs, SelfIntervals;
-        public bool InProgress, SlowBorrow, SelfIncomplete;
-        public int Depth, Order, Row, CategoryCode;
-        public string Note = "", HierarchyNote = "";
-        public readonly List<object> Children = new List<object>();
-    }
-
-    // ノードの属性を「キー.パス, 値」の行に展開する (XRayCommon.ps1 の Expand-XRayDetailRows の PowerShell 版と同じ規則・同じ結果)。
-    // 属性の多いトレースでは数万行になり、PowerShell のループでは秒単位かかる
-    public static class DetailFlattener {
-        public static string[][] Flatten(IDictionary doc, IDictionary skipKeys, IComparer keyComparer) {
-            var rows = new List<string[]>();
-            foreach (string k in SortedKeys(doc, keyComparer)) { if (!skipKeys.Contains(k)) Add(rows, k, doc[k], keyComparer); }
-            return rows.ToArray();
-        }
-        static string[] SortedKeys(IDictionary d, IComparer cmp) {
-            var keys = new string[d.Count];
-            int i = 0;
-            foreach (object k in d.Keys) keys[i++] = Text(k);
-            if (keys.Length > 1) Array.Sort(keys, cmp);
-            return keys;
-        }
-        static string Text(object v) {
-            if (v == null) return "";
-            var s = v as string;
-            if (s != null) return s;
-            if (v is bool) return (bool)v ? "true" : "false";
-            var f = v as IFormattable;
-            return f != null ? f.ToString(null, CultureInfo.InvariantCulture) : v.ToString();
-        }
-        static void Add(List<string[]> rows, string path, object v, IComparer cmp) {
-            var d = v as IDictionary;
-            if (d != null) {
-                if (d.Count == 0) { rows.Add(new[] { path, "{}" }); return; }
-                foreach (string k in SortedKeys(d, cmp)) Add(rows, path.Length == 0 ? k : path + "." + k, d[k], cmp);
-                return;
-            }
-            var e = v is string ? null : v as IEnumerable;
-            if (e == null) { rows.Add(new[] { path, Text(v) }); return; }
-            // 値だけの配列は「, 」でつなぎ、入れ子を含む配列は [i] で展開する
-            var items = new List<object>();
-            bool nested = false;
-            foreach (object x in e) { items.Add(x); if (x is IEnumerable && !(x is string)) nested = true; }
-            if (items.Count == 0) { rows.Add(new[] { path, "[]" }); return; }
-            if (nested) {
-                for (int i = 0; i < items.Count; i++) Add(rows, path + "[" + i.ToString(CultureInfo.InvariantCulture) + "]", items[i], cmp);
-                return;
-            }
-            var texts = new string[items.Count];
-            for (int i = 0; i < texts.Length; i++) texts[i] = Text(items[i]);
-            rows.Add(new[] { path, string.Join(", ", texts) });
-        }
-    }
-
-    public sealed class XlsxStyleOp {
-        public int R1, C1, R2, C2;
-        public string FontName;
-        public double FontSize;
-        public int Bold;        // -1=unset, 0=false, 1=true
-        public int Italic;
-        public int Underline;
-        public string FontRgb;
-        public string FillRgb;
-        public string NumFmt;
-        public string HAlign;
-        public string VAlign;
-        public int Wrap;
-        public int Indent;      // -1=unset
-        public HashSet<int> RowSet;
-    }
-
-    public sealed class XlsxBorderOp {
-        public int R1, C1, R2, C2;
-        public int EdgeMask;    // 1=L, 2=R, 4=T, 8=B, 16=InsideH, 32=InsideV
-        public string Style;
-        public string Rgb;
-        public HashSet<int> RowSet;
-    }
-
-    public sealed class XlsxRowBlock {
-        public int Row;
-        public int Col;
-        public int RowCount;
-        public int ColCount;
-        public byte[,] Kinds;       // 0=Empty, 1=String, 2=Number, 3=Formula
-        public string[,] Strs;
-        public double[,] Nums;
-        public string[,] Displays;
-    }
-
-    public sealed class XlsxSingleCell {
-        public int Row;
-        public int Col;
-        public byte Kind;
-        public string Str;
-        public double Num;
-        public string Display;
-    }
-
-    public sealed class XlsxStyleRegistry {
-        static readonly Regex HexEscapeRx = new Regex("_x([0-9A-Fa-f]{4})_", RegexOptions.CultureInvariant);
-
-        public readonly string DefaultFontName;
-        public readonly double DefaultFontSize;
-
-        public readonly List<KeyValuePair<int, string>> CustomNumFmts = new List<KeyValuePair<int, string>>();
-        readonly Dictionary<string, int> _numFmtMap = new Dictionary<string, int>(StringComparer.Ordinal);
-        int _nextNumFmtId = 164;
-
-        public readonly List<string> FontXmls = new List<string>();
-        readonly Dictionary<string, int> _fontMap = new Dictionary<string, int>(StringComparer.Ordinal);
-
-        public readonly List<string> FillXmls = new List<string>();
-        readonly Dictionary<string, int> _fillMap = new Dictionary<string, int>(StringComparer.Ordinal);
-
-        public readonly List<string> BorderXmls = new List<string>();
-        readonly Dictionary<string, int> _borderMap = new Dictionary<string, int>(StringComparer.Ordinal);
-
-        public readonly List<string> XfXmls = new List<string>();
-        readonly Dictionary<string, int> _xfMap = new Dictionary<string, int>(StringComparer.Ordinal);
-
-        public readonly List<string> DxfXmls = new List<string>();
-        readonly Dictionary<string, int> _dxfMap = new Dictionary<string, int>(StringComparer.Ordinal);
-
-        public readonly List<string> SharedStrings = new List<string>();
-        readonly Dictionary<string, int> _ssMap = new Dictionary<string, int>(StringComparer.Ordinal);
-        public long SharedStringCount = 0;
-
-        public XlsxStyleRegistry(string defaultFontName, double defaultFontSize) {
-            DefaultFontName = string.IsNullOrEmpty(defaultFontName) ? "Meiryo UI" : defaultFontName;
-            DefaultFontSize = defaultFontSize > 0 ? defaultFontSize : 10.0;
-
-            _numFmtMap[""] = 0;
-            _numFmtMap["General"] = 0;
-            _numFmtMap["0"] = 1;
-            _numFmtMap["@"] = 49;
-
-            GetFontId(DefaultFontName, DefaultFontSize, false, false, false, null);
-            FillXmls.Add("<fill><patternFill patternType=\"none\"/></fill>");
-            FillXmls.Add("<fill><patternFill patternType=\"gray125\"/></fill>");
-            _fillMap[""] = 0;
-            BorderXmls.Add("<border><left/><right/><top/><bottom/><diagonal/></border>");
-            _borderMap[""] = 0;
-            GetXfId(0, 0, 0, 0, null, null, false, 0);
-        }
-
-        public static string CleanXmlText(string s) {
-            if (string.IsNullOrEmpty(s)) return "";
-            StringBuilder sb = null;
-            int len = s.Length;
-            for (int i = 0; i < len; i++) {
-                char ch = s[i];
-                bool valid;
-                if (char.IsHighSurrogate(ch)) {
-                    if (i + 1 < len && char.IsLowSurrogate(s[i + 1])) {
-                        if (sb != null) { sb.Append(ch); sb.Append(s[i + 1]); }
-                        i++;
-                        continue;
-                    }
-                    valid = false;
-                } else if (char.IsLowSurrogate(ch)) {
-                    valid = false;
-                } else {
-                    valid = ch == 0x09 || ch == 0x0A || ch == 0x0D || (ch >= 0x20 && ch <= 0xD7FF) || (ch >= 0xE000 && ch <= 0xFFFD);
-                }
-                if (!valid) {
-                    if (sb == null) { sb = new StringBuilder(len); sb.Append(s, 0, i); }
-                } else if (sb != null) {
-                    sb.Append(ch);
-                }
-            }
-            return sb == null ? s : sb.ToString();
-        }
-
-        public static string EscapeXml(string s, bool attr) {
-            if (string.IsNullOrEmpty(s)) return "";
-            s = CleanXmlText(s);
-            StringBuilder sb = null;
-            for (int i = 0; i < s.Length; i++) {
-                char c = s[i];
-                string rep = null;
-                if (c == '&') rep = "&amp;";
-                else if (c == '<') rep = "&lt;";
-                else if (c == '>') rep = "&gt;";
-                else if (attr && c == '"') rep = "&quot;";
-                if (rep != null) {
-                    if (sb == null) { sb = new StringBuilder(s.Length + 16); sb.Append(s, 0, i); }
-                    sb.Append(rep);
-                } else if (sb != null) {
-                    sb.Append(c);
-                }
-            }
-            return sb == null ? s : sb.ToString();
-        }
-
-        public static string EscapeSharedString(string s) {
-            s = CleanXmlText(s);
-            if (s.IndexOf("_x", StringComparison.Ordinal) >= 0) {
-                s = HexEscapeRx.Replace(s, "_x005F_x$1_");
-            }
-            return EscapeXml(s, false);
-        }
-
-        public int InternString(string s) {
-            if (s == null) s = "";
-            SharedStringCount++;
-            int id;
-            if (!_ssMap.TryGetValue(s, out id)) {
-                id = SharedStrings.Count;
-                _ssMap[s] = id;
-                SharedStrings.Add(s);
-            }
-            return id;
-        }
-
-        public int GetNumFmtId(string fmt) {
-            if (string.IsNullOrEmpty(fmt)) return 0;
-            int id;
-            if (!_numFmtMap.TryGetValue(fmt, out id)) {
-                id = _nextNumFmtId++;
-                _numFmtMap[fmt] = id;
-                CustomNumFmts.Add(new KeyValuePair<int, string>(id, fmt));
-            }
-            return id;
-        }
-
-        public int GetFontId(string name, double size, bool bold, bool italic, bool underline, string rgb) {
-            if (string.IsNullOrEmpty(name)) name = DefaultFontName;
-            if (size <= 0) size = DefaultFontSize;
-            string key = name + "|" + size.ToString("R", CultureInfo.InvariantCulture) + "|" + (bold ? "1" : "0") + (italic ? "1" : "0") + (underline ? "1" : "0") + "|" + (rgb ?? "");
-            int id;
-            if (!_fontMap.TryGetValue(key, out id)) {
-                var sb = new StringBuilder("<font>");
-                if (bold) sb.Append("<b/>");
-                if (italic) sb.Append("<i/>");
-                if (underline) sb.Append("<u/>");
-                sb.Append("<sz val=\"").Append(size.ToString("R", CultureInfo.InvariantCulture)).Append("\"/>");
-                if (!string.IsNullOrEmpty(rgb)) sb.Append("<color rgb=\"FF").Append(rgb).Append("\"/>");
-                sb.Append("<name val=\"").Append(EscapeXml(name, true)).Append("\"/>");
-                sb.Append("</font>");
-                id = FontXmls.Count;
-                _fontMap[key] = id;
-                FontXmls.Add(sb.ToString());
-            }
-            return id;
-        }
-
-        public int GetFillId(string rgb) {
-            if (string.IsNullOrEmpty(rgb)) return 0;
-            int id;
-            if (!_fillMap.TryGetValue(rgb, out id)) {
-                id = FillXmls.Count;
-                _fillMap[rgb] = id;
-                FillXmls.Add("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF" + rgb + "\"/><bgColor indexed=\"64\"/></patternFill></fill>");
-            }
-            return id;
-        }
-
-        static void AppendSide(StringBuilder sb, string tag, string style, string rgb) {
-            if (string.IsNullOrEmpty(style)) {
-                sb.Append('<').Append(tag).Append("/>");
-            } else {
-                sb.Append('<').Append(tag).Append(" style=\"").Append(style).Append("\">");
-                if (!string.IsNullOrEmpty(rgb)) sb.Append("<color rgb=\"FF").Append(rgb).Append("\"/>");
-                sb.Append("</").Append(tag).Append('>');
-            }
-        }
-
-        public int GetBorderId(string ls, string lc, string rs, string rc, string ts, string tc, string bs, string bc) {
-            if (ls == null && rs == null && ts == null && bs == null) return 0;
-            string key = (ls ?? "") + ":" + (lc ?? "") + "|" + (rs ?? "") + ":" + (rc ?? "") + "|" + (ts ?? "") + ":" + (tc ?? "") + "|" + (bs ?? "") + ":" + (bc ?? "");
-            int id;
-            if (!_borderMap.TryGetValue(key, out id)) {
-                var sb = new StringBuilder("<border>");
-                AppendSide(sb, "left", ls, lc);
-                AppendSide(sb, "right", rs, rc);
-                AppendSide(sb, "top", ts, tc);
-                AppendSide(sb, "bottom", bs, bc);
-                sb.Append("<diagonal/></border>");
-                id = BorderXmls.Count;
-                _borderMap[key] = id;
-                BorderXmls.Add(sb.ToString());
-            }
-            return id;
-        }
-
-        public int GetXfId(int numFmtId, int fontId, int fillId, int borderId, string hAlign, string vAlign, bool wrap, int indent) {
-            string key = numFmtId + "|" + fontId + "|" + fillId + "|" + borderId + "|" + (hAlign ?? "") + "|" + (vAlign ?? "") + "|" + (wrap ? "1" : "0") + "|" + indent;
-            int id;
-            if (!_xfMap.TryGetValue(key, out id)) {
-                var sb = new StringBuilder("<xf numFmtId=\"");
-                sb.Append(numFmtId).Append("\" fontId=\"").Append(fontId).Append("\" fillId=\"").Append(fillId).Append("\" borderId=\"").Append(borderId).Append("\" xfId=\"0\"");
-                if (numFmtId != 0) sb.Append(" applyNumberFormat=\"1\"");
-                if (fontId != 0) sb.Append(" applyFont=\"1\"");
-                if (fillId != 0) sb.Append(" applyFill=\"1\"");
-                if (borderId != 0) sb.Append(" applyBorder=\"1\"");
-                bool hasAlign = !string.IsNullOrEmpty(hAlign) || !string.IsNullOrEmpty(vAlign) || wrap || indent > 0;
-                if (hasAlign) {
-                    sb.Append(" applyAlignment=\"1\"><alignment");
-                    if (!string.IsNullOrEmpty(hAlign)) sb.Append(" horizontal=\"").Append(hAlign).Append('"');
-                    if (!string.IsNullOrEmpty(vAlign)) sb.Append(" vertical=\"").Append(vAlign).Append('"');
-                    if (wrap) sb.Append(" wrapText=\"1\"");
-                    if (indent > 0) sb.Append(" indent=\"").Append(indent).Append('"');
-                    sb.Append("/></xf>");
-                } else {
-                    sb.Append("/>");
-                }
-                id = XfXmls.Count;
-                _xfMap[key] = id;
-                XfXmls.Add(sb.ToString());
-            }
-            return id;
-        }
-
-        public int GetDxfId(string fillRgb, string fontRgb, bool bold) {
-            string key = (fillRgb ?? "") + "|" + (fontRgb ?? "") + "|" + (bold ? "1" : "0");
-            int id;
-            if (!_dxfMap.TryGetValue(key, out id)) {
-                var sb = new StringBuilder("<dxf>");
-                if (bold || !string.IsNullOrEmpty(fontRgb)) {
-                    sb.Append("<font>");
-                    if (bold) sb.Append("<b/><i val=\"0\"/>");
-                    if (!string.IsNullOrEmpty(fontRgb)) sb.Append("<color rgb=\"FF").Append(fontRgb).Append("\"/>");
-                    sb.Append("</font>");
-                }
-                if (!string.IsNullOrEmpty(fillRgb)) {
-                    sb.Append("<fill><patternFill><bgColor rgb=\"FF").Append(fillRgb).Append("\"/></patternFill></fill>");
-                }
-                sb.Append("</dxf>");
-                id = DxfXmls.Count;
-                _dxfMap[key] = id;
-                DxfXmls.Add(sb.ToString());
-            }
-            return id;
-        }
-    }
-
-    public static class XlsxSheetWriter {
-        static readonly string[] ColCache = BuildColCache();
-        static string[] BuildColCache() {
-            var a = new string[1025];
-            for (int c = 1; c <= 1024; c++) a[c] = ColName(c);
-            return a;
-        }
-        static string ColName(int col) {
-            if (col >= 1 && col <= 1024 && ColCache != null) return ColCache[col];
-            var chars = new char[4];
-            int p = 4;
-            int n = col;
-            while (n > 0) {
-                int r = (n - 1) % 26;
-                chars[--p] = (char)('A' + r);
-                n = (n - 1) / 26;
-            }
-            return new string(chars, p, 4 - p);
-        }
-
-        struct CellSlot {
-            public byte Kind;
-            public string Str;
-            public double Num;
-            public string Display;
-        }
-
-        // 同じ組み合わせのスタイル操作・罫線操作が当たる行で共有する計算結果
-        sealed class RowStyleCache {
-            public bool[] Active;      // 値が無くても書き出す列 (塗り・罫線がある)
-            public int MinC, MaxC;     // Active の最初と最後の列 (無ければ MinC > MaxC)
-            public int[] Xf;           // 列ごとのスタイル番号。-1 = 未計算 (値・文字列・空のセル)
-            public int[] XfFormula;    // 列ごとのスタイル番号 (数式のセル。リンクの下線と色を既定にする)
-        }
-
-        static void AddToRow<T>(List<T>[] byRow, int r, T item) {
-            var list = byRow[r];
-            if (list == null) { list = new List<T>(); byRow[r] = list; }
-            list.Add(item);
-        }
-
-        // 行 r の列 c のセルのスタイル番号を、当たる操作を追加順に重ねて求める (後の操作が前の操作を上書きする)
-        static int ResolveXf(XlsxStyleRegistry reg, int r, int c, bool formula, List<int> rStyles, List<int> rBorders, XlsxStyleOp[] styleOps, XlsxBorderOp[] borderOps) {
-            string fontName = null; double fontSize = 0;
-            bool bold = false, italic = false, underline = false;
-            string fontRgb = null, fillRgb = null, numFmt = null, hAlign = null, vAlign = null;
-            bool wrap = false; int indent = 0;
-
-            if (formula) {
-                underline = true;
-                fontRgb = "0563C1";
-            }
-            if (rStyles != null) {
-                for (int i = 0; i < rStyles.Count; i++) {
-                    var op = styleOps[rStyles[i]];
-                    if (c < op.C1 || c > op.C2) continue;
-                    if (!string.IsNullOrEmpty(op.FontName)) fontName = op.FontName;
-                    if (op.FontSize > 0) fontSize = op.FontSize;
-                    if (op.Bold >= 0) bold = op.Bold == 1;
-                    if (op.Italic >= 0) italic = op.Italic == 1;
-                    if (op.Underline >= 0) underline = op.Underline == 1;
-                    if (!string.IsNullOrEmpty(op.FontRgb)) fontRgb = op.FontRgb;
-                    if (!string.IsNullOrEmpty(op.FillRgb)) fillRgb = op.FillRgb;
-                    if (!string.IsNullOrEmpty(op.NumFmt)) numFmt = op.NumFmt;
-                    if (!string.IsNullOrEmpty(op.HAlign)) hAlign = op.HAlign;
-                    if (!string.IsNullOrEmpty(op.VAlign)) vAlign = op.VAlign;
-                    if (op.Wrap >= 0) wrap = op.Wrap == 1;
-                    if (op.Indent >= 0) indent = op.Indent;
-                }
-            }
-
-            string ls = null, lc = null, rs = null, rc = null, ts = null, tc = null, bs = null, bc = null;
-            if (rBorders != null) {
-                for (int i = 0; i < rBorders.Count; i++) {
-                    var op = borderOps[rBorders[i]];
-                    if (c < op.C1 || c > op.C2) continue;
-                    int m = op.EdgeMask;
-                    if ((m & 1) != 0 && c == op.C1) { ls = op.Style; lc = op.Rgb; }
-                    if ((m & 2) != 0 && c == op.C2) { rs = op.Style; rc = op.Rgb; }
-                    if ((m & 4) != 0 && (op.RowSet != null || r == op.R1)) { ts = op.Style; tc = op.Rgb; }
-                    if ((m & 8) != 0 && (op.RowSet != null || r == op.R2)) { bs = op.Style; bc = op.Rgb; }
-                    if ((m & 16) != 0 && op.RowSet == null && r < op.R2) { bs = op.Style; bc = op.Rgb; }
-                    if ((m & 32) != 0 && c < op.C2) { rs = op.Style; rc = op.Rgb; }
-                }
-            }
-
-            int nfId = reg.GetNumFmtId(numFmt);
-            int fId = reg.GetFontId(fontName, fontSize, bold, italic, underline, fontRgb);
-            int flId = reg.GetFillId(fillRgb);
-            int bId = reg.GetBorderId(ls, lc, rs, rc, ts, tc, bs, bc);
-            return reg.GetXfId(nfId, fId, flId, bId, hAlign, vAlign, wrap, indent);
-        }
-
-        public static void WriteSheetData(
-            TextWriter writer,
-            XlsxStyleRegistry reg,
-            int maxRow,
-            int maxCol,
-            XlsxRowBlock[] blocks,
-            XlsxSingleCell[] singles,
-            XlsxStyleOp[] styleOps,
-            XlsxBorderOp[] borderOps,
-            Dictionary<int, double> rowHeights,
-            HashSet<int> customHeightRows)
-        {
-            var singleByRow = new Dictionary<int, List<XlsxSingleCell>>();
-            if (singles != null) {
-                for (int i = 0; i < singles.Length; i++) {
-                    var sc = singles[i];
-                    List<XlsxSingleCell> list;
-                    if (!singleByRow.TryGetValue(sc.Row, out list)) { list = new List<XlsxSingleCell>(); singleByRow[sc.Row] = list; }
-                    list.Add(sc);
-                }
-            }
-
-            // 性能: 行ごとに当たる行ブロック・スタイル操作・罫線操作を前もって一覧にする (各行で全操作を走査しない)。
-            // 一覧の中は追加順のまま (後の操作が前の操作を上書きする順序を変えない)。
-            var blocksByRow = new List<XlsxRowBlock>[maxRow + 1];
-            if (blocks != null) {
-                for (int i = 0; i < blocks.Length; i++) {
-                    var b = blocks[i];
-                    int r2 = Math.Min(maxRow, b.Row + b.RowCount - 1);
-                    for (int r = Math.Max(1, b.Row); r <= r2; r++) AddToRow(blocksByRow, r, b);
-                }
-            }
-            var stylesByRow = new List<int>[maxRow + 1];
-            if (styleOps != null) {
-                for (int i = 0; i < styleOps.Length; i++) {
-                    var op = styleOps[i];
-                    if (op.RowSet != null) {
-                        foreach (int r in op.RowSet) { if (r >= 1 && r <= maxRow) AddToRow(stylesByRow, r, i); }
-                    } else {
-                        int r2 = Math.Min(maxRow, op.R2);
-                        for (int r = Math.Max(1, op.R1); r <= r2; r++) AddToRow(stylesByRow, r, i);
-                    }
-                }
-            }
-            var bordersByRow = new List<int>[maxRow + 1];
-            if (borderOps != null) {
-                for (int i = 0; i < borderOps.Length; i++) {
-                    var op = borderOps[i];
-                    if (op.RowSet != null) {
-                        foreach (int r in op.RowSet) { if (r >= 1 && r <= maxRow) AddToRow(bordersByRow, r, i); }
-                    } else {
-                        int r2 = Math.Min(maxRow, op.R2);
-                        for (int r = Math.Max(1, op.R1); r <= r2; r++) AddToRow(bordersByRow, r, i);
-                    }
-                }
-            }
-
-            // 性能: 当たる操作 (と、その行で上・下・内側の横罫線が付くか) が同じ行は、列ごとのスタイル番号が同じになる。
-            // その組み合わせごとに、書き出す列と列ごとのスタイル番号を 1 回だけ求めて使い回す。
-            // スタイルの登録順 (styles.xml の番号) は、組み合わせが最初に現れたセルで登録するので、使い回さない場合と同じ。
-            var caches = new Dictionary<string, RowStyleCache>(StringComparer.Ordinal);
-            var sig = new StringBuilder();
-            var slots = new CellSlot[maxCol + 1];
-            var hasSlot = new bool[maxCol + 1];
-
-            writer.Write("<sheetData>");
-            for (int r = 1; r <= maxRow; r++) {
-                List<int> rStyles = stylesByRow[r];
-                List<int> rBorders = bordersByRow[r];
-                sig.Clear();
-                if (rStyles != null) {
-                    for (int i = 0; i < rStyles.Count; i++) sig.Append(rStyles[i]).Append(',');
-                }
-                sig.Append('|');
-                if (rBorders != null) {
-                    for (int i = 0; i < rBorders.Count; i++) {
-                        var op = borderOps[rBorders[i]];
-                        int m = op.EdgeMask;
-                        int f = 0;
-                        if ((m & 4) != 0 && (op.RowSet != null || r == op.R1)) f |= 1;
-                        if ((m & 8) != 0 && (op.RowSet != null || r == op.R2)) f |= 2;
-                        if ((m & 16) != 0 && op.RowSet == null && r < op.R2) f |= 4;
-                        sig.Append(rBorders[i]).Append(':').Append(f).Append(',');
-                    }
-                }
-                string key = sig.ToString();
-                RowStyleCache cache;
-                if (!caches.TryGetValue(key, out cache)) {
-                    cache = new RowStyleCache();
-                    cache.Active = new bool[maxCol + 1];
-                    cache.MinC = maxCol + 1;
-                    cache.MaxC = 0;
-                    cache.Xf = new int[maxCol + 1];
-                    cache.XfFormula = new int[maxCol + 1];
-                    for (int c = 0; c <= maxCol; c++) { cache.Xf[c] = -1; cache.XfFormula[c] = -1; }
-                    if (rStyles != null) {
-                        for (int i = 0; i < rStyles.Count; i++) {
-                            var op = styleOps[rStyles[i]];
-                            if (!string.IsNullOrEmpty(op.FillRgb)) {
-                                for (int c = op.C1; c <= op.C2; c++) { cache.Active[c] = true; }
-                                if (op.C1 < cache.MinC) cache.MinC = op.C1;
-                                if (op.C2 > cache.MaxC) cache.MaxC = op.C2;
-                            }
-                        }
-                    }
-                    if (rBorders != null) {
-                        for (int i = 0; i < rBorders.Count; i++) {
-                            var op = borderOps[rBorders[i]];
-                            int m = op.EdgeMask;
-                            bool horiz = ((m & 4) != 0 && (op.RowSet != null || r == op.R1))
-                                      || ((m & 8) != 0 && (op.RowSet != null || r == op.R2))
-                                      || ((m & 16) != 0 && op.RowSet == null && r < op.R2);
-                            if (horiz || (m & 32) != 0) {
-                                for (int c = op.C1; c <= op.C2; c++) { cache.Active[c] = true; }
-                                if (op.C1 < cache.MinC) cache.MinC = op.C1;
-                                if (op.C2 > cache.MaxC) cache.MaxC = op.C2;
-                            } else {
-                                if ((m & 1) != 0) { cache.Active[op.C1] = true; if (op.C1 < cache.MinC) cache.MinC = op.C1; if (op.C1 > cache.MaxC) cache.MaxC = op.C1; }
-                                if ((m & 2) != 0) { cache.Active[op.C2] = true; if (op.C2 < cache.MinC) cache.MinC = op.C2; if (op.C2 > cache.MaxC) cache.MaxC = op.C2; }
-                            }
-                        }
-                    }
-                    caches[key] = cache;
-                }
-                List<XlsxRowBlock> rBlocks = blocksByRow[r];
-                List<XlsxSingleCell> rSingles;
-                singleByRow.TryGetValue(r, out rSingles);
-
-                int minC = cache.MinC;
-                int maxC = cache.MaxC;
-
-                if (rBlocks != null) {
-                    for (int i = 0; i < rBlocks.Count; i++) {
-                        var b = rBlocks[i];
-                        int ri = r - b.Row;
-                        for (int j = 0; j < b.ColCount; j++) {
-                            byte k = b.Kinds[ri, j];
-                            if (k == 0) continue;
-                            int c = b.Col + j;
-                            slots[c].Kind = k;
-                            slots[c].Str = b.Strs[ri, j];
-                            slots[c].Num = b.Nums[ri, j];
-                            slots[c].Display = b.Displays[ri, j];
-                            hasSlot[c] = true;
-                            if (c < minC) minC = c;
-                            if (c > maxC) maxC = c;
-                        }
-                    }
-                }
-                if (rSingles != null) {
-                    for (int i = 0; i < rSingles.Count; i++) {
-                        var sc = rSingles[i];
-                        int c = sc.Col;
-                        slots[c].Kind = sc.Kind;
-                        slots[c].Str = sc.Str;
-                        slots[c].Num = sc.Num;
-                        slots[c].Display = sc.Display;
-                        hasSlot[c] = true;
-                        if (c < minC) minC = c;
-                        if (c > maxC) maxC = c;
-                    }
-                }
-
-                double ht = 0;
-                bool hasHt = rowHeights != null && rowHeights.TryGetValue(r, out ht);
-                if (maxC == 0 && !hasHt) continue;
-
-                writer.Write("<row r=\"");
-                writer.Write(r);
-                writer.Write('"');
-                if (hasHt) {
-                    writer.Write(" ht=\"");
-                    writer.Write(ht.ToString("R", CultureInfo.InvariantCulture));
-                    writer.Write('"');
-                    if (customHeightRows != null && customHeightRows.Contains(r)) {
-                        writer.Write(" customHeight=\"1\"");
-                    }
-                }
-                if (maxC == 0) {
-                    writer.Write("/>");
-                    continue;
-                }
-                writer.Write('>');
-
-                for (int c = minC; c <= maxC; c++) {
-                    if (!hasSlot[c] && !cache.Active[c]) continue;
-                    byte kind = hasSlot[c] ? slots[c].Kind : (byte)0;
-
-                    int[] xfs = kind == 3 ? cache.XfFormula : cache.Xf;
-                    int xfId = xfs[c];
-                    if (xfId < 0) {
-                        xfId = ResolveXf(reg, r, c, kind == 3, rStyles, rBorders, styleOps, borderOps);
-                        xfs[c] = xfId;
-                    }
-
-                    writer.Write("<c r=\"");
-                    writer.Write(ColName(c));
-                    writer.Write(r);
-                    writer.Write('"');
-                    if (xfId != 0) { writer.Write(" s=\""); writer.Write(xfId); writer.Write('"'); }
-
-                    if (kind == 0) {
-                        writer.Write("/>");
-                    } else if (kind == 1) {
-                        int ssId = reg.InternString(slots[c].Str);
-                        writer.Write(" t=\"s\"><v>");
-                        writer.Write(ssId);
-                        writer.Write("</v></c>");
-                    } else if (kind == 2) {
-                        double d = slots[c].Num;
-                        if (double.IsNaN(d) || double.IsInfinity(d)) {
-                            writer.Write("/>");
-                        } else {
-                            if (d == 0.0) d = 0.0;
-                            writer.Write("><v>");
-                            writer.Write(d.ToString("R", CultureInfo.InvariantCulture));
-                            writer.Write("</v></c>");
-                        }
-                    } else if (kind == 3) {
-                        writer.Write(" t=\"str\"><f>");
-                        writer.Write(XlsxStyleRegistry.EscapeXml(slots[c].Str, false));
-                        writer.Write("</f><v>");
-                        writer.Write(XlsxStyleRegistry.EscapeXml(slots[c].Display ?? "", false));
-                        writer.Write("</v></c>");
-                    }
-
-                    hasSlot[c] = false;
-                }
-                writer.Write("</row>");
-            }
-            writer.Write("</sheetData>");
-        }
-    }
-}
-'@
 
 # ---------------------------------------------------------------- 図形 (DrawingML)
 # 位置はシート左上からのピクセル (96 dpi) で指定し、保存時に列幅・行の高さからセル + オフセットの位置へ換算する。
@@ -817,98 +134,140 @@ function Add-XlsxShapeGroup {
     return $g
 }
 
+function New-XlsxShapeObject {
+    # 図形 1 つの入れ物。C# の型 (XRayNative.ps1 の XRayTool.XlsxShape) を使えるときはその型、使えない環境では同じ項目を持つ [pscustomobject]。
+    # 位置と大きさは入れ物 (シートまたはグループ) の左上からのピクセル
+    param([string]$Kind, [string]$Name, [string]$Description)
+    if ($script:XlsxSerializerReady) {
+        $s = [XRayTool.XlsxShape]::new()
+        $s.Kind = $Kind; $s.Name = $Name; $s.Description = $Description
+        return $s
+    }
+    return [pscustomobject]@{
+        Kind = $Kind; Name = $Name; Description = $Description
+        X = 0.0; Y = 0.0; Width = 0.0; Height = 0.0; Geometry = ''; Adjust = $null                 # Shape: 図形の種類と調整値 @(名前, 値, 名前, 値, …)
+        FillRgb = $null; FillAlpha = 1.0; LineRgb = $null; LineWidth = 1.0; LineDash = $false; Arrow = $false
+        Ops = $null; Pts = $null                                                                   # Path / Bars / Connector: 命令 (M L C Z) と座標の並び
+        RunTexts = $null; RunSizes = $null; RunBolds = $null; RunRgbs = $null; RunLines = $null    # 文字の並び (RunLines: 何行目か)
+        LineCount = 0; LineSpacing = 0.0; HAlign = 'ctr'; VAnchor = 'ctr'; FontName = ''
+    }
+}
+
 function Add-XlsxShape {
     # 図形 (楕円・四角・角丸四角・円弧の帯) を追加する。Sheet はシート、または Add-XlsxShapeGroup のグループ (位置はグループの左上から)。
     # FillColor / LineColor が $null なら塗り・線なし。FillAlpha: 塗りの不透明度 (0〜1)。
     # Adjust: 図形の調整値 (名前 → 値)。例: blockArc (円弧の帯) は adj1 = 開始角、adj2 = 終了角 (1/60000 度。3 時の方向が 0 で時計回り)、
     #   adj3 = 帯の太さ (図形の短辺に対する割合 × 100000)。
     # Paragraphs: 1 要素 = 1 行。@{ Text; Size (pt); Bold; Color }、または 1 行に色や太さの違う文字を並べる @{ Runs = @(@{ Text; Size; Bold; Color }, ...) }
+    # LineSpacing: 行の間隔 (ポイント。0 ならフォントに任せる)。隣の図形と行の高さをそろえる表に使う
     param($Sheet, [double]$X, [double]$Y, [double]$Width, [double]$Height, [string]$Geometry = 'rect',
         $FillColor = $null, [double]$FillAlpha = 1.0, $LineColor = $null, [double]$LineWidth = 1.0, [switch]$LineDash,
         $Adjust = $null,
-        $Paragraphs = @(), [string]$HAlign = 'ctr', [string]$VAnchor = 'ctr', [string]$FontName = '',
+        $Paragraphs = @(), [string]$HAlign = 'ctr', [string]$VAnchor = 'ctr', [string]$FontName = '', [double]$LineSpacing = 0,
         [string]$Name = 'Shape', [string]$Description = '')
-    $adj = $null
+    $hexOf = $script:XlsxHexCache
+    $s = New-XlsxShapeObject 'Shape' $Name $Description
+    $s.X = $X; $s.Y = $Y; $s.Width = $Width; $s.Height = $Height
+    if ($Geometry -notin @('rect', 'ellipse', 'roundRect', 'blockArc')) { $Geometry = 'rect' }
+    $s.Geometry = $Geometry
     if ($null -ne $Adjust) {
         # 保存する XML の順序を決定的にする (Hashtable の列挙順に依存しない)
         $keys = [string[]]@($Adjust.Keys)
         [Array]::Sort($keys, [StringComparer]::Ordinal)
-        $adj = [System.Collections.Generic.List[object]]::new()
-        foreach ($k in $keys) { $adj.Add(@($k, [long]$Adjust[$k])) }
+        $s.Adjust = [object[]]@(foreach ($k in $keys) { $k; [long]$Adjust[$k] })
     }
-    $Sheet.Shapes.Add([pscustomobject]@{
-        Kind = 'Shape'; X = $X; Y = $Y; Width = $Width; Height = $Height; Geometry = $Geometry
-        FillColor = $FillColor; FillAlpha = $FillAlpha; LineColor = $LineColor; LineWidth = $LineWidth; LineDash = [bool]$LineDash
-        Adjust = $adj
-        Paragraphs = @($Paragraphs); HAlign = $HAlign; VAnchor = $VAnchor; FontName = $FontName
-        Name = $Name; Description = $Description
-    })
+    if ($null -ne $FillColor) { $hex = $hexOf[$FillColor]; if ($null -eq $hex) { $hex = ConvertTo-XlsxRgbHex $FillColor }; $s.FillRgb = $hex; $s.FillAlpha = $FillAlpha }
+    if ($null -ne $LineColor) { $hex = $hexOf[$LineColor]; if ($null -eq $hex) { $hex = ConvertTo-XlsxRgbHex $LineColor }; $s.LineRgb = $hex; $s.LineWidth = $LineWidth; $s.LineDash = [bool]$LineDash }
+    $lines = @($Paragraphs)
+    if ($lines.Count -gt 0) {
+        $texts = @(); $sizes = @(); $bolds = @(); $rgbs = @(); $at = @()
+        for ($li = 0; $li -lt $lines.Count; $li++) {
+            # 1 行の文字の並び。Runs が無ければ行そのものを 1 つの並びとみなす
+            $p = $lines[$li]
+            $runs = $p.Runs; if ($null -eq $runs) { $runs = @($p) }
+            foreach ($r in $runs) {
+                $size = 9.0; if ($r.Size) { $size = [double]$r.Size } elseif ($p.Size) { $size = [double]$p.Size }
+                $hex = $null
+                if ($null -ne $r.Color) { $hex = $hexOf[$r.Color]; if ($null -eq $hex) { $hex = ConvertTo-XlsxRgbHex $r.Color } }
+                $texts += [string]$r.Text; $sizes += $size; $bolds += [bool]$r.Bold; $rgbs += $hex; $at += $li
+            }
+        }
+        $s.RunTexts = [string[]]$texts; $s.RunSizes = [double[]]$sizes; $s.RunBolds = [bool[]]$bolds; $s.RunRgbs = [string[]]$rgbs; $s.RunLines = [int[]]$at
+        $s.LineCount = $lines.Count; $s.LineSpacing = $LineSpacing
+        if ($HAlign -notin @('l', 'ctr', 'r')) { $HAlign = 'ctr' }
+        if ($VAnchor -notin @('t', 'ctr', 'b')) { $VAnchor = 'ctr' }
+        $s.HAlign = $HAlign; $s.VAnchor = $VAnchor; $s.FontName = $FontName
+    }
+    $Sheet.Shapes.Add($s)
 }
 
 function Add-XlsxConnector {
     # 直線の矢印 (X1,Y1 → X2,Y2。終点に矢じり) を追加する
     param($Sheet, [double]$X1, [double]$Y1, [double]$X2, [double]$Y2, $LineColor = 0, [double]$LineWidth = 1.0,
         [switch]$NoArrow, [string]$Name = 'Connector', [string]$Description = '')
-    $Sheet.Shapes.Add([pscustomobject]@{
-        Kind = 'Connector'; X1 = $X1; Y1 = $Y1; X2 = $X2; Y2 = $Y2; LineColor = $LineColor; LineWidth = $LineWidth
-        Arrow = (-not $NoArrow); Name = $Name; Description = $Description
-    })
+    $s = New-XlsxShapeObject 'Connector' $Name $Description
+    $s.Pts = [double[]]@($X1, $Y1, $X2, $Y2); $s.LineRgb = ConvertTo-XlsxRgbHex $LineColor; $s.LineWidth = $LineWidth; $s.Arrow = -not $NoArrow
+    $Sheet.Shapes.Add($s)
 }
 
 function Add-XlsxPath {
-    # 開いた線 (直線と 3 次ベジェ曲線の連なり) を追加する。終点に矢じりを付ける (-NoArrow で付けない)。
-    # Commands: @('M', x, y) / @('L', x, y) / @('C', x1, y1, x2, y2, x, y) の並び (ピクセル。先頭は M)。List[object] などの入れ物に入れて渡す。
-    param($Sheet, $Commands, $LineColor = 0, [double]$LineWidth = 1.0, [switch]$NoArrow, [switch]$LineDash,
+    # 線 (直線と 3 次ベジェ曲線の連なり) を追加する。終点に矢じりを付ける (-NoArrow で付けない)。
+    # Commands: @('M', x, y) / @('L', x, y) / @('C', x1, y1, x2, y2, x, y) / @('Z') の並び (ピクセル。先頭は M)。List[object] などの入れ物に入れて渡す。
+    # FillColor を渡すと、Z で閉じた形を塗りつぶす。LineColor が $null なら輪郭線を描かない
+    param($Sheet, $Commands, $LineColor = 0, [double]$LineWidth = 1.0, [switch]$NoArrow, [switch]$LineDash, $FillColor = $null,
         [string]$Name = 'Path', [string]$Description = '')
-    $cmds = [System.Collections.Generic.List[object]]::new()
-    foreach ($c in $Commands) {
-        $op = [string]$c[0]
-        $n = switch ($op) { 'M' { 2 } 'L' { 2 } 'C' { 6 } default { -1 } }
-        if ($n -lt 0 -or $c.Count -ne $n + 1) { throw ('線の指定が正しくありません: {0}' -f ($c -join ' ')) }
-        if ($cmds.Count -eq 0 -and $op -ne 'M') { throw '線の指定は M (始点) から始めてください。' }
-        $pts = [double[]]::new($n)
-        for ($i = 0; $i -lt $n; $i++) { $pts[$i] = [double]$c[$i + 1] }
-        $cmds.Add([pscustomobject]@{ Op = $op; Pts = $pts })
-    }
-    if ($cmds.Count -lt 2) { throw '線には始点と 1 つ以上の線分が必要です。' }
-    $Sheet.Shapes.Add([pscustomobject]@{
-        Kind = 'Path'; Commands = $cmds.ToArray(); LineColor = $LineColor; LineWidth = $LineWidth
-        Arrow = (-not $NoArrow); LineDash = [bool]$LineDash; Name = $Name; Description = $Description
-    })
+    $ops = ''
+    $pts = [double[]]@(foreach ($c in $Commands) {
+            $op = [string]$c[0]
+            $n = switch ($op) { 'M' { 2 } 'L' { 2 } 'C' { 6 } 'Z' { 0 } default { -1 } }
+            if ($n -lt 0 -or $c.Count -ne $n + 1) { throw ('線の指定が正しくありません: {0}' -f ($c -join ' ')) }
+            if ($ops -eq '' -and $op -ne 'M') { throw '線の指定は M (始点) から始めてください。' }
+            $ops += $op
+            for ($i = 1; $i -le $n; $i++) { [double]$c[$i] }
+        })
+    if ($ops.Length -lt 2) { throw '線には始点と 1 つ以上の線分が必要です。' }
+    $s = New-XlsxShapeObject 'Path' $Name $Description
+    $s.Ops = $ops; $s.Pts = $pts; $s.Arrow = -not $NoArrow
+    if ($null -ne $LineColor) { $hex = $script:XlsxHexCache[$LineColor]; if ($null -eq $hex) { $hex = ConvertTo-XlsxRgbHex $LineColor }; $s.LineRgb = $hex; $s.LineWidth = $LineWidth; $s.LineDash = [bool]$LineDash }
+    if ($null -ne $FillColor) { $hex = $script:XlsxHexCache[$FillColor]; if ($null -eq $hex) { $hex = ConvertTo-XlsxRgbHex $FillColor }; $s.FillRgb = $hex }
+    $Sheet.Shapes.Add($s)
+}
+
+function Add-XlsxBars {
+    # 塗りつぶした四角をまとめて 1 つの図形として追加する (輪郭線・文字なし)。Rects: 左, 上, 右, 下 の並び (ピクセル)。
+    # 性能: 四角が何百あっても図形は 1 つで、四角ごとのオブジェクトを作らない
+    param($Sheet, [double[]]$Rects, $FillColor, [string]$Name = 'Bars', [string]$Description = '')
+    if ($Rects.Count -lt 4 -or $Rects.Count % 4 -ne 0) { throw '四角は 左, 上, 右, 下 の 4 つの値の並びで指定してください。' }
+    $s = New-XlsxShapeObject 'Bars' $Name $Description
+    $s.Pts = $Rects; $s.FillRgb = ConvertTo-XlsxRgbHex $FillColor
+    $Sheet.Shapes.Add($s)
 }
 
 function Get-XlsxShapeBounds {
     # 図形の外接矩形 @(左, 上, 右, 下) (入れ物の左上からのピクセル)。線は制御点も含める (曲線は制御点の凸包の内側にある)
     param($Shape)
-    switch ($Shape.Kind) {
-        'Connector' {
-            return @([math]::Min($Shape.X1, $Shape.X2), [math]::Min($Shape.Y1, $Shape.Y2), [math]::Max($Shape.X1, $Shape.X2), [math]::Max($Shape.Y1, $Shape.Y2))
-        }
-        'Path' {
-            $l = [double]::MaxValue; $t = [double]::MaxValue; $r = [double]::MinValue; $b = [double]::MinValue
-            foreach ($c in $Shape.Commands) {
-                for ($i = 0; $i -lt $c.Pts.Count; $i += 2) {
-                    $x = $c.Pts[$i]; $y = $c.Pts[$i + 1]
-                    if ($x -lt $l) { $l = $x }; if ($x -gt $r) { $r = $x }
-                    if ($y -lt $t) { $t = $y }; if ($y -gt $b) { $b = $y }
-                }
-            }
-            # 水平・垂直の線でも大きさが 0 にならないよう、線の太さの分だけ広げる
-            $pad = [math]::Max(2.0, [double]$Shape.LineWidth * 96.0 / 72.0)
-            return @(($l - $pad), ($t - $pad), ($r + $pad), ($b + $pad))
-        }
-        default { return @($Shape.X, $Shape.Y, ($Shape.X + $Shape.Width), ($Shape.Y + $Shape.Height)) }
+    if ($Shape.Kind -eq 'Shape') { return @($Shape.X, $Shape.Y, ($Shape.X + $Shape.Width), ($Shape.Y + $Shape.Height)) }
+    $pts = $Shape.Pts
+    $l = $pts[0]; $t = $pts[1]; $r = $l; $b = $t
+    for ($i = 2; $i -lt $pts.Count; $i += 2) {
+        $x = $pts[$i]; $y = $pts[$i + 1]
+        if ($x -lt $l) { $l = $x } elseif ($x -gt $r) { $r = $x }
+        if ($y -lt $t) { $t = $y } elseif ($y -gt $b) { $b = $y }
     }
+    if ($Shape.Kind -eq 'Path' -and $null -ne $Shape.LineRgb) {
+        # 水平・垂直の線でも大きさが 0 にならないよう、線の太さの分だけ広げる (輪郭線の無い塗りだけの形は広げない)
+        $pad = [math]::Max(2.0, [double]$Shape.LineWidth * 96.0 / 72.0)
+        return @(($l - $pad), ($t - $pad), ($r + $pad), ($b + $pad))
+    }
+    return @($l, $t, $r, $b)
 }
 
 function Get-XlsxLineXml {
-    param($Color, [double]$Width, [bool]$Dash, [bool]$Arrow, [bool]$Round)
-    if ($null -eq $Color) { return '<a:ln><a:noFill/></a:ln>' }
-    $hex = $script:XlsxHexCache[$Color]
-    if ($null -eq $hex) { $hex = ConvertTo-XlsxRgbHex $Color }
+    param([string]$Rgb, [double]$Width, [bool]$Dash, [bool]$Arrow, [bool]$Round)
+    if (-not $Rgb) { return '<a:ln><a:noFill/></a:ln>' }
     $x = '<a:ln w="' + [long]($Width * 12700) + '"'
     if ($Round) { $x += ' cap="rnd"' }
-    $x += '><a:solidFill><a:srgbClr val="' + $hex + '"/></a:solidFill>'
+    $x += '><a:solidFill><a:srgbClr val="' + $Rgb + '"/></a:solidFill>'
     if ($Dash) { $x += '<a:prstDash val="dash"/>' }
     if ($Round) { $x += '<a:round/>' }
     if ($Arrow) { $x += '<a:tailEnd type="triangle" w="med" len="med"/>' }
@@ -916,16 +275,10 @@ function Get-XlsxLineXml {
 }
 
 function Get-XlsxFillXml {
-    param($Color, [double]$Alpha = 1.0)
-    if ($null -eq $Color) { return '<a:noFill/>' }
-    $hex = $script:XlsxHexCache[$Color]
-    if ($null -eq $hex) { $hex = ConvertTo-XlsxRgbHex $Color }
-    $x = '<a:solidFill><a:srgbClr val="' + $hex + '"'
-    if ($Alpha -lt 1.0) {
-        $a = [int][math]::Round([math]::Max(0.0, $Alpha) * 100000)
-        return $x + '><a:alpha val="' + $a + '"/></a:srgbClr></a:solidFill>'
-    }
-    return $x + '/></a:solidFill>'
+    param([string]$Rgb, [double]$Alpha = 1.0)
+    if (-not $Rgb) { return '<a:noFill/>' }
+    if ($Alpha -lt 1.0) { return '<a:solidFill><a:srgbClr val="' + $Rgb + '"><a:alpha val="' + [long]([math]::Max(0.0, $Alpha) * 100000) + '"/></a:srgbClr></a:solidFill>' }
+    return '<a:solidFill><a:srgbClr val="' + $Rgb + '"/></a:solidFill>'
 }
 
 function Get-XlsxAnchorXml {
@@ -935,90 +288,76 @@ function Get-XlsxAnchorXml {
 }
 
 function Get-XlsxShapeXml {
-    # 図形 1 つ (xdr:sp / xdr:cxnSp) の XML。
+    # 図形 1 つ (xdr:sp / xdr:cxnSp) の XML。C# の XlsxDrawingWriter.Append と同じ XML を作る (C# をコンパイルできない環境用。同じになることをテストで確かめる)。
     # BaseX / BaseY: 図形の座標の原点 (シートまたはグループの左上) のシート上のピクセル位置 (a:xfrm の値にだけ使う)
-    # 性能: 図形の数だけ呼ばれる。StringBuilder の Append などのメソッド呼び出しは PowerShell 7 で 1 回数 µs かかるため、文字列の連結で組み立てる。
-    #   [long]$x は [long][math]::Round($x) と同じ丸め (最も近い整数。中間は偶数)
+    # [long]$x は最も近い整数への丸め (中間は偶数。C# の Convert.ToInt64 と同じ)
     param($Shape, [double]$BaseX, [double]$BaseY, [int]$Id)
     $emu = $script:XlsxEmuPerPx
-    $needEscape = $script:XlsxNeedEscapeRx
     $kind = $Shape.Kind
-    $name = [string]$Shape.Name; if ($name -match $needEscape) { $name = ConvertTo-XlsxXmlText $name -Attribute }
-    $descr = [string]$Shape.Description; if ($descr -match $needEscape) { $descr = ConvertTo-XlsxXmlText $descr -Attribute }
-    $props = '<xdr:cNvPr id="' + $Id + '" name="' + $name + '" descr="' + $descr + '"/>'
+    $props = '<xdr:cNvPr id="' + $Id + '" name="' + (ConvertTo-XlsxXmlText $Shape.Name -Attribute) + '" descr="' + (ConvertTo-XlsxXmlText $Shape.Description -Attribute) + '"/>'
+    $bd = Get-XlsxShapeBounds $Shape
+    $left = $bd[0]; $top = $bd[1]
+    $cx = [long](($bd[2] - $left) * $emu); $cy = [long](($bd[3] - $top) * $emu)
+    $frame = '<a:off x="' + [long](($BaseX + $left) * $emu) + '" y="' + [long](($BaseY + $top) * $emu) + '"/><a:ext cx="' + $cx + '" cy="' + $cy + '"/></a:xfrm>'
+    $pts = $Shape.Pts
     if ($kind -eq 'Connector') {
-        $minX = [math]::Min($Shape.X1, $Shape.X2); $minY = [math]::Min($Shape.Y1, $Shape.Y2)
-        $maxX = [math]::Max($Shape.X1, $Shape.X2); $maxY = [math]::Max($Shape.Y1, $Shape.Y2)
         $flip = ''
-        if ($Shape.X2 -lt $Shape.X1) { $flip += ' flipH="1"' }
-        if ($Shape.Y2 -lt $Shape.Y1) { $flip += ' flipV="1"' }
-        return '<xdr:cxnSp macro=""><xdr:nvCxnSpPr>' + $props + '<xdr:cNvCxnSpPr/></xdr:nvCxnSpPr><xdr:spPr><a:xfrm' + $flip +
-            '><a:off x="' + [long](($BaseX + $minX) * $emu) + '" y="' + [long](($BaseY + $minY) * $emu) +
-            '"/><a:ext cx="' + [long](($maxX - $minX) * $emu) + '" cy="' + [long](($maxY - $minY) * $emu) + '"/></a:xfrm>' +
-            '<a:prstGeom prst="straightConnector1"><a:avLst/></a:prstGeom>' +
-            (Get-XlsxLineXml $Shape.LineColor $Shape.LineWidth $false $Shape.Arrow $false) + '</xdr:spPr></xdr:cxnSp>'
+        if ($pts[2] -lt $pts[0]) { $flip += ' flipH="1"' }
+        if ($pts[3] -lt $pts[1]) { $flip += ' flipV="1"' }
+        return '<xdr:cxnSp macro=""><xdr:nvCxnSpPr>' + $props + '<xdr:cNvCxnSpPr/></xdr:nvCxnSpPr><xdr:spPr><a:xfrm' + $flip + '>' + $frame +
+            '<a:prstGeom prst="straightConnector1"><a:avLst/></a:prstGeom>' + (Get-XlsxLineXml $Shape.LineRgb $Shape.LineWidth $false $Shape.Arrow $false) + '</xdr:spPr></xdr:cxnSp>'
     }
-    if ($kind -eq 'Path') {
-        $bd = Get-XlsxShapeBounds $Shape
-        $left = $bd[0]; $top = $bd[1]
-        $cx = [long](($bd[2] - $left) * $emu); $cy = [long](($bd[3] - $top) * $emu)
-        # 線の座標は外接矩形の左上からの EMU (パスの座標系 = 図形の大きさ)
-        $geometry = ''
-        foreach ($c in $Shape.Commands) {
-            $op = $c.Op
-            if ($op -eq 'M') { $tag = 'moveTo' } elseif ($op -eq 'L') { $tag = 'lnTo' } else { $tag = 'cubicBezTo' }
-            $pts = $c.Pts
-            $geometry += '<a:' + $tag + '>'
-            for ($i = 0; $i -lt $pts.Count; $i += 2) {
-                $geometry += '<a:pt x="' + [long](($pts[$i] - $left) * $emu) + '" y="' + [long](($pts[$i + 1] - $top) * $emu) + '"/>'
+    $x = '<xdr:sp macro="" textlink=""><xdr:nvSpPr>' + $props + '<xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm>' + $frame
+    if ($kind -ne 'Shape') {
+        # 線・塗りの形: 座標は外接矩形の左上からの EMU (パスの座標系 = 図形の大きさ)。塗りがなければ開いた線 (fill="none")
+        $pathFill = ' fill="none"'; if ($Shape.FillRgb) { $pathFill = '' }
+        $x += '<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="l" t="t" r="r" b="b"/><a:pathLst><a:path w="' + $cx + '" h="' + $cy + '"' + $pathFill + '>'
+        if ($kind -eq 'Bars') {
+            for ($i = 0; $i -lt $pts.Count; $i += 4) {
+                $x0 = [string][long](($pts[$i] - $left) * $emu); $y0 = [string][long](($pts[$i + 1] - $top) * $emu)
+                $x1 = [string][long](($pts[$i + 2] - $left) * $emu); $y1 = [string][long](($pts[$i + 3] - $top) * $emu)
+                $x += '<a:moveTo><a:pt x="' + $x0 + '" y="' + $y0 + '"/></a:moveTo><a:lnTo><a:pt x="' + $x1 + '" y="' + $y0 + '"/></a:lnTo><a:lnTo><a:pt x="' + $x1 + '" y="' + $y1 +
+                    '"/></a:lnTo><a:lnTo><a:pt x="' + $x0 + '" y="' + $y1 + '"/></a:lnTo><a:close/>'
             }
-            $geometry += '</a:' + $tag + '>'
+        } else {
+            $i = 0
+            foreach ($op in $Shape.Ops.ToCharArray()) {
+                if ($op -eq 'Z') { $x += '<a:close/>'; continue }
+                $tag = 'lnTo'; $n = 1
+                if ($op -eq 'M') { $tag = 'moveTo' } elseif ($op -eq 'C') { $tag = 'cubicBezTo'; $n = 3 }
+                $x += '<a:' + $tag + '>'
+                for ($k = 0; $k -lt $n; $k++) { $x += '<a:pt x="' + [long](($pts[$i] - $left) * $emu) + '" y="' + [long](($pts[$i + 1] - $top) * $emu) + '"/>'; $i += 2 }
+                $x += '</a:' + $tag + '>'
+            }
         }
-        return '<xdr:sp macro="" textlink=""><xdr:nvSpPr>' + $props + '<xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="' +
-            [long](($BaseX + $left) * $emu) + '" y="' + [long](($BaseY + $top) * $emu) + '"/><a:ext cx="' + $cx + '" cy="' + $cy + '"/></a:xfrm>' +
-            '<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="l" t="t" r="r" b="b"/><a:pathLst><a:path w="' + $cx + '" h="' + $cy + '" fill="none">' +
-            $geometry + '</a:path></a:pathLst></a:custGeom><a:noFill/>' +
-            (Get-XlsxLineXml $Shape.LineColor $Shape.LineWidth $Shape.LineDash $Shape.Arrow $true) + '</xdr:spPr></xdr:sp>'
+        return $x + '</a:path></a:pathLst></a:custGeom>' + (Get-XlsxFillXml $Shape.FillRgb) + (Get-XlsxLineXml $Shape.LineRgb $Shape.LineWidth $Shape.LineDash $Shape.Arrow $true) + '</xdr:spPr></xdr:sp>'
     }
-    $geom = $Shape.Geometry; if ($geom -notin @('rect', 'ellipse', 'roundRect', 'blockArc')) { $geom = 'rect' }
-    $adjust = ''
-    if ($null -ne $Shape.Adjust) { foreach ($av in $Shape.Adjust) { $adjust += '<a:gd name="' + $av[0] + '" fmla="val ' + $av[1] + '"/>' } }
-    $alpha = 1.0; if ($null -ne $Shape.FillAlpha) { $alpha = [double]$Shape.FillAlpha }
-    $x = '<xdr:sp macro="" textlink=""><xdr:nvSpPr>' + $props + '<xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="' +
-        [long](($BaseX + $Shape.X) * $emu) + '" y="' + [long](($BaseY + $Shape.Y) * $emu) + '"/><a:ext cx="' +
-        [long]($Shape.Width * $emu) + '" cy="' + [long]($Shape.Height * $emu) + '"/></a:xfrm><a:prstGeom prst="' + $geom + '"><a:avLst>' + $adjust + '</a:avLst></a:prstGeom>' +
-        (Get-XlsxFillXml $Shape.FillColor $alpha) + (Get-XlsxLineXml $Shape.LineColor $Shape.LineWidth $Shape.LineDash $false $false) + '</xdr:spPr>'
-    $paras = @($Shape.Paragraphs)
-    if ($paras.Count -gt 0) {
-        $anchor = $Shape.VAnchor; if ($anchor -notin @('t', 'ctr', 'b')) { $anchor = 'ctr' }
-        $algn = $Shape.HAlign; if ($algn -notin @('l', 'ctr', 'r')) { $algn = 'ctr' }
-        $x += '<xdr:txBody><a:bodyPr vertOverflow="overflow" horzOverflow="overflow" wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" anchor="' + $anchor + '" anchorCtr="0" rtlCol="0"><a:noAutofit/></a:bodyPr><a:lstStyle/>'
+    $x += '<a:prstGeom prst="' + $Shape.Geometry + '"><a:avLst>'
+    if ($null -ne $Shape.Adjust) { for ($i = 0; $i -lt $Shape.Adjust.Count; $i += 2) { $x += '<a:gd name="' + $Shape.Adjust[$i] + '" fmla="val ' + $Shape.Adjust[$i + 1] + '"/>' } }
+    $x += '</a:avLst></a:prstGeom>' + (Get-XlsxFillXml $Shape.FillRgb $Shape.FillAlpha) + (Get-XlsxLineXml $Shape.LineRgb $Shape.LineWidth $Shape.LineDash $false $false) + '</xdr:spPr>'
+    if ($Shape.LineCount -gt 0) {
+        $x += '<xdr:txBody><a:bodyPr vertOverflow="overflow" horzOverflow="overflow" wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" anchor="' + $Shape.VAnchor + '" anchorCtr="0" rtlCol="0"><a:noAutofit/></a:bodyPr><a:lstStyle/>'
         $font = ''
         if ($Shape.FontName) {
-            $face = [string]$Shape.FontName; if ($face -match $needEscape) { $face = ConvertTo-XlsxXmlText $face -Attribute }
+            $face = ConvertTo-XlsxXmlText $Shape.FontName -Attribute
             $font = '<a:latin typeface="' + $face + '"/><a:ea typeface="' + $face + '"/><a:cs typeface="' + $face + '"/>'
         }
-        foreach ($p in $paras) {
-            $x += '<a:p><a:pPr algn="' + $algn + '"/>'
-            # 1 行の文字の並び。Runs が無ければ行そのものを 1 つの並びとみなす
-            $runs = @($p)
-            if ($null -ne $p.Runs) { $runs = @($p.Runs) }
+        $paraHead = '<a:p><a:pPr algn="' + $Shape.HAlign + '"/>'
+        if ($Shape.LineSpacing -gt 0) { $paraHead = '<a:p><a:pPr algn="' + $Shape.HAlign + '"><a:lnSpc><a:spcPts val="' + [long]($Shape.LineSpacing * 100) + '"/></a:lnSpc></a:pPr>' }
+        $i = 0
+        for ($li = 0; $li -lt $Shape.LineCount; $li++) {
+            $x += $paraHead
             $size = 9.0
-            foreach ($r in $runs) {
-                $text = [string]$r.Text
-                $rs = 9.0; if ($r.Size) { $rs = [double]$r.Size } elseif ($p.Size) { $rs = [double]$p.Size }
-                $size = $rs
-                if ($text.Length -eq 0) { continue }
-                $x += '<a:r><a:rPr lang="ja-JP" altLang="en-US" sz="' + [long]($rs * 100) + '"'
-                if ($r.Bold) { $x += ' b="1"' }
-                $x += '>'
-                $rc = $r.Color
-                if ($null -ne $rc) {
-                    $hex = $script:XlsxHexCache[$rc]; if ($null -eq $hex) { $hex = ConvertTo-XlsxRgbHex $rc }
-                    $x += '<a:solidFill><a:srgbClr val="' + $hex + '"/></a:solidFill>'
+            while ($i -lt $Shape.RunTexts.Count -and $Shape.RunLines[$i] -eq $li) {
+                $size = $Shape.RunSizes[$i]
+                if ($Shape.RunTexts[$i]) {
+                    $x += '<a:r><a:rPr lang="ja-JP" altLang="en-US" sz="' + [long]($size * 100) + '"'
+                    if ($Shape.RunBolds[$i]) { $x += ' b="1"' }
+                    $x += '>'
+                    if ($Shape.RunRgbs[$i]) { $x += '<a:solidFill><a:srgbClr val="' + $Shape.RunRgbs[$i] + '"/></a:solidFill>' }
+                    $x += $font + '</a:rPr><a:t>' + (ConvertTo-XlsxXmlText $Shape.RunTexts[$i]) + '</a:t></a:r>'
                 }
-                if ($text -match $needEscape) { $text = ConvertTo-XlsxXmlText $text }
-                $x += $font + '</a:rPr><a:t>' + $text + '</a:t></a:r>'
+                $i++
             }
             $x += '<a:endParaRPr lang="ja-JP" altLang="en-US" sz="' + [long]($size * 100) + '"/></a:p>'
         }
@@ -1028,8 +367,8 @@ function Get-XlsxShapeXml {
 }
 
 function Get-XlsxDrawingXml {
-    # シートの図形を DrawingML (xl/drawings/drawingN.xml) にする
-    param($Sheet)
+    # シートの図形を DrawingML (xl/drawings/drawingN.xml) にする。Native: 図形の XML を C# (XRayTool.XlsxDrawingWriter) で書く
+    param($Sheet, [switch]$Native)
     $emu = $script:XlsxEmuPerPx
     $sb = [Text.StringBuilder]::new('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
     [void]$sb.Append('<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">')
@@ -1047,11 +386,16 @@ function Get-XlsxDrawingXml {
         if ($sh.Kind -eq 'Group') {
             # グループは左上のセルにだけ固定する (oneCellAnchor)。子の座標系 (chOff / chExt) はグループの大きさと同じにして拡大縮小しない
             $w = [double]$sh.Width; $h = [double]$sh.Height
-            foreach ($child in $sh.Shapes) {
-                if ($child.Kind -eq 'Shape') { $right = $child.X + $child.Width; $bottom = $child.Y + $child.Height }
-                else { $bd = Get-XlsxShapeBounds $child; $right = $bd[2]; $bottom = $bd[3] }
-                if ($right -gt $w) { $w = $right }
-                if ($bottom -gt $h) { $h = $bottom }
+            $typed = $null
+            if ($Native) {
+                $typed = [XRayTool.XlsxShape[]]$sh.Shapes.ToArray()
+                $ext = [XRayTool.XlsxDrawingWriter]::Extent($typed, $w, $h); $w = $ext[0]; $h = $ext[1]
+            } else {
+                foreach ($child in $sh.Shapes) {
+                    $bd = Get-XlsxShapeBounds $child
+                    if ($bd[2] -gt $w) { $w = $bd[2] }
+                    if ($bd[3] -gt $h) { $h = $bd[3] }
+                }
             }
             $gx = (Get-XlsxColumnLeft $Sheet $sh.Col) + $sh.OffsetX
             $gy = (Get-XlsxRowTop $Sheet $sh.Row) + $sh.OffsetY
@@ -1062,11 +406,12 @@ function Get-XlsxDrawingXml {
                 '" descr="' + (ConvertTo-XlsxXmlText ([string]$sh.Description) -Attribute) + '"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr>' +
                 '<xdr:grpSpPr><a:xfrm><a:off ' + $off + '/><a:ext ' + $ext + '/><a:chOff ' + $off + '/><a:chExt ' + $ext + '/></a:xfrm></xdr:grpSpPr>')
             $id++
-            foreach ($child in $sh.Shapes) { [void]$sb.Append((Get-XlsxShapeXml $child $gx $gy $id)); $id++ }
+            if ($Native) { [XRayTool.XlsxDrawingWriter]::Append($sb, $typed, $gx, $gy, $id); $id += $typed.Count }
+            else { foreach ($child in $sh.Shapes) { [void]$sb.Append((Get-XlsxShapeXml $child $gx $gy $id)); $id++ } }
             [void]$sb.Append('</xdr:grpSp><xdr:clientData/></xdr:oneCellAnchor>')
             continue
         }
-        if ($sh.Kind -eq 'Connector' -or $sh.Kind -eq 'Path') {
+        if ($sh.Kind -ne 'Shape') {
             $bd = Get-XlsxShapeBounds $sh
             [void]$sb.Append('<xdr:twoCellAnchor editAs="oneCell">' + (Get-XlsxAnchorXml 'from' (ConvertTo-XlsxAnchor $Sheet $bd[0] $bd[1] $grid)) +
                 (Get-XlsxAnchorXml 'to' (ConvertTo-XlsxAnchor $Sheet $bd[2] $bd[3] $grid)) + (Get-XlsxShapeXml $sh 0 0 $id) + '<xdr:clientData/></xdr:twoCellAnchor>')
@@ -1085,6 +430,7 @@ function Initialize-XlsxSerializer {
     param([switch]$ForcePowerShell)
     if ($ForcePowerShell) { return $false }
     if ($null -ne $script:XlsxSerializerReady) { return $script:XlsxSerializerReady }
+    Wait-XRayNativeCompile
     try {
         if (-not ('XRayTool.XlsxSheetWriter' -as [type])) {
             Add-Type -TypeDefinition $script:XlsxSerializerSource -ErrorAction Stop
@@ -1135,6 +481,7 @@ function ConvertTo-XlsxXmlText {
 
 function New-XlsxWorkbook {
     param([string]$DefaultFontName = 'Meiryo UI', [double]$DefaultFontSize = 10)
+    [void](Initialize-XlsxSerializer)   # 書式の操作を最初から C# の型で作れるようにする
     return [pscustomobject]@{
         DefaultFontName  = $DefaultFontName
         DefaultFontSize  = $DefaultFontSize
@@ -1394,6 +741,15 @@ function Set-XlsxStyle {
     $fillRgb = $null
     if ($null -ne $FillColor) { $fillRgb = $script:XlsxHexCache[$FillColor]; if ($null -eq $fillRgb) { $fillRgb = ConvertTo-XlsxRgbHex $FillColor } }
     # 空文字 (指定なし) はそのまま残す (書き出すときに $null と同じ「指定なし」として扱う)
+    if ($script:XlsxSerializerReady) {
+        # 性能: C# の型を使えるときは最初からその型で作る (保存するときに作り直さない)
+        $op = [XRayTool.XlsxStyleOp]::new()
+        $op.R1 = $R1; $op.C1 = $C1; $op.R2 = $R2; $op.C2 = $C2; $op.RowSet = $rowSet
+        $op.FontName = $FontName; $op.FontSize = $FontSize; $op.Bold = $boldInt; $op.Italic = $italInt; $op.Underline = $undInt
+        $op.FontRgb = $fontRgb; $op.FillRgb = $fillRgb; $op.NumFmt = $NumFmt; $op.HAlign = $HAlign; $op.VAlign = $VAlign; $op.Wrap = $wrapInt; $op.Indent = $Indent
+        $Sheet.StyleOps.Add($op)
+        return
+    }
     $Sheet.StyleOps.Add([pscustomobject]@{
         R1 = $R1; C1 = $C1; R2 = $R2; C2 = $C2; RowSet = $rowSet
         FontName = $FontName; FontSize = $FontSize; Bold = $boldInt; Italic = $italInt; Underline = $undInt
@@ -1425,23 +781,21 @@ function Set-XlsxBorder {
         if ($R2 -gt $Sheet.MaxRow) { $Sheet.MaxRow = $R2 }
     }
     if ($C2 -gt $Sheet.MaxCol) { $Sheet.MaxCol = $C2 }
-    $Sheet.BorderOps.Add([pscustomobject]@{
-        R1 = $R1; C1 = $C1; R2 = $R2; C2 = $C2; RowSet = $rowSet
-        EdgeMask = $EdgeMask; Style = $Style; Rgb = (ConvertTo-XlsxRgbHex $Color)
-    })
+    $rgb = $null
+    if ($null -ne $Color) { $rgb = $script:XlsxHexCache[$Color]; if ($null -eq $rgb) { $rgb = ConvertTo-XlsxRgbHex $Color } }
+    if ($script:XlsxSerializerReady) {
+        $op = [XRayTool.XlsxBorderOp]::new()
+        $op.R1 = $R1; $op.C1 = $C1; $op.R2 = $R2; $op.C2 = $C2; $op.RowSet = $rowSet; $op.EdgeMask = $EdgeMask; $op.Style = $Style; $op.Rgb = $rgb
+        $Sheet.BorderOps.Add($op)
+        return
+    }
+    $Sheet.BorderOps.Add([pscustomobject]@{ R1 = $R1; C1 = $C1; R2 = $R2; C2 = $C2; RowSet = $rowSet; EdgeMask = $EdgeMask; Style = $Style; Rgb = $rgb })
 }
 
-function Add-XlsxConditionalFormat {
-    # Areas: @(r1, c1, r2, c2) の 1 範囲、またはその一覧。Rules: @{ Operator; Value; Fill; FontColor; Bold } の一覧
-    param($Sheet, $Areas, $Rules)
-    if ($null -eq $Areas -or $Areas.Count -eq 0 -or $null -eq $Rules -or $Rules.Count -eq 0) { return }
-    $refs = [System.Collections.Generic.List[string]]::new()
-    if ($Areas[0] -is [int] -or $Areas[0] -is [long]) {
-        $refs.Add((Get-XRayAddress $Areas[0] $Areas[1] $Areas[2] $Areas[3]))
-    } else {
-        foreach ($a in $Areas) { $refs.Add((Get-XRayAddress $a[0] $a[1] $a[2] $a[3])) }
-    }
-    $ruleList = [System.Collections.Generic.List[object]]::new()
+function ConvertTo-XlsxCfRules {
+    # 条件付き書式の規則 @{ Operator; Value; Fill; FontColor; Bold } の一覧を、書き出す形 @{ Operator; Formula; FillRgb; FontRgb; Bold } にする
+    param($Rules)
+    $list = [System.Collections.Generic.List[object]]::new()
     foreach ($rule in $Rules) {
         $opName = switch ($rule.Operator) {
             3 { 'equal' }
@@ -1451,14 +805,24 @@ function Add-XlsxConditionalFormat {
         }
         $v = $rule.Value
         $formula = if ($v -is [string]) { '"' + $v.Replace('"', '""') + '"' } else { ConvertTo-ScalarText $v }
-        $ruleList.Add([pscustomobject]@{
-            Operator = $opName
-            Formula  = $formula
-            FillRgb  = (ConvertTo-XlsxRgbHex $rule.Fill)
-            FontRgb  = (ConvertTo-XlsxRgbHex $rule.FontColor)
-            Bold     = [bool]$rule.Bold
-        })
+        $list.Add([pscustomobject]@{ Operator = $opName; Formula = $formula; FillRgb = (ConvertTo-XlsxRgbHex $rule.Fill); FontRgb = (ConvertTo-XlsxRgbHex $rule.FontColor); Bold = [bool]$rule.Bold })
     }
+    return , $list
+}
+
+function Add-XlsxConditionalFormat {
+    # Areas: @(r1, c1, r2, c2) の 1 範囲、またはその一覧。Rules: @{ Operator; Value; Fill; FontColor; Bold } の一覧、または ConvertTo-XlsxCfRules の結果
+    # (同じ規則を多くのシートに付けるときは、変換した結果を渡して使い回す)
+    param($Sheet, $Areas, $Rules)
+    if ($null -eq $Areas -or $Areas.Count -eq 0 -or $null -eq $Rules -or $Rules.Count -eq 0) { return }
+    $refs = [System.Collections.Generic.List[string]]::new()
+    if ($Areas[0] -is [int] -or $Areas[0] -is [long]) {
+        $refs.Add((Get-XRayAddress $Areas[0] $Areas[1] $Areas[2] $Areas[3]))
+    } else {
+        foreach ($a in $Areas) { $refs.Add((Get-XRayAddress $a[0] $a[1] $a[2] $a[3])) }
+    }
+    $ruleList = $Rules
+    if ($null -eq $Rules[0].Formula) { $ruleList = ConvertTo-XlsxCfRules $Rules }
     $Sheet.ConditionalFormats.Add([pscustomobject]@{
         SqRef = ($refs -join ' ')
         Rules = $ruleList
@@ -1906,7 +1270,9 @@ function Write-XlsxZipEntry {
 }
 
 function Save-XlsxWorkbook {
-    param($Workbook, [Parameter(Mandatory)][string]$Path, [switch]$ForcePowerShell)
+    # ブックを Path のファイルに書き出す。Stream を渡すと、ファイルの代わりにそこへ書く (書き終えると閉じる)
+    param($Workbook, [string]$Path, [switch]$ForcePowerShell, [IO.Stream]$Stream)
+    if (-not $Path -and $null -eq $Stream) { throw 'ブックの保存先を指定してください。' }
     if ($Workbook.Sheets.Count -eq 0) { throw 'シートが 1 つもないブックは保存できません。' }
     $useCs = Initialize-XlsxSerializer -ForcePowerShell:$ForcePowerShell
     $inv = [Globalization.CultureInfo]::InvariantCulture
@@ -1917,7 +1283,8 @@ function Save-XlsxWorkbook {
     $nextTableId = 1
     $nextDrawingId = 1
 
-    $fs = [IO.File]::Create($Path)
+    $fs = $Stream
+    if ($null -eq $fs) { $fs = [IO.File]::Create($Path) }
     try {
         $zip = [System.IO.Compression.ZipArchive]::new($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
         try {
@@ -2010,6 +1377,7 @@ function Save-XlsxWorkbook {
                         $csStyles = [XRayTool.XlsxStyleOp[]]::new($ws.StyleOps.Count)
                         for ($i = 0; $i -lt $ws.StyleOps.Count; $i++) {
                             $op = $ws.StyleOps[$i]
+                            if ($op -is [XRayTool.XlsxStyleOp]) { $csStyles[$i] = $op; continue }
                             $co = [XRayTool.XlsxStyleOp]::new()
                             $co.R1 = $op.R1; $co.C1 = $op.C1; $co.R2 = $op.R2; $co.C2 = $op.C2; $co.RowSet = $op.RowSet
                             $co.FontName = $op.FontName; $co.FontSize = $op.FontSize
@@ -2021,6 +1389,7 @@ function Save-XlsxWorkbook {
                         $csBorders = [XRayTool.XlsxBorderOp[]]::new($ws.BorderOps.Count)
                         for ($i = 0; $i -lt $ws.BorderOps.Count; $i++) {
                             $op = $ws.BorderOps[$i]
+                            if ($op -is [XRayTool.XlsxBorderOp]) { $csBorders[$i] = $op; continue }
                             $cb = [XRayTool.XlsxBorderOp]::new()
                             $cb.R1 = $op.R1; $cb.C1 = $op.C1; $cb.R2 = $op.R2; $cb.C2 = $op.C2; $cb.RowSet = $op.RowSet
                             $cb.EdgeMask = $op.EdgeMask; $cb.Style = $op.Style; $cb.Rgb = $op.Rgb
@@ -2073,7 +1442,7 @@ function Save-XlsxWorkbook {
                         $drid = "rId$relCount"
                         $sw.Write('<drawing r:id="'); $sw.Write($drid); $sw.Write('"/>')
                         [void]$relsSb.Append('<Relationship Id="').Append($drid).Append('" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing').Append($did).Append('.xml"/>')
-                        $pendingEntries.Add(@("xl/drawings/drawing$did.xml", (Get-XlsxDrawingXml -Sheet $ws)))
+                        $pendingEntries.Add(@("xl/drawings/drawing$did.xml", (Get-XlsxDrawingXml -Sheet $ws -Native:$useCs)))
                         $tableOverrides.Add('<Override PartName="/xl/drawings/drawing' + $did + '.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>')
                     }
                     if ($ws.Tables.Count -gt 0) {

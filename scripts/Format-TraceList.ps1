@@ -24,7 +24,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'XRayCommon.ps1')
+# 性能: C# のコンパイルと、関数の初回の実行を裏で始めておき、その間に残りのスクリプトを読み込む (XRayNative.ps1、XRayWarmUp.ps1)
+. "$PSScriptRoot\XRayNative.ps1"
+Start-XRayNativeCompile
+Start-XRayWarmUp 'List'
+. "$PSScriptRoot\XRayCommon.ps1"
+Open-XRayWarmUpGate
 
 $root = Get-ToolRoot
 $cfg = Get-ToolConfig
@@ -39,7 +44,7 @@ if (-not $inputWasExplicit) { $InputPath = @(Join-Path (Join-Path $root 'input')
 if (-not $OutputPath) { $OutputPath = Join-Path (Join-Path $root 'output') ('XRay_TraceList_{0:yyyyMMdd_HHmmss_fff}.xlsx' -f (Get-Date)) }
 $OutputPath = Resolve-ToolPath $OutputPath
 if ([IO.Path]::GetExtension($OutputPath) -ne '.xlsx') { throw '出力には .xlsx ファイルを指定してください。' }
-if (-not $Force -and (Test-Path -LiteralPath $OutputPath)) { throw "既存の出力を上書きしません。別名を指定するか -Force を使ってください: $OutputPath" }
+if (-not $Force -and (Test-Path -LiteralPath $OutputPath)) { throw "同じ名前のファイルが既にあります。別の名前を指定するか、上書きする場合は -Force を付けてください: $OutputPath" }
 
 # トレース ID の判定 ($IdRegex / $EllipsisChars / Get-TraceIdKind) と Split-LineCells は XRayCommon.ps1 にある (クリップボード取り込みと共用)
 # 「エラー率」はステータス値ではない (サービスマップの指標名)。見出しなしの行でステータス欄を先に埋めない。
@@ -374,9 +379,9 @@ function Read-TabularTraceEntries {
                     }
                 }
                 if ($checked[$i] -and $null -eq $e.($baseFields[$i])) {
-                    $other.Add(('不正な {0}: {1}' -f $header[$i], $v))
+                    $other.Add(('{0} を読み取れません: {1}' -f $header[$i], $v))
                     $script:TraceListInvalidRows++
-                    Write-Warning ('{0}: 不正な {1} を欠測値として扱います。' -f $Source, $header[$i])
+                    Write-Warning ('{0}: 「{1}」の値を読み取れないため、空欄として扱います: {2}' -f $Source, $header[$i], $v)
                 } elseif ($isTime[$i] -and $v.StartsWith('<', [StringComparison]::Ordinal)) {
                     $other.Add(('{0}: {1} (上限値で集計)' -f $header[$i], $v))
                 }
@@ -386,7 +391,7 @@ function Read-TabularTraceEntries {
             $e
         }
         $script:TraceListInvalidRows += $invalid
-        if ($invalid -gt 0) { Write-Warning "$Source : 引用符・列数・Trace ID のいずれかが不正な $invalid 行を除外しました。" }
+        if ($invalid -gt 0) { Write-Warning "$Source : 引用符・列の数・トレース ID のいずれかが正しくない $invalid 行を除きました。" }
     } finally {
         if ($null -ne $parser) { $parser.Dispose() }
         if ($null -ne $reader) { $reader.Dispose() }
@@ -451,11 +456,11 @@ if (-not $useClipboard) {
                 if ($seenInputPaths.Add($fi.FullName)) { $fi }
             } elseif ($inputWasExplicit) {
                 $failedFiles++
-                Write-Warning "見つかりません: $ip"
+                Write-Warning "ファイルまたはフォルダが見つかりません: $ip"
             }
         })
     if ($fileList.Count -eq 0) {
-        if ($inputWasExplicit) { throw ("指定した入力に対象ファイルがありません: {0}" -f ($InputPath -join ', ')) }
+        if ($inputWasExplicit) { throw ("指定した場所に、読み込めるファイル (*.txt / *.tsv / *.csv) がありません: {0}" -f ($InputPath -join ', ')) }
         # input\ は Git の管理対象外のため、取得直後は既定の input\tracelist が無い。次回から .txt を置けるよう作っておく。
         if (-not (Test-Path -LiteralPath $InputPath[0])) { New-Item -ItemType Directory -Path $InputPath[0] -Force | Out-Null }
         $useClipboard = $true
@@ -518,7 +523,8 @@ if ($entries.Count -eq 0) {
     }
     exit 2
 }
-Write-Host ("トレース: {0} 件 (完全な ID の重複除外 {1} 件)" -f $entries.Count, $dups)
+$dupText = ''; if ($dups -gt 0) { $dupText = ' (同じトレース ID の {0} 行を除きました)' -f $dups }
+Write-Host ('トレース: {0} 件{1}' -f $entries.Count, $dupText)
 
 # ================================================================ 省略表記のトレース ID
 # 表示された省略表記はそのまま残し、「ID表記」列に省略であることと、一意に対応する完全な ID が見つかったかを書く。
@@ -756,7 +762,7 @@ Write-Host ("完了: {0}" -f $OutputPath) -ForegroundColor Green
 if (-not $NoOpen -and [bool]$cfg.OpenOutput) { Open-XRayOutput $OutputPath }
 Write-Host '1 件の詳細を見るには、トレース ID のリンク先で Raw data をコピーし、2_ConvertJsonToExcel_Clipboard.bat を実行します。'
 if ($script:TraceListInvalidRows -gt 0) {
-    Write-Warning ('入力に不正な行または項目が {0} 件ありました。集計は有効なデータのみです。' -f $script:TraceListInvalidRows)
+    Write-Warning ('読み取れない行または値が {0} 件ありました。集計には、読み取れたデータだけを使っています。' -f $script:TraceListInvalidRows)
 }
 if ($script:TraceListInvalidRows -gt 0 -or $failedFiles -gt 0) { exit 3 }
 exit 0

@@ -67,12 +67,12 @@ try {
         $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read)
         try {
             foreach ($required in @('[Content_Types].xml', '_rels/.rels', 'xl/workbook.xml')) {
-                if ($null -eq $zip.GetEntry($required)) { throw "必須パーツがありません: $required" }
+                if ($null -eq $zip.GetEntry($required)) { throw "必要な部品がありません: $required" }
             }
         } finally { $zip.Dispose() }
     } finally { $stream.Dispose() }
 } catch {
-    Write-Host ("復元データは有効な Excel ZIP パッケージとして認識できません: {0}" -f $_.Exception.Message) -ForegroundColor Red
+    Write-Host ("復元したデータが Excel ファイル (.xlsx) の形式になっていません: {0}" -f $_.Exception.Message) -ForegroundColor Red
     exit 3
 }
 

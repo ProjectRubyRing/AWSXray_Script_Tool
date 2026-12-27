@@ -16,6 +16,14 @@
     # Draw the trace map at the top of each trace sheet ($true / $false)
     TraceMap = $true
 
+    # Trace map colors: which services are the front / back containers, and which are client programs
+    # that access the database directly. Service (segment) names; * matches any text, e.g. @('web-app', '*-front').
+    # Empty: decided automatically from the name (front, backend, ...) and then from the call order
+    # (the first service that receives the request = front, the services it calls = back).
+    FrontServices = @()
+    BackServices = @()
+    ClientServices = @()
+
     # Open the created workbook in Excel automatically ($true / $false)
     OpenOutput = $true
 

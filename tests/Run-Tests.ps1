@@ -5,17 +5,20 @@
   解析ロジック (分類・自己時間・バケット計算・JSON 読み込み) と、
   生成された本物の OpenXML (.xlsx) ファイルの内容 (セル値・数式・書式・テーブル・条件付き書式・枠固定・列幅) を検証する。
   実行: powershell -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
+  分けて並列に実行: -Shards 3 -Shard 1 / 2 / 3 をそれぞれ別のプロセスで実行する (テストを順番に振り分ける。3 つの合計が全件)
 #>
 [CmdletBinding()]
-param()
+param([ValidateRange(1, 64)][int]$Shards = 1, [ValidateRange(1, 64)][int]$Shard = 1)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $root 'scripts\XRayCommon.ps1'.Replace('\', [IO.Path]::DirectorySeparatorChar))
 . (Join-Path $root 'scripts\XRayTraceWorkbook.ps1'.Replace('\', [IO.Path]::DirectorySeparatorChar))
 
-$script:pass = 0; $script:fail = 0
+$script:pass = 0; $script:fail = 0; $script:itIndex = 0
 function It {
     param([string]$Name, [scriptblock]$Body)
+    $script:itIndex++
+    if (($script:itIndex - 1) % $Shards -ne ($Shard - 1) % $Shards) { return }
     try { & $Body; $script:pass++; Write-Host ("  [PASS] {0}" -f $Name) -ForegroundColor Green }
     catch { $script:fail++; Write-Host ("  [FAIL] {0}`n         {1}" -f $Name, $_.Exception.Message) -ForegroundColor Red }
 }
@@ -387,6 +390,7 @@ function Get-Model {
     [void](Invoke-XRayTraceAnalysis -Model $m -SlowBorrowMs 50)
     return $m
 }
+function Get-WorstStatus { param($Nodes) $w = 'OK'; foreach ($n in $Nodes) { $w = Get-XRayMapWorseStatus $w $n.Status }; return $w }
 function Get-Node { param($Model, [string]$Id) return @($Model.Nodes | Where-Object { $_.Id -eq $Id })[0] }
 function New-Doc {
     # サブセグメントの配列から 1 セグメントの Raw data JSON を作る
@@ -429,7 +433,7 @@ It '壊れた Segment.Document の位置と理由をエラーに残す' {
 }
 It 'Segment の外側と Document の ID が違う場合はそのトレースだけを拒否する' {
     $ts = Get-TraceObjects (ConvertFrom-JsonText '{"Traces":[{"Id":"bad","Segments":[{"Id":"a","Document":{"id":"b"}}]},{"Id":"good","Segments":[{"Id":"c","Document":{"id":"c"}}]}]}')
-    Assert-True ($ts[0].Error -like '*不一致*') 'mismatched segment'
+    Assert-True ($ts[0].Error -like '*Segment.Id と Document.id が一致しません*') 'mismatched segment'
     Assert-Equal 0 $ts[0].Docs.Count
     Assert-Equal 1 $ts[1].Docs.Count
 }
@@ -460,7 +464,7 @@ It '子セグメントの HTTP 503 と処理中のノードを OK としない' 
     ))
     Assert-Equal 'Fault' (Get-Node $m 'remote').Status
     Assert-Equal 'Pending' (Get-Node $m 'pending').Status
-    Assert-Equal 'Fault' (Get-OverallStatus $m.Nodes)
+    Assert-Equal 'Fault' (Get-WorstStatus $m.Nodes)
     Assert-Equal 0 @(Get-NodeErrorRows (Get-Node $m 'pending')).Count
 }
 It 'JSON の小数 (decimal) を最も近い double に変換する (Windows PowerShell 5.1 でも PowerShell 7 と同じ値)' {
@@ -523,7 +527,7 @@ It '未完了の子が重なる場合は親の自己時間を欠測にする' {
     Assert-True ($null -eq (Get-Node $m 'a').SelfMs) 'parent self unknown'
     Assert-Equal 200.0 (Get-Node $m 'measured').SelfMs
     Assert-Equal 2 $m.Analysis.SelfMissing
-    Assert-True ((Get-Node $m 'a').Note -like '*自己時間は未集計*') 'visible note'
+    Assert-True ((Get-Node $m 'a').Note -like '*時刻がそろわないため、自己時間を計算できません*') 'visible note'
     $other = Get-Model '{"id":"a","start_time":1,"end_time":2,"subsegments":[{"id":"pending","start_time":3,"in_progress":true}]}'
     Assert-Equal 1000.0 (Get-Node $other 'a').SelfMs
 }
@@ -618,7 +622,7 @@ It 'cause の作業ディレクトリと残りのスタックは詳細属性に�
     $fast = Get-XRayTraceIdFast -TraceInfo (Get-TraceObjects (ConvertFrom-JsonText '{"Id":"1-00000000-000000000000000000000000","Segments":[{"Document":{"id":"a","trace_id":"1-00000000-000000000000000000000000"}}]}'))[0]
     Assert-Equal '1-00000000-000000000000000000000000' $fast 'fast id'
     $dup = $false
-    try { Get-XRayTraceIdFast -TraceInfo (Get-TraceObjects (ConvertFrom-JsonText '{"id":"a","start_time":1,"subsegments":[{"id":"a"}]}'))[0] | Out-Null } catch { $dup = $_.Exception.Message -like '*重複*' }
+    try { Get-XRayTraceIdFast -TraceInfo (Get-TraceObjects (ConvertFrom-JsonText '{"id":"a","start_time":1,"subsegments":[{"id":"a"}]}'))[0] | Out-Null } catch { $dup = $_.Exception.Message -like '*同じセグメント ID が 2 つ以上*: a' }
     Assert-True $dup 'fast path rejects duplicate ids'
 }
 It '詳細ブックのコンソールリンクは完全なトレース ID のときだけ付く' {
@@ -863,6 +867,13 @@ function Get-MapNode { param($Graph, [string]$Name) return @($Graph.Nodes | Wher
 function Get-MapEdge { param($Graph, [string]$From, [string]$To)
     return @($Graph.Edges | Where-Object { $Graph.Nodes[$_.From].Name -eq $From -and $Graph.Nodes[$_.To].Name -eq $To })
 }
+function Get-BezierPoint {
+    param($Seg, [double]$T)
+    $u = 1.0 - $T
+    $a = $u * $u * $u; $b = 3 * $u * $u * $T; $c = 3 * $u * $T * $T; $d = $T * $T * $T
+    return @(($a * $Seg.P0[0] + $b * $Seg.C1[0] + $c * $Seg.C2[0] + $d * $Seg.P3[0]), ($a * $Seg.P0[1] + $b * $Seg.C1[1] + $c * $Seg.C2[1] + $d * $Seg.P3[1]))
+}
+
 function Get-MapPathPoints {
     # 図の線 (M / L / C) を点の列にする (直線は 8 分割、曲線は 24 分割)
     param($Path)
@@ -876,16 +887,19 @@ function Get-MapPathPoints {
             $cur = @($nx, $ny); continue
         }
         $seg = [pscustomobject]@{ P0 = $cur; C1 = @([double]$c[1], [double]$c[2]); C2 = @([double]$c[3], [double]$c[4]); P3 = @([double]$c[5], [double]$c[6]) }
-        for ($i = 1; $i -le 24; $i++) { $pts.Add((Get-XRayMapBezierPoint $seg ($i / 24.0))) }
+        for ($i = 1; $i -le 24; $i++) { $pts.Add((Get-BezierPoint $seg ($i / 24.0))) }
         $cur = $seg.P3
     }
     return , $pts
 }
 function Assert-MapLayoutClean {
-    # 図の線がどの円・名前も横切らない (両端の円の縁で止まる)。ラベルどうし・ラベルと円/名前・円どうし・名前どうしが重ならない。
-    # 図形はすべて図の大きさの内側にある
+    # 図の線がどの円・円柱・名前・札・他の線の数字も横切らない (両端の円の縁で止まる)。数字・円・名前・札どうしが重ならない。
+    # 図形はすべて図の大きさの内側にある。DB への矢印には必ず「呼び出し元 → DB」の数字が付く
     param($Layout, [string]$What)
     $vis = $Layout.Nodes
+    $dbCalls = @($Layout.Paths | Where-Object { $_.To.IsDb }).Count
+    Assert-Equal $dbCalls @($Layout.EdgeLabels | Where-Object { $_.Title }).Count ("{0}: every DB call has its caller and time" -f $What)
+    foreach ($pth in $Layout.Paths) { Assert-Equal ([bool]$pth.To.IsDb) ($pth.Edge.Access -ne '') ("{0}: caller role of {1} -> {2}" -f $What, $pth.From.Name, $pth.To.Name) }
     foreach ($pth in ($Layout.Paths.ToArray() + $Layout.Branches.ToArray())) {
         $pts = Get-MapPathPoints $pth
         foreach ($p in $pts) {
@@ -894,17 +908,29 @@ function Assert-MapLayoutClean {
                 # 大きな図でも全経路を検査する。点が円と名前の上下の範囲外なら交差しない。
                 if ($p[1] -lt $vs.Y - $vs.Up -or $p[1] -gt $vs.Y + $vs.Down) { continue }
                 $dx = $p[0] - $vs.X; $dy = $p[1] - $vs.Y
-                Assert-True (($dx * $dx + $dy * $dy) -gt ($vs.R * $vs.R)) ("{0}: line {1} -> {2} crosses the circle of {3}" -f $What, $pth.From.Name, $pth.To.Name, $vs.Node.Name)
+                $outside = ($dx * $dx + $dy * $dy) -gt ($vs.R * $vs.R)
+                if ($vs.Shape -eq 'Cylinder') { $outside = [math]::Abs($dx) -gt $vs.R -or [math]::Abs($dy) -gt $vs.HalfH }
+                Assert-True $outside ("{0}: line {1} -> {2} crosses the shape of {3}" -f $What, $pth.From.Name, $pth.To.Name, $vs.Node.Name)
+                if ($null -ne $vs.Tag) {
+                    $inTag = $p[0] -gt $vs.Tag.X -and $p[0] -lt $vs.Tag.X + $vs.Tag.Width -and $p[1] -gt $vs.Tag.Y -and $p[1] -lt $vs.Tag.Y + $vs.Tag.Height
+                    Assert-True (-not $inTag) ("{0}: line {1} -> {2} crosses the role tag of {3}" -f $What, $pth.From.Name, $pth.To.Name, $vs.Node.Name)
+                }
                 if ($vs.Lines.Count -gt 0) {
                     $inLabel = $p[0] -gt $vs.LabelX + 1 -and $p[0] -lt $vs.LabelX + $vs.LabelW - 1 -and $p[1] -gt $vs.LabelY + 1 -and $p[1] -lt $vs.LabelY + $vs.LabelH - 1
                     Assert-True (-not $inLabel) ("{0}: line {1} -> {2} crosses the name of {3}" -f $What, $pth.From.Name, $pth.To.Name, $vs.Node.Name)
                 }
             }
+            foreach ($lb in $Layout.EdgeLabels) {
+                if ($p[0] -le $lb.X + 1 -or $p[0] -ge $lb.X + $lb.Width - 1 -or $p[1] -le $lb.Y + 1 -or $p[1] -ge $lb.Y + $lb.Height - 1) { continue }
+                # 数字の中を通るのは、その数字の線だけ (枠の中央を水平に通る)
+                Assert-True ([math]::Abs($p[1] - ($lb.Y + $lb.Height / 2)) -lt 0.5) ("{0}: a line crosses the numbers '{1}'" -f $What, $lb.Text)
+            }
         }
     }
     $boxes = [System.Collections.Generic.List[object]]::new()
     foreach ($vs in $vis) {
-        $boxes.Add(@(('circle ' + $vs.Node.Name), ($vs.X - $vs.R), ($vs.Y - $vs.R), ($vs.X + $vs.R), ($vs.Y + $vs.R)))
+        $boxes.Add(@(('circle ' + $vs.Node.Name), ($vs.X - $vs.R), ($vs.Y - $vs.HalfH), ($vs.X + $vs.R), ($vs.Y + $vs.HalfH)))
+        if ($null -ne $vs.Tag) { $boxes.Add(@(('tag ' + $vs.Node.Name), $vs.Tag.X, $vs.Tag.Y, ($vs.Tag.X + $vs.Tag.Width), ($vs.Tag.Y + $vs.Tag.Height))) }
         if ($vs.Lines.Count -gt 0) { $boxes.Add(@(('name ' + $vs.Node.Name), $vs.LabelX, $vs.LabelY, ($vs.LabelX + $vs.LabelW), ($vs.LabelY + $vs.LabelH))) }
     }
     foreach ($lb in $Layout.EdgeLabels) { $boxes.Add(@(('label ' + $lb.Text), $lb.X, $lb.Y, ($lb.X + $lb.Width), ($lb.Y + $lb.Height))) }
@@ -951,8 +977,9 @@ It 'Java + DB の合成サンプル: サービス・DB・SQS をノードにし�
     $layout = Get-XRayTraceMapLayout $g
     Assert-Equal 'Large' $layout.Style 'few nodes per layer: large circles'
     Assert-MapLayoutClean $layout 'synthetic'
-    # 矢印の数字は呼び出し先の円と違う値のときだけ (order-service → inventory-service: 呼び出し側 194 ms / 呼び出し先のセグメント 186 ms)
-    Assert-Equal '194 ms' (@($layout.EdgeLabels | ForEach-Object { $_.Text }) -join ' | ') 'only the informative edge label'
+    # DB への矢印には必ず、それ以外の矢印には呼び出し先の円と違う値のときだけ数字を書く (order-service → inventory-service: 呼び出し側 194 ms / 呼び出し先のセグメント 186 ms)
+    Assert-Equal '4 回 · 計 44 ms (平均 11 ms) | 呼び出し側 194 ms | 1 回 · 77 ms' (@($layout.EdgeLabels | ForEach-Object { $_.Text }) -join ' | ') 'edge labels'
+    Assert-Equal 'フロント → DB |  | バック → DB' (@($layout.EdgeLabels | ForEach-Object { $_.Title }) -join ' | ') 'callers of the two databases'
 }
 It '障害サンプル: API Gateway → Lambda → 関数 → DynamoDB / payment-api の連鎖と Fault を再現する' {
     $m = Get-Model ([IO.File]::ReadAllText((Join-Root 'samples\sample_trace_fault.json')))
@@ -978,7 +1005,7 @@ It '障害サンプル: API Gateway → Lambda → 関数 → DynamoDB / payment
     $dynY = (Get-MapNode $lg 'DynamoDB')[0].Y; $payY = (Get-MapNode $lg 'payment-api')[0].Y
     Assert-True ($dynY -ne $payY) 'siblings stacked vertically'
     Assert-MapLayoutClean $layout 'fault sample'
-    Assert-Equal '880 ms' (@($layout.EdgeLabels | ForEach-Object { $_.Text }) -join ' | ') 'calling-side time of the Lambda invocation'
+    Assert-Equal '呼び出し側 880 ms | 1 回 · 42 ms' (@($layout.EdgeLabels | ForEach-Object { $_.Text }) -join ' | ') 'calling-side time of the Lambda invocation and the DB call'
 }
 It '循環する呼び出しは戻りエッジとして扱い、層の計算が止まらない。往復の 2 本は間を空けて描き、ラベルも重ねない' {
     $json = '{"Id":"1-00000000-00000000000000000000c1c1","Segments":[' +
@@ -1025,7 +1052,7 @@ It '1 層に 12 件の呼び出し先があっても小さな円を縦 1 列に�
     Assert-Equal 'Fault' (Get-MapNode $layout.Graph 'host9.internal')[0].Status 'faulted callee'
     $long = @($callees | Where-Object { $_.Node.Name -eq $longName })[0]
     Assert-True ($long.Lines.Count -gt 2) 'name wraps above the stats'
-    $parts = @($long.Lines | ForEach-Object { if ($_[0].Role -eq 'Ink') { $_[0].Text } })
+    $parts = @($long.Lines | ForEach-Object { if ($_[0].Role -eq 'Ink' -and $_[0].Size -eq $layout.Params.NameSize) { $_[0].Text } })
     Assert-Equal $longName ($parts -join '') 'no truncated name'
     # Excel 16.0 で計測した Meiryo UI の高さ (名前 7.5 pt、補足 6.5 pt) を下回らない
     Assert-True ($long.LabelH * 0.75 -ge $parts.Count * 12.4 + 10.74) 'box fits all lines in Excel'
@@ -1094,8 +1121,8 @@ It '2 層以上をまたぐ呼び出しは間の層に通過点を置いて、�
     $ys = @($layout.Graph.Nodes | Where-Object { $_.Name -like 'service-*' } | ForEach-Object { [math]::Round($_.Y, 1) } | Sort-Object -Unique)
     Assert-Equal 1 $ys.Count ('the call chain stays on one straight line: ' + ($ys -join ', '))
     Assert-MapLayoutClean $layout 'deep chain'
-    # 呼び出し先に線が集まるときのラベルは呼び出し元の側に置く (4 本の 20 ms が S3 の手前で重ならない)
-    Assert-Equal 4 @($layout.EdgeLabels | Where-Object { $_.Text -eq '20 ms' }).Count 'labels of the converging calls'
+    # 呼び出し先に線が集まるときの数字は、呼び出し先の手前に線ごとの車線を積んで置く (4 本の数字が S3 の手前で重ならない)
+    Assert-Equal 4 @($layout.EdgeLabels | Where-Object { $_.Text -eq '1 回 · 20 ms' }).Count 'labels of the converging calls'
 }
 It '推論セグメントのある呼び出しとない呼び出しの同じ呼び出し先は 1 つの円にまとめる' {
     $id = '1-00000000-0000000000000000000000f1'
@@ -1177,13 +1204,13 @@ It '小さな円の名前の右から出る線の出口はノードの帯の中�
     }
 }
 It '円の中の長い所要は円の内側に収め (文字を小さくし、それでも入らなければ省略)、全文を代替テキストに残す' {
-    # 呼び出し先の平均 100000 秒 (100000s は 7.5 pt の太字で約 46 px。円の枠の内側の直径は 44 px)
+    # 呼び出し先の所要 100000 秒 (100000s は通常の大きさ 8.5 pt の太字で約 52 px。円の枠の内側の直径は 52 px)
     $m = Get-Model (New-Doc @(@{ id = 'long1'; name = 'slow-api'; namespace = 'remote'; start_time = 1000.0; end_time = 101000.0 }) 100001.0)
     $layout = Get-XRayTraceMapLayout (New-XRayTraceMapGraph $m)
     Assert-Equal 'Large' $layout.Style 'large circles'
     $slow = @($layout.Nodes | Where-Object { $_.Node.Name -eq 'slow-api' })[0]
-    $limit = 0.9 * 2 * ($slow.R - $slow.Ring)
-    Assert-True ((Measure-XRayMapText '100000s' 7.5 -Bold) -gt 2 * ($slow.R - $slow.Ring)) 'wider than the circle at the normal size'
+    $limit = 0.9 * 2 * ($slow.R - $slow.Ring); $normal = $layout.Params.InnerSize
+    Assert-True ((Measure-XRayMapText '100000s' $normal -Bold) -gt $limit) 'wider than the circle at the normal size'
     foreach ($vs in $layout.Nodes) {
         if ($vs.Node.Kind -eq 'Client') { continue }
         foreach ($run in $vs.Inner) {
@@ -1191,7 +1218,7 @@ It '円の中の長い所要は円の内側に収め (文字を小さくし、�
         }
     }
     Assert-Equal '100000s' $slow.Inner[0].Text 'shown in full with a smaller font (the unit is kept)'
-    Assert-True ($slow.Inner[0].Size -lt 7.5 -and $slow.Inner[0].Size -ge 6.0) ('font size {0}' -f $slow.Inner[0].Size)
+    Assert-True ($slow.Inner[0].Size -lt $normal -and $slow.Inner[0].Size -ge 6.0) ('font size {0}' -f $slow.Inner[0].Size)
     Assert-True ((Get-XRayMapNodeDescription $slow.Node) -like '*100000 s*') 'full value in the alt text'
     # 6 pt でも入らない値は末尾を省略する (表記の規則 Format-XRayMapMs は変えない)
     $run = New-XRayMapInnerRun '123456789.12s' 7.5 $true 'Ink' $limit
@@ -1202,7 +1229,7 @@ It '円の中の長い所要は円の内側に収め (文字を小さくし、�
 It '凡例: 状態 (処理中は破線)・灰色の円を書き、文字枠は文字の幅 + 余白。A〜B 列に入らなければ 1 列にして折り返す' {
     $T = Get-XRayTheme
     $layout = Get-XRayTraceMapLayout (New-XRayTraceMapGraph $syn)
-    $spec = Get-XRayTraceMapLegendLayout -Layout $layout -Theme $T -Services 5 -Calls 8 -MaxWidth 400
+    $spec = Get-XRayTraceMapLegendLayout -Layout $layout -Theme $T -Services 5 -Calls 8 -MaxWidth 620
     $texts = @($spec.Items | Where-Object { $_.Kind -eq 'Text' })
     foreach ($tb in $texts) {
         Assert-True ($tb.Height * 0.75 -ge $tb.Size * 1.65 * $tb.Lines.Count) 'legend fits the line height in Excel'
@@ -1214,7 +1241,10 @@ It '凡例: 状態 (処理中は破線)・灰色の円を書き、文字枠は�
     $all = (@($texts | ForEach-Object { $_.Lines -join '' })) -join '|'
     foreach ($sd in (Get-XRayStatusDefs)) { Assert-True ($all.Contains($sd.Legend)) ('status in the legend: ' + $sd.Legend) }
     Assert-True ($all -like '*処理中 (破線)*') 'pending'
-    Assert-True ($all -like '*記録のない呼び出し先*') 'inferred node'
+    Assert-True ($all -like '*下流の記録がない呼び出し先*') 'inferred node'
+    Assert-True ($all -like '*円柱: DB*矢印の色 = 呼び出し元*') 'cylinder and caller colors'
+    Assert-True ($all -like '*右端 420 ms*') 'scale of the time strips'
+    foreach ($word in 'Error', 'Throttle', 'Fault') { Assert-True ($all.Contains($word)) ('the legend explains the status word on the map: ' + $word) }
     Assert-True ($all -notlike '*他 N ノード*') 'no collapsed nodes in legend'
     $ring = @{}
     foreach ($it in @($spec.Items | Where-Object { $_.Kind -eq 'Ring' })) { $ring[$it.Name] = $it }
@@ -1226,7 +1256,7 @@ It '凡例: 状態 (処理中は破線)・灰色の円を書き、文字枠は�
     # 狭い A〜B 列: 状態は 1 列、長い文は折り返して高くする。どの図形も幅の中
     $narrow = Get-XRayTraceMapLegendLayout -Layout $layout -Theme $T -Services 5 -Calls 8 -MaxWidth 170
     foreach ($it in $narrow.Items) {
-        $right = $it.X + 10.0; if ($it.Kind -eq 'Text') { $right = $it.X + $it.Width }
+        $right = $it.X + $it.Width
         Assert-True ($right -le 170.01) ('{0} ({1:N1} px) inside the narrow legend' -f $it.Name, $right)
     }
     Assert-True (@($narrow.Items | Where-Object { $_.Kind -eq 'Text' -and $_.Lines.Count -gt 1 }).Count -ge 1) 'long notes wrapped'
@@ -1240,6 +1270,213 @@ It '凡例: 状態 (処理中は破線)・灰色の円を書き、文字枠は�
     foreach ($ch in $grp.Shapes) { $bd = Get-XlsxShapeBounds $ch; if ($bd[2] -gt $maxR) { $maxR = $bd[2] }; if ($bd[3] -gt $maxB) { $maxB = $bd[3] } }
     Assert-True ($maxR -le $grp.Width + 0.01 -and $maxB -le $grp.Height + 0.01) ('legend shapes ({0:N0} x {1:N0}) inside the group ({2} x {3})' -f $maxR, $maxB, $grp.Width, $grp.Height)
     Assert-True ($grp.OffsetX + $grp.Width -le (Get-XlsxColumnLeft $ws 3)) 'legend inside columns A-B'
+}
+# ---- DB への呼び出し元の色分け (フロント / バック / クライアントから直接)
+$fbJson = [IO.File]::ReadAllText((Join-Root 'samples\sample_trace_front_back_db_synthetic.json'))
+It '役割の名前による判定: front・backend などの語は区切りで見分け、feedback・backup・バックアップなどの別の語は含めない。設定の指定を優先する' {
+    foreach ($c in @(
+            @('front-container', 'Front'), @('OrderFrontService', 'Front'), @('frontend2', 'Front'), @('mobile-bff', 'Front'), @('受注フロント', 'Front'),
+            @('back-container', 'Back'), @('order-backend', 'Back'), @('BackApi', 'Back'), @('在庫バック', 'Back'), @('client', 'Client'), @('クライアント', 'Client'),
+            @('frontcontainer', 'Front'), @('BackContainer', 'Back'), @('APIFront', 'Front'), @('ECSBackService', 'Back'), @('orderbackend', 'Back'), @('shopfrontend2', 'Front'), @('storefront', 'Front'),
+            @('feedback-api', ''), @('callback', ''), @('cashback-api', ''), @('background-worker', ''), @('frontier', ''), @('back_office', ''), @('BackOffice', ''), @('コールバック受付', ''), @('backup-service', ''), @('back-office', ''), @('データバックアップ', ''), @('フィードバック受付', ''), @('order-service', ''), @('front-to-back', ''), @('client-service', '')
+        )) { Assert-Equal $c[1] (Get-XRayServiceRoleByName $c[0]) $c[0] }
+    $names = @{ Front = @('web-*'); Back = @('*-container'); Client = @('batch') }
+    Assert-Equal 'Front' (Get-XRayServiceRoleByName 'web-app' $names) 'wildcard'
+    Assert-Equal 'Back' (Get-XRayServiceRoleByName 'front-container' $names) 'the setting wins over the words in the name'
+    Assert-Equal 'Client' (Get-XRayServiceRoleByName 'BATCH' $names) 'case-insensitive'
+    Assert-Equal '' (Get-XRayServiceRoleByName 'order-service' $names) 'not listed: decided by the call order'
+}
+It 'フロント・バック・クライアント直接の合成サンプル: 同じ DB を 1 つの円柱にまとめ、3 通りの呼び出し元を別々の矢印にする' {
+    $m = Get-Model $fbJson
+    $direct = Get-Node $m 'e000000000000001'
+    Assert-Equal 'Segment' $direct.Kind 'the direct call is recorded as a segment'
+    Assert-Equal 'DbQuery' $direct.Category 'classified as a DB query'
+    Assert-Equal 'どのサービスの処理にも属さない呼び出し (親の記録がなく、呼び出しだけが 1 つのセグメントになっている)。記録したサービス: order-batch' $direct.Note 'where the direct call came from'
+    foreach ($id in 'c000000000000001', 'd000000000000001', 'c000000000000012') { Assert-True ((Get-Node $m $id).Note -notlike '*属さない*') "no such note on $id" }
+    $g = New-XRayTraceMapGraph $m
+    Assert-Equal 'Client,front-container,back-container,SQS' (@($g.Nodes | Where-Object { -not $_.IsDb } | ForEach-Object { $_.Name }) -join ',') 'the DB call is not drawn as a service'
+    $db = @($g.Nodes | Where-Object { $_.IsDb })
+    Assert-Equal 1 $db.Count 'one database'
+    Assert-Equal 'Database::SQL' $db[0].Type 'type of the database, not of the container that recorded the call (AWS::ECS::Fargate)'
+    Assert-Equal 7 $db[0].Count 'all calls: 3 + 3 + 1'
+    Assert-Equal 506.0 ([math]::Round($db[0].TotalMs, 3)) 'total time'
+    Assert-Equal 310.0 ([math]::Round($db[0].MaxMs, 3)) 'slowest call'
+    $byAccess = @{}
+    foreach ($e in $g.Edges) { if ($g.Nodes[$e.To].IsDb) { $byAccess[$e.Access] = '{0}:{1}x{2:0}' -f $g.Nodes[$e.From].Name, $e.Count, $e.TotalMs } }
+    Assert-Equal 'front-container:3x60' $byAccess['Front'] 'front container'
+    Assert-Equal 'back-container:3x420' $byAccess['Back'] 'back container'
+    Assert-Equal 'Client:1x26' $byAccess['Client'] 'directly from the client'
+    Assert-Equal 'Front' (Get-MapNode $g 'front-container')[0].Role 'role of the entry service'
+    Assert-Equal 'Back' (Get-MapNode $g 'back-container')[0].Role 'role of the called service'
+    Assert-Equal 160.0 ([math]::Round((Get-MapNode $g 'front-container')[0].OwnMs, 3)) 'time of the front container itself'
+    Assert-Equal 62.0 ([math]::Round((Get-MapNode $g 'front-container')[0].ConnectMs, 3)) 'of which DB connection'
+    $layout = Get-XRayTraceMapLayout $g
+    Assert-MapLayoutClean $layout 'front / back / direct'
+    $calls = @($layout.EdgeLabels | Where-Object { $_.Title })
+    Assert-Equal 3 $calls.Count 'three calls'
+    foreach ($title in 'フロント → DB', 'バック → DB', 'クライアント → DB (直接)') { Assert-Equal 1 @($calls | Where-Object { $_.Title -eq $title }).Count ('caller named: ' + $title) }
+    # 3 本とも円柱に水平に届き、数字の枠は幅をそろえて縦に並ぶ
+    $ends = @($layout.Paths | Where-Object { $_.To.IsDb } | ForEach-Object { $c = $_.Commands[$_.Commands.Count - 1]; Assert-Equal 'L' $c[0] 'last part is straight'; [double]$c[2] } | Sort-Object)
+    Assert-True ($ends[1] - $ends[0] -ge 30 -and $ends[2] - $ends[1] -ge 30) ('arrows reach the database {0:N0} / {1:N0} px apart' -f ($ends[1] - $ends[0]), ($ends[2] - $ends[1]))
+    Assert-Equal 1 @($calls | ForEach-Object { '{0:N2}-{1:N2}' -f $_.X, $_.Width } | Sort-Object -Unique).Count 'call boxes aligned'
+}
+It '役割は、名前で分からなければ呼び出しの順で決める: 入口から最初に届くサービスがフロント、その先がバック。AWS のサービスは飛ばす' {
+    # web → api → DB (名前に手がかりがない)。api は web からも Client からも呼ばれない
+    $chain = {
+        param([string]$Front, [string]$Back, [string]$Parent, [string]$FrontOrigin = 'AWS::ECS::Container')
+        '{"Id":"T","Segments":[{"Document":{"id":"a","name":"' + $Front + '","origin":"' + $FrontOrigin + '",' + $Parent + '"start_time":1000,"end_time":1001,"subsegments":[' +
+            '{"id":"q1","name":"db","namespace":"remote","start_time":1000.1,"end_time":1000.2,"sql":{"sanitized_query":"a"}},{"id":"c","name":"' + $Back + '","namespace":"remote","start_time":1000.3,"end_time":1000.9}]}},' +
+            '{"Document":{"id":"b","name":"' + $Back + '","origin":"AWS::EKS::Container","parent_id":"c","start_time":1000.35,"end_time":1000.85,"subsegments":[{"id":"q2","name":"db","namespace":"remote","start_time":1000.4,"end_time":1000.5,"sql":{"sanitized_query":"b"}}]}}]}'
+    }
+    $access = { param($Graph) (@($Graph.Edges | Where-Object { $_.Access } | ForEach-Object { $Graph.Nodes[$_.From].Name + '=' + $_.Access } | Sort-Object) -join ',') }
+    $m = Get-Model (& $chain 'web' 'api' '')
+    Assert-Equal 'api=Back,web=Front' (& $access (New-XRayTraceMapGraph $m)) 'by the call order'
+    # 入口のセグメントの親が記録されていない (上流が計装されていない) ときも、最も早く始まったサービスをフロントにする。Client は描かず、呼び出し元の記録が無いことを示す
+    $g = New-XRayTraceMapGraph (Get-Model (& $chain 'web' 'api' '"parent_id":"gone",'))
+    Assert-Equal 'api=Back,web=Front' (& $access $g) 'entry whose parent is not recorded'
+    Assert-Equal 0 @($g.Nodes | Where-Object { $_.Kind -eq 'Client' }).Count 'no client'
+    Assert-Equal 1 @($g.Edges | Where-Object { $g.Nodes[$_.From].Kind -eq 'Unknown' }).Count 'unrecorded caller of the entry'
+    # トレースがバックから始まっているときは、名前の手がかりが順番より優先される
+    Assert-Equal 'order-back=Back,stock=Back' (& $access (New-XRayTraceMapGraph (Get-Model (& $chain 'order-back' 'stock' '')))) 'names win over the order'
+    # 設定で指定したサービス
+    Assert-Equal 'api=Front,web=Back' (& $access (New-XRayTraceMapGraph $m @{ Front = @('api'); Back = @('web'); Client = @() })) 'setting'
+    Assert-Equal 'api=Front,web=Client' (& $access (New-XRayTraceMapGraph $m @{ Front = @(); Back = @(); Client = @('web') })) 'a client program that sends its own segments: the next service is the front'
+    # API Gateway → Lambda サービス → 関数: 役割は関数に付ける。API Gateway からの DynamoDB は「その他」
+    $g = New-XRayTraceMapGraph (Get-Model ('{"Id":"T","Segments":[{"Document":{"id":"g","name":"api/prod","origin":"AWS::ApiGateway::Stage","start_time":1000,"end_time":1001,"subsegments":[' +
+                '{"id":"d0","name":"DynamoDB","namespace":"aws","start_time":1000.01,"end_time":1000.02},{"id":"s","name":"fn","namespace":"remote","start_time":1000.1,"end_time":1000.9}]}},' +
+                '{"Document":{"id":"l","name":"fn","origin":"AWS::Lambda","parent_id":"s","start_time":1000.12,"end_time":1000.88}},' +
+                '{"Document":{"id":"f","name":"fn","origin":"AWS::Lambda::Function","parent_id":"l","start_time":1000.2,"end_time":1000.8,"subsegments":[{"id":"d1","name":"DynamoDB","namespace":"aws","start_time":1000.3,"end_time":1000.4}]}}]}'))
+    Assert-Equal 'api/prod=Other,fn=Front' (& $access $g) 'managed services have no role'
+    Assert-Equal ',Front' (@(Get-MapNode $g 'fn' | ForEach-Object { $_.Role }) -join ',') 'the function, not the Lambda service'
+    Assert-Equal 'フロント関数' (Get-XRayMapRoleUnitName $g 'Front') 'Lambda functions are not called containers'
+    Assert-Equal 'フロントコンテナ' (Get-XRayMapRoleUnitName (New-XRayTraceMapGraph $m) 'Front') 'containers'
+}
+It '呼び出し元が分からない DB 呼び出しを、クライアントからの直接の呼び出しと混ぜない' {
+    # 親のセグメントが Raw data に無い DB 呼び出し (独立したサブセグメント) と、親の無い DB 呼び出し
+    $g = New-XRayTraceMapGraph (Get-Model ('{"Id":"T","Segments":[{"Document":{"id":"o","type":"subsegment","parent_id":"gone","name":"db","namespace":"remote","start_time":1000.1,"end_time":1000.2,"sql":{"sanitized_query":"a"}}},' +
+                '{"Document":{"id":"c","name":"db","namespace":"remote","origin":"AWS::ECS::Container","start_time":1000.3,"end_time":1000.4,"sql":{"sanitized_query":"b"}}}]}'))
+    Assert-Equal 1 @($g.Nodes | Where-Object { $_.IsDb }).Count 'one database'
+    Assert-Equal 'Client:Client,Unknown:Other' (@($g.Edges | ForEach-Object { $g.Nodes[$_.From].Kind + ':' + $_.Access } | Sort-Object) -join ',') 'two different callers'
+    $layout = Get-XRayTraceMapLayout $g
+    foreach ($title in 'クライアント → DB (直接)', '呼び出し元不明 → DB') { Assert-Equal 1 @($layout.EdgeLabels | Where-Object { $_.Title -eq $title }).Count ('title ' + $title) }
+    Assert-MapLayoutClean $layout 'unknown caller'
+}
+It '呼び出し側だけが失敗した呼び出しは、矢印の数字に異常を書く。処理中だけの呼び出しは「処理中」とだけ書く' {
+    $doc = { param([string]$q1, [string]$q2) '{"Id":"T","Segments":[{"Document":{"id":"a","name":"front-container","origin":"AWS::ECS::Container","start_time":1000,"end_time":1003,"subsegments":[' +
+        '{"id":"c","name":"back-container","namespace":"remote","start_time":1000,"end_time":1001' + $q1 + '},{"id":"q","name":"db","namespace":"remote","start_time":1002' + $q2 + ',"sql":{"sanitized_query":"a"}}]}},' +
+        '{"Document":{"id":"b","name":"back-container","origin":"AWS::ECS::Container","parent_id":"c","start_time":1000,"end_time":1001}}]}' }
+    $layout = Get-XRayTraceMapLayout (New-XRayTraceMapGraph (Get-Model (& $doc ',"fault":true' ',"in_progress":true')))
+    $call = @($layout.EdgeLabels | Where-Object { -not $_.Title })
+    Assert-Equal 1 $call.Count 'the call that failed only on the calling side'
+    Assert-Equal '呼び出し側 1 s|Fault 1' ($call[0].Text + '|' + $call[0].Status) 'text of the failed call'
+    $db = @($layout.EdgeLabels | Where-Object { $_.Title })[0]
+    Assert-Equal '1 回 · 処理中|' ($db.Text + '|' + $db.Status) 'pending query'
+    $layout = Get-XRayTraceMapLayout (New-XRayTraceMapGraph (Get-Model (& $doc '' ',"end_time":1002.5')))
+    Assert-Equal 0 @($layout.EdgeLabels | Where-Object { -not $_.Title }).Count 'same time and state on both sides: nothing to add'
+}
+It '同じ役割の複数のサービスが同じ DB を呼ぶときは、数字の枠にサービス名も書く。処理中のサービスは「処理中」と書き、時間の帯を終わりまで塗る' {
+    $segs = '{"Document":{"id":"a","name":"web","origin":"AWS::ECS::Container","start_time":1000,"in_progress":true,"subsegments":[{"id":"q0","name":"db","namespace":"remote","start_time":1000.01,"end_time":1000.02,"sql":{"sanitized_query":"a"}}'
+    $docs = ''
+    foreach ($k in 1, 2) {
+        $segs += ',{"id":"c' + $k + '","name":"x","namespace":"remote","start_time":1000.' + $k + ',"end_time":1000.' + $k + '9}'
+        $docs += ',{"Document":{"id":"s' + $k + '","name":"stock-api-' + $k + '","origin":"AWS::ECS::Container","parent_id":"c' + $k + '","start_time":1000.' + $k + '1,"end_time":1000.' + $k + '8,"subsegments":[{"id":"q' + $k + '","name":"db","namespace":"remote","start_time":1000.' + $k + '2,"end_time":1000.' + $k + '5,"sql":{"sanitized_query":"b"}}]}}'
+    }
+    $layout = Get-XRayTraceMapLayout (New-XRayTraceMapGraph (Get-Model ('{"Id":"T","Segments":[' + $segs + ']}}' + $docs + ']}')))
+    $titles = @($layout.EdgeLabels | Where-Object { $_.Title } | ForEach-Object { $_.Title })
+    foreach ($title in 'フロント → DB', 'バック (stock-api-1) → DB', 'バック (stock-api-2) → DB') { Assert-True ($titles -ccontains $title) ($title + ' in ' + ($titles -join ' / ')) }
+    Assert-MapLayoutClean $layout 'two back services'
+    $web = @($layout.Nodes | Where-Object { $_.Node.Name -eq 'web' })[0]
+    Assert-Equal '処理中' $web.Inner[0].Text 'pending service'
+    Assert-Equal 'Wait:0-130' (@($web.StripParts | ForEach-Object { '{0}:{1:0}-{2:0}' -f $_.Tone, $_.Runs[0], $_.Runs[1] }) -join ',') 'strip until the end of the trace'
+}
+It '入れ子の呼び出し (AWS SDK の中の HTTP 呼び出し) の内側に下流のセグメントがあるとき、1 回の呼び出しを 2 つの宛先に描かない' {
+    $g = New-XRayTraceMapGraph (Get-Model ('{"Id":"T","Segments":[{"Document":{"id":"a","name":"web","origin":"AWS::ECS::Container","start_time":1000,"end_time":1001,"subsegments":[' +
+                '{"id":"o","name":"Lambda","namespace":"aws","start_time":1000.1,"end_time":1000.9,"subsegments":[{"id":"i","name":"lambda.ap-northeast-1.amazonaws.com","namespace":"remote","start_time":1000.15,"end_time":1000.85}]}]}},' +
+                '{"Document":{"id":"b","name":"fn","origin":"AWS::Lambda","parent_id":"i","start_time":1000.2,"end_time":1000.8}}]}'))
+    Assert-Equal 'Client,web,fn' (@($g.Nodes | ForEach-Object { $_.Name }) -join ',') 'only the recorded service'
+    Assert-Equal 2 $g.Edges.Count 'client → web → fn'
+}
+It '「どこで時間がかかったか」の内訳は自己時間の合計と一致し、同じ時間を 2 か所に数えない' {
+    foreach ($f in 'sample_trace_front_back_db_synthetic.json', 'sample_trace_java_db_synthetic.json', 'sample_trace_fault.json') {
+        $m = Get-Model ([IO.File]::ReadAllText((Join-Root ('samples\' + $f))))
+        $g = New-XRayTraceMapGraph $m
+        $sum = 0.0; foreach ($part in $g.Parts) { $sum += $part.Ms }
+        Assert-Equal ([math]::Round($m.Analysis.SelfTotalMs, 3)) ([math]::Round($sum, 3)) "$f : sum of the places"
+    }
+    $g = New-XRayTraceMapGraph (Get-Model $fbJson)
+    Assert-Equal 'OwnFront=160/0,OwnBack=164/0,DbFront=60/3,DbBack=420/3,DbClient=26/1,External=40/1,Net=16/0' (@($g.Parts | ForEach-Object { '{0}={1:0}/{2}' -f $_.Key, $_.Ms, $_.Count }) -join ',') 'place = ms / calls'
+    $spec = Get-XRayTraceMapTimeLayout -Graph $g -Theme (Get-XRayTheme) -MaxWidth 400
+    $texts = @($spec.Items | Where-Object { $_.Kind -eq 'Text' } | ForEach-Object { $_.Lines })
+    foreach ($word in 'どこで時間がかかったか (全体 860 ms)', 'フロントコンテナ自身の処理', 'バックコンテナ自身の処理', 'フロント → DB', 'バック → DB', 'クライアント → DB (直接)', '420 ms', '49%', '並行して動く処理があるため、合計は全体の時間を超えます。') { Assert-True ($texts -contains $word) ('time table: ' + $word) }
+    foreach ($w in 346, 400, 520) {
+        $spec = Get-XRayTraceMapTimeLayout -Graph $g -Theme (Get-XRayTheme) -MaxWidth $w
+        Assert-True ($spec.Width -le $w) ('time table {0} px inside {1} px' -f $spec.Width, $w)
+        $bars = @($spec.Items | Where-Object { $_.Kind -eq 'Bar' })
+        Assert-Equal 7 $bars.Count 'one bar per place'
+        $longest = @($bars | Sort-Object Width -Descending)[0]
+        Assert-Equal 'Time bar DbBack' $longest.Name 'the longest bar is the slowest place'
+    }
+    Assert-True ($null -eq (Get-XRayTraceMapTimeLayout -Graph (New-XRayTraceMapGraph (Get-Model '{"id":"p","name":"s","start_time":1000,"in_progress":true}')) -Theme (Get-XRayTheme))) 'no table without a duration'
+}
+It '時間の帯: 区間を帯の幅に写し、短い区間も見える幅で塗り、何百回の呼び出しでも範囲の数は帯の幅までに収まる' {
+    $runs = Get-XRayMapStripRuns @(, @(1000.25, 1000.5)) 1000.0 1000.0 100.0
+    Assert-Equal '25|50' (@($runs | ForEach-Object { [math]::Round($_, 3) }) -join '|') 'a quarter of the trace'
+    $runs = Get-XRayMapStripRuns @(@(1000.9999, 1001.0), @(1000.0, 1000.0001), @(1000.5, $null), @(1000.4, 1000.3)) 1000.0 1000.0 100.0
+    Assert-Equal '0|1.5|50|100' (@($runs | ForEach-Object { [math]::Round($_, 3) }) -join '|') 'minimum width, pending until the end, reversed time ignored, sorted and merged'
+    $many = @(for ($i = 0; $i -lt 3000; $i++) { , @((1000.0 + $i / 3000.0), (1000.0 + $i / 3000.0 + 0.00005)) })
+    Assert-True ((Get-XRayMapStripRuns $many 1000.0 1000.0 130.0).Count -le 260) 'bounded number of ranges'
+    $layout = Get-XRayTraceMapLayout (New-XRayTraceMapGraph (Get-Model $fbJson))
+    $db = @($layout.Nodes | Where-Object { $_.Node.IsDb })[0]
+    Assert-Equal 'Front,Back,Client' (@($db.StripParts | ForEach-Object { $_.Role }) -join ',') 'the strip of the database is colored by the caller'
+}
+It '接続点は、水平に進める線を一直線にし、間隔と範囲を守って相手の方向へ寄せる' {
+    $o = Get-XRayMapPortOffsets @(5, 6, 7) ([double[]]@(-200, 0, 300)) 8 20 20
+    Assert-Equal '-20|0|20' ($o -join '|') 'the middle line stays level, the others lean towards their targets'
+    $o = Get-XRayMapPortOffsets @(5, 5) ([double[]]@(0, 0)) 8 20 100
+    Assert-Equal '-10|10' ($o -join '|') 'round trip kept apart'
+    $o = Get-XRayMapPortOffsets @(1, 2, 3, 4, 5) ([double[]]@(1, 2, 3, 4, 5)) 8 20 10
+    Assert-Equal '-10|-5|0|5|10' ($o -join '|') 'squeezed evenly when there is no room'
+}
+It '乱数で作った構成でも、線・数字・名前・円が重ならず、すべての DB 呼び出しに呼び出し元と時間が付く' {
+    foreach ($seed in 1..10) {
+        $rnd = [Random]::new($seed * 7919)
+        $docs = [System.Collections.Generic.List[object]]::new(); $nid = 0
+        $queue = [System.Collections.Generic.Queue[object]]::new(); $queue.Enqueue(@($null, 1000.0, 1001.0))
+        $kinds = $rnd.Next(2, 9)
+        while ($queue.Count -gt 0 -and $docs.Count -lt 12) {
+            $q = $queue.Dequeue(); $nid++
+            $doc = @{ id = "s$nid"; name = 'service-' + $rnd.Next($kinds); origin = 'AWS::ECS::Container'; start_time = $q[1]; end_time = $q[2]; subsegments = @() }
+            if ($q[0]) { $doc.parent_id = $q[0] }
+            foreach ($k in 1..$rnd.Next(2, 7)) {
+                $nid++
+                $a = $q[1] + ($q[2] - $q[1]) * 0.7 * $rnd.NextDouble(); $b = $a + ($q[2] - $a) * (0.1 + 0.8 * $rnd.NextDouble())
+                $call = @{ id = "c$nid"; namespace = 'remote'; start_time = $a; end_time = $b; fault = ($rnd.Next(6) -eq 0) }
+                switch ($rnd.Next(5)) {
+                    { $_ -le 1 } { $call.name = @('db', 'orderdb@orders-proxy.proxy-cxxxxxxxxxxx.ap-northeast-1.rds.amazonaws.com', 'reporting-database')[$rnd.Next(3)]; $call.sql = @{ sanitized_query = 'q' } }
+                    { $_ -in 2, 3 } { $call.name = 'next'; $queue.Enqueue(@($call.id, ($a + ($b - $a) * 0.05), ($b - ($b - $a) * 0.05))) }
+                    4 { $call.name = @('S3', 'a-very-long-external-host-name.partner.example.co.jp')[$rnd.Next(2)] }
+                }
+                $doc.subsegments += $call
+            }
+            $docs.Add($doc)
+        }
+        if ($seed % 2) { $docs.Add(@{ id = 'direct'; name = 'db'; namespace = 'remote'; start_time = 1000.0; end_time = 1000.1; sql = @{ sanitized_query = 'q' } }) }
+        $m = New-XRayTraceModel -TraceInfo ([pscustomobject]@{ TraceId = ''; Duration = $null; LimitExceeded = $null; Docs = $docs; Error = $null }) -SourceName 'random'
+        [void](Invoke-XRayTraceAnalysis -Model $m -SlowBorrowMs 50)
+        $g = New-XRayTraceMapGraph $m
+        $layout = Get-XRayTraceMapLayout $g
+        Assert-Equal $g.Edges.Count $layout.Paths.Count "seed $seed : every call drawn"
+        Assert-MapLayoutClean $layout "random seed $seed"
+    }
+}
+It '親の無い HTTP 呼び出しのセグメントは外部呼び出し、App Runner で動くアプリのセグメントはアプリ処理として扱う' {
+    $m = Get-Model '{"Id":"T","Segments":[{"Document":{"id":"a","name":"api.example.com","namespace":"remote","origin":"AWS::ECS::Container","start_time":1000,"end_time":1000.4,"http":{"request":{"method":"GET","url":"https://api.example.com/"}}}},{"Document":{"id":"r","name":"runner-app","origin":"AWS::AppRunner::Service","start_time":1000,"end_time":1000.5}},{"Document":{"id":"d","name":"DynamoDb","namespace":"aws","start_time":1000,"end_time":1000.1}}]}'
+    Assert-Equal 'Remote' (Get-Node $m 'a').Category 'client-side HTTP call recorded as a segment'
+    Assert-Equal 'App' (Get-Node $m 'r').Category 'the application on App Runner'
+    Assert-Equal 'DbQuery' (Get-Node $m 'd').Category 'DynamoDB call recorded as a segment'
+    $g = New-XRayTraceMapGraph $m
+    Assert-Equal 'Inferred,remote' ((Get-MapNode $g 'api.example.com')[0] | ForEach-Object { $_.Kind + ',' + $_.Type }) 'callee, not a service'
+    Assert-Equal 'Front' (Get-MapNode $g 'runner-app')[0].Role 'the service gets the role'
 }
 It '列幅のピクセル換算は標準フォント (Meiryo UI 10 pt) の数字の幅 8 px で行い、図の地は図の右端まで塗る (12 段の連鎖)' {
     Assert-Equal 8.0 (Get-XlsxMaxDigitWidth 'Meiryo UI' 10) 'Meiryo UI 10 pt'
@@ -1456,6 +1693,15 @@ It '設定ファイルを Import-PowerShellDataFile に頼らずに読み、BOM 
         try { [void](Read-ToolDataFile -Path $bad) } catch { $threw = $true }
         Assert-True $threw 'expressions are not evaluated'
     } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+It '設定のサービス名は、1 つでも配列でも書け、文字列以外はエラーで項目名を示す' {
+    Assert-Equal 'web-app' ((ConvertTo-ToolNameList 'web-app' 'FrontServices') -join '|') 'single name'
+    Assert-Equal 'a|*b*' ((ConvertTo-ToolNameList @(' a ', '', $null, '*b*') 'FrontServices') -join '|') 'trimmed, blanks removed'
+    Assert-Equal 0 (ConvertTo-ToolNameList $null 'FrontServices').Count 'not specified'
+    $msg = $(try { ConvertTo-ToolNameList @('a', 5) 'BackServices'; '' } catch { $_.Exception.Message })
+    Assert-True ($msg -like '*BackServices*5*') ('names the setting: ' + $msg)
+    $cfg = Get-ToolConfig
+    foreach ($k in 'FrontServices', 'BackServices', 'ClientServices') { Assert-True ($cfg[$k] -is [string[]]) "$k is a list of names" }
 }
 It '設定の真偽値は文字列 (''false'' など) で書いても意図どおりに読む' {
     Assert-Equal $false (ConvertTo-ToolBool -Value 'false' -Name 'OpenOutput') "'false'"
@@ -1773,7 +2019,7 @@ try {
         foreach ($cc in 1, 2, 3, 20) { Assert-Equal $canvas (Get-XlsxCell $sh ($titleRow + 1) $cc).fill ('map canvas fill in column {0}' -f $cc) }
         $mapNote = [string](Get-XlsxCell $sh $titleRow $script:ColTimeline).v
         Assert-True ($mapNote -notlike '*固定*') ('obsolete freeze note: ' + $mapNote)
-        Assert-True ($mapNote -like '*円の中と矢印の数字は概数 (10 ms 以上は整数ミリ秒、1 秒以上は秒)*正確な値はタイムライン*') 'approximate numbers'
+        Assert-True ($mapNote -like '*図の数字は概数 (10 ms 以上は整数ミリ秒、1 秒以上は秒)*正確な値はタイムライン*') 'approximate numbers'
         $fs = [IO.File]::OpenRead($path)
         try {
             $zip = [IO.Compression.ZipArchive]::new($fs, [IO.Compression.ZipArchiveMode]::Read)
@@ -1789,33 +2035,36 @@ try {
             $ns = [System.Xml.XmlNamespaceManager]::new($dr.NameTable)
             $ns.AddNamespace('xdr', 'http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing')
             $ns.AddNamespace('a', 'http://schemas.openxmlformats.org/drawingml/2006/main')
-            # 凡例と図はそれぞれ 1 つのグループ。左上の 1 セルにだけ固定し (列幅に引きずられて伸び縮みしない)、凡例は固定列の中、図は C 列から右
+            # 時間の表・図の見方・図はそれぞれ 1 つのグループ。左上の 1 セルにだけ固定し (列幅に引きずられて伸び縮みしない)、前の 2 つは固定列の中、図は C 列から右
             $anchors = @($dr.wsDr.ChildNodes)
-            Assert-Equal 2 $anchors.Count 'legend group + map group'
+            Assert-Equal 'Trace map time,Trace map legend,Trace map' (@($anchors | ForEach-Object { $_.grpSp.nvGrpSpPr.cNvPr.name }) -join ',') 'three groups'
             Assert-Equal 0 @($dr.SelectNodes('//xdr:twoCellAnchor', $ns)).Count 'no shape stretched between two cells'
-            $legendAnc = $anchors[0]; $mapAnc = $anchors[1]
-            foreach ($anc in $anchors) {
-                Assert-Equal 'oneCellAnchor' $anc.LocalName 'anchored at one cell'
-                Assert-Equal $titleRow ([int]$anc.from.row) 'group starts on the first map row (0-based row = title row)'
-                Assert-Equal 1 @($anc.SelectNodes('xdr:grpSp', $ns)).Count 'one group per anchor'
-            }
-            Assert-Equal 0 ([int]$legendAnc.from.col) 'legend inside the frozen columns'
+            $mapAnc = $anchors[2]
+            $wsModel = [pscustomobject]@{ Workbook = $null; ColWidths = [System.Collections.Generic.Dictionary[int, double]]::new() }
+            foreach ($cc in 1, 2) { $wsModel.ColWidths[$cc] = $sh.colWidths[$cc] }
+            $boxes = @(foreach ($anc in $anchors) {
+                    Assert-Equal 'oneCellAnchor' $anc.LocalName 'anchored at one cell'
+                    Assert-Equal 1 @($anc.SelectNodes('xdr:grpSp', $ns)).Count 'one group per anchor'
+                    # 位置 (シートの左端・図の先頭行の上端からのピクセル)。行の高さは 15 pt = 20 px
+                    $left = (Get-XlsxColumnLeft $wsModel ([int]$anc.from.col + 1)) + [long]$anc.from.colOff / 9525.0
+                    $top = ([int]$anc.from.row - $titleRow) * 20.0 + [long]$anc.from.rowOff / 9525.0
+                    , @($left, $top, ($left + [long]$anc.ext.cx / 9525.0), ($top + [long]$anc.ext.cy / 9525.0))
+                })
+            Assert-Equal $titleRow ([int]$mapAnc.from.row) 'map starts on the first map row (0-based row = title row)'
             Assert-Equal 2 ([int]$mapAnc.from.col) 'map right of the frozen name columns (column C)'
-            $legendW = [long]$legendAnc.ext.cx / 9525.0
-            Assert-True ($legendW + [long]$legendAnc.from.colOff / 9525.0 -lt 300) ('legend ({0:N0} px) fits in columns A-B' -f $legendW)
-            # 図と凡例はサマリの前の空白行より上に収まる (行の高さは 15 pt = 20 px)
-            foreach ($anc in $anchors) {
-                $bottom = ([long]$anc.from.rowOff + [long]$anc.ext.cy) / 9525.0
-                Assert-True ($bottom -le ($summaryRow - 2 - $titleRow) * 20.0) 'group fits above the summary'
-            }
+            foreach ($bx in $boxes[0], $boxes[1]) { Assert-True ($bx[2] -le (Get-XlsxColumnLeft $wsModel 3)) ('time table and legend ({0:N0} px) fit in columns A-B' -f $bx[2]) }
+            Assert-True ($boxes[0][3] -le $boxes[1][1] -or $boxes[0][2] -le $boxes[1][0]) 'time table and legend do not overlap'
+            # 図も表もサマリの前の空白行より上に収まる
+            foreach ($bx in $boxes) { Assert-True ($bx[3] -le ($summaryRow - 2 - $titleRow) * 20.0) 'group fits above the summary' }
             $grp = $mapAnc.SelectSingleNode('xdr:grpSp', $ns)
             Assert-Equal 'Trace map' $grp.nvGrpSpPr.cNvPr.name 'map group name'
             $xfrm = $grp.grpSpPr.xfrm
             Assert-Equal $xfrm.off.x $xfrm.chOff.x 'child coordinates are not shifted'
             Assert-Equal $xfrm.ext.cx $xfrm.chExt.cx 'child coordinates are not scaled'
             $circles = @($grp.SelectNodes('xdr:sp[xdr:spPr/a:prstGeom/@prst="ellipse"]', $ns))
-            Assert-Equal 6 $circles.Count 'one circle per node (client + 5): all OK, so each ring is one ellipse'
-            $arrows = @($grp.SelectNodes('xdr:sp[xdr:spPr/a:custGeom]', $ns))
+            Assert-Equal 4 $circles.Count 'one circle per node that is not a database (client + 2 services + SQS): all OK, so each ring is one ellipse'
+            Assert-Equal 2 @($grp.SelectNodes('xdr:sp[starts-with(xdr:nvSpPr/xdr:cNvPr/@name, "Node ") and xdr:spPr/a:custGeom and xdr:spPr/a:solidFill]', $ns)).Count 'one cylinder per database'
+            $arrows = @($grp.SelectNodes('xdr:sp[starts-with(xdr:nvSpPr/xdr:cNvPr/@name, "Edge ") and xdr:spPr/a:custGeom]', $ns))
             Assert-Equal 5 $arrows.Count 'one line per edge'
             foreach ($ar in $arrows) {
                 Assert-Equal 'triangle' $ar.spPr.ln.tailEnd.type 'arrow head'
@@ -1826,8 +2075,9 @@ try {
             Assert-True (@($descr | Where-Object { $_ -like 'inventory-service (AWS::ECS::Container)*' }).Count -ge 1) 'full name kept as alt text'
             Assert-True (@($descr | Where-Object { $_ -like 'orderdb@orders-proxy.proxy-cxxxxxxxxxxx.ap-northeast-1.rds.amazonaws.com (Database::SQL)*4 回*' }).Count -ge 1) 'long DB name kept in full as alt text'
             $texts = @($dr.SelectNodes('//a:t', $ns) | ForEach-Object { $_.InnerText })
-            Assert-True ($texts -contains '194 ms') ('edge label: ' + ($texts -join ' | '))
-            Assert-True ($texts -notcontains '4 回 · 平均 11 ms') 'no label repeating the value of the callee circle'
+            Assert-True ($texts -contains '呼び出し側 194 ms') ('edge label: ' + ($texts -join ' | '))
+            Assert-True ($texts -notcontains '1 回 · 16 ms') 'no label repeating the value of the callee circle (SQS)'
+            Assert-True ($texts -contains 'フロント → DB' -and $texts -contains '4 回 · 計 44 ms (平均 11 ms)') 'DB call with its caller'
             Assert-True ($texts -contains '420ms') 'node latency'
             Assert-True ($texts -contains 'ノード 5 / 呼び出し 8 回') 'legend counts'
             $okColor = ConvertTo-XlsxRgbHex (Get-XRayTheme).MapOk
@@ -1836,12 +2086,13 @@ try {
         } finally { $fs.Dispose() }
     }
     It 'トレースマップの円の枠は状態の内訳 (OK・Throttle など) の割合で塗り分ける' {
-        # DynamoDB を 3 回呼び、そのうち 1 回がスロットリング
+        # SQS を 3 回、DynamoDB を 4 回呼び、それぞれ 1 回がスロットリング
         $subs = @(
-            @{ id = 's1'; name = 'DynamoDB'; namespace = 'aws'; start_time = 1000.1; end_time = 1000.15; aws = @{ operation = 'GetItem'; table_name = 'T' } },
-            @{ id = 's2'; name = 'DynamoDB'; namespace = 'aws'; start_time = 1000.2; end_time = 1000.25; throttle = $true; error = $true; aws = @{ operation = 'PutItem'; table_name = 'T' } },
-            @{ id = 's3'; name = 'DynamoDB'; namespace = 'aws'; start_time = 1000.3; end_time = 1000.35; aws = @{ operation = 'PutItem'; table_name = 'T' } }
+            @{ id = 's1'; name = 'SQS'; namespace = 'aws'; start_time = 1000.1; end_time = 1000.15; aws = @{ operation = 'SendMessage' } },
+            @{ id = 's2'; name = 'SQS'; namespace = 'aws'; start_time = 1000.2; end_time = 1000.25; throttle = $true; error = $true; aws = @{ operation = 'SendMessage' } },
+            @{ id = 's3'; name = 'SQS'; namespace = 'aws'; start_time = 1000.3; end_time = 1000.35; aws = @{ operation = 'SendMessage' } }
         )
+        foreach ($k in 1..4) { $subs += @{ id = "d$k"; name = 'DynamoDB'; namespace = 'aws'; start_time = 1000.4 + $k * 0.05; end_time = 1000.42 + $k * 0.05; throttle = ($k -eq 4); error = ($k -eq 4); aws = @{ operation = 'GetItem'; table_name = 'T' } } }
         $m = Get-Model (New-Doc $subs)
         $models = [System.Collections.Generic.List[object]]::new()
         $models.Add([pscustomobject]@{ SheetBase = 'donut'; Model = $m })
@@ -1865,6 +2116,19 @@ try {
         Assert-True ((& $adj $arcs[0] 'adj3') -gt 0) 'ring thickness'
         $texts = @($dr.SelectNodes('//a:t', $ns) | ForEach-Object { $_.InnerText })
         Assert-True ($texts -contains 'Throttle 1 / 3') ('status breakdown under the name: ' + ($texts -join ' | '))
+        # DB の円柱も同じ割合で輪郭を塗り分ける: OK 3/4 と Throttle 1/4 (長さの比)。数字の枠にも内訳を書く
+        $outline = @($dr.SelectNodes('//xdr:sp[contains(xdr:nvSpPr/xdr:cNvPr/@descr, " / 4") and xdr:spPr/a:custGeom]', $ns) | Where-Object { $_.nvSpPr.cNvPr.name -match '^Node \d+ (OK|Throttle)$' })
+        Assert-Equal 2 $outline.Count 'cylinder outline in two pieces'
+        Assert-Equal (ConvertTo-XlsxRgbHex $theme.StatusFill['Throttle']) $outline[1].spPr.ln.solidFill.srgbClr.val 'throttled piece'
+        $length = {
+            param($sp)
+            $at = $null; $sum = 0.0
+            foreach ($pt in $sp.SelectNodes('.//a:pt', $ns)) { $q = @([double]$pt.x, [double]$pt.y); if ($null -ne $at) { $sum += [math]::Sqrt([math]::Pow($q[0] - $at[0], 2) + [math]::Pow($q[1] - $at[1], 2)) }; $at = $q }
+            return $sum
+        }
+        $okLen = & $length $outline[0]; $badLen = & $length $outline[1]
+        Assert-True ([math]::Abs($okLen / ($okLen + $badLen) - 0.75) -lt 0.01) ('share of the OK piece {0:N3}' -f ($okLen / ($okLen + $badLen)))
+        Assert-True (@($texts | Where-Object { $_ -like '*Throttle 1' }).Count -ge 1) 'breakdown on the DB call'
     }
     It '高さが 400 px を超える図でもすべての呼び出し先を出力し、サマリとタイムラインを図の下に置く' {
         $subs = @(1..24 | ForEach-Object {
@@ -1930,6 +2194,85 @@ try {
         Assert-Equal 2 $runs.Count 'two runs in one paragraph'
         Assert-Equal '1' $runs[1].rPr.b 'second run bold'
         Assert-Equal 'FF0000' $runs[1].rPr.solidFill.srgbClr.val 'second run color'
+    }
+    It '図・サマリの色: フロントは青、バックは赤紫、クライアントから直接は青緑の破線。入口は DB 呼び出しではなくサービスにする' {
+        # 直接の DB 呼び出しがフロントより先に始まる形にしても、入口セグメントは front-container
+        $early = $fbJson.Replace('1765281200.02,', '1765281199.99,')
+        Assert-True ($early -ne $fbJson) 'the sample contains the direct call start time'
+        $models = [System.Collections.Generic.List[object]]::new()
+        $models.Add([pscustomobject]@{ SheetBase = 'fb'; Model = (Get-Model $early) })
+        $path = Join-Path $outDir 'front-back.xlsx'
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $path -Buckets 20 -Region 'ap-northeast-1')
+        $T = Get-XRayTheme
+        $dr = [xml]((Read-XlsxEntries $path)['xl/drawings/drawing1.xml'])
+        $ns = [System.Xml.XmlNamespaceManager]::new($dr.NameTable)
+        $ns.AddNamespace('xdr', 'http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing')
+        $ns.AddNamespace('a', 'http://schemas.openxmlformats.org/drawingml/2006/main')
+        $edges = @($dr.SelectNodes('//xdr:sp[starts-with(xdr:nvSpPr/xdr:cNvPr/@name, "Edge ")]', $ns))
+        foreach ($c in @(@('front-container → orderdb@*', 'Front', $false), @('back-container → orderdb@*', 'Back', $false), @('Client → orderdb@*', 'Client', $true))) {
+            $sp = @($edges | Where-Object { $_.nvSpPr.cNvPr.descr -like $c[0] })
+            Assert-Equal 1 $sp.Count ('arrow ' + $c[0])
+            Assert-Equal (ConvertTo-XlsxRgbHex $T.RoleFill[$c[1]]) $sp[0].spPr.ln.solidFill.srgbClr.val ('color of ' + $c[0])
+            Assert-Equal $c[2] ($null -ne $sp[0].spPr.ln.prstDash) ('dashed only for the client: ' + $c[0])
+        }
+        $gray = @($edges | Where-Object { $_.nvSpPr.cNvPr.descr -like 'front-container → back-container*' })[0]
+        Assert-Equal (ConvertTo-XlsxRgbHex $T.MapEdge) $gray.spPr.ln.solidFill.srgbClr.val 'other calls stay gray'
+        $boxes = @($dr.SelectNodes('//xdr:sp[xdr:nvSpPr/xdr:cNvPr/@name="DB call"]', $ns) | ForEach-Object { '{0}|{1}|{2}' -f $_.spPr.ln.solidFill.srgbClr.val, @($_.txBody.p)[0].InnerText, @($_.txBody.p)[1].InnerText })
+        foreach ($c in @(@('Front', 'フロント → DB', '3 回 · 計 60 ms (平均 20 ms)'), @('Back', 'バック → DB', '3 回 · 計 420 ms (平均 140 ms)'), @('Client', 'クライアント → DB (直接)', '1 回 · 56 ms'))) {
+            $want = '{0}|{1}|{2}' -f (ConvertTo-XlsxRgbHex $T.RoleFill[$c[0]]), $c[1], $c[2]
+            Assert-True ($boxes -ccontains $want) ('call box ' + $want + ' in ' + ($boxes -join ' // '))
+        }
+        $tags = @($dr.SelectNodes('//xdr:sp[starts-with(xdr:nvSpPr/xdr:cNvPr/@name, "Role ")]', $ns) | ForEach-Object { $_.spPr.solidFill.srgbClr.val + '=' + $_.txBody.InnerText } | Sort-Object)
+        Assert-Equal (@(@('Front', 'Back', 'Client') | ForEach-Object { (ConvertTo-XlsxRgbHex $T.RoleFill[$_]) + '=' + $script:XRayRoleByKey[$_].Label } | Sort-Object) -join ',') ($tags -join ',') 'role tags'
+        # 3 色は互いに、状態の色 (枠) とも、灰色の線とも違う
+        $all = @(foreach ($rk in 'Front', 'Back', 'Client', 'Other') { $T.RoleFill[$rk] }) + @($T.StatusFill.Values) + @($T.MapOk, $T.MapEdge)
+        Assert-Equal $all.Count @($all | Sort-Object -Unique).Count 'all colors differ'
+        # サマリ: DB クエリを呼び出し元ごとに分け、図と同じ色で書く
+        $sh = (Read-XlsxWorkbook $path).sheets[1]
+        $row = { param([string]$Label) @($sh.cells | Where-Object { $_.c -eq 2 -and $_.v -eq $Label })[0] }
+        Assert-True ((Get-XlsxCell $sh (& $row 'DB クエリ').r 3).v -like '7 件 *') 'all queries'
+        foreach ($c in @(@('　うち フロントコンテナから', 'Front', '3 件   所要合計 60.0 ms   最大所要 28.0 ms'), @('　うち バックコンテナから', 'Back', '3 件   所要合計 420.0 ms   最大所要 310.0 ms'), @('　うち クライアントから直接', 'Client', '1 件   *'))) {
+            $cell = & $row $c[0]
+            Assert-True ($null -ne $cell) ('summary row ' + $c[0])
+            Assert-Equal $T.RoleFill[$c[1]] $cell.fc ('color of ' + $c[0])
+            Assert-True ((Get-XlsxCell $sh $cell.r 3).v -like $c[2]) ('value of ' + $c[0] + ': ' + (Get-XlsxCell $sh $cell.r 3).v)
+        }
+        Assert-Equal 'front-container, back-container' (Get-XlsxCell $sh (& $row '経由したサービス (セグメント名)').r 3).v 'the database is not listed as a service'
+        Assert-True ((Get-XlsxCell $sh (& $row '入口セグメント').r 3).v -like 'front-container*POST https://www.example.com/orders*') 'the entry is the service, not the earlier DB call'
+        # タイムライン: サービスと DB 関連の行の名前も、図と同じ呼び出し元の色
+        $tlTitle = @($sh.cells | Where-Object { $_.c -eq 1 -and $_.v -eq 'セグメント タイムライン' })[0].r
+        $nameColor = @{}
+        foreach ($cell in @($sh.cells | Where-Object { $_.c -eq 2 -and $_.r -gt $tlTitle + 2 })) {
+            $rowNo = (Get-XlsxCell $sh $cell.r 1); if ($null -eq $rowNo -or $rowNo.v -isnot [double]) { break }
+            $node = $models[0].Model.Nodes[[int]$rowNo.v - 1]
+            $nameColor[$node.Id] = $cell.fc
+        }
+        foreach ($c in @(@('c000000000000001', 'Front'), @('c000000000000011', 'Front'), @('c000000000000012', 'Front'), @('d000000000000001', 'Back'), @('d000000000000011', 'Back'), @('d000000000000013', 'Back'), @('e000000000000001', 'Client'))) {
+            Assert-Equal $T.RoleFill[$c[1]] $nameColor[$c[0]] ('timeline name color of ' + $c[0])
+        }
+        foreach ($id in 'c000000000000010', 'c000000000000014', 'd000000000000015') { Assert-Equal -1 $nameColor[$id] ('other rows keep the normal color: ' + $id) }
+        # 図を描かないときもサマリの内訳は同じ
+        $path2 = Join-Path $outDir 'front-back-nomap.xlsx'
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $path2 -Buckets 20 -NoTraceMap -RoleNames @{ Front = @('back-*'); Back = @('front-*'); Client = @() })
+        $vals = @((Read-XlsxWorkbook $path2).sheets[1].cells | Where-Object { $_.c -eq 2 -or $_.c -eq 3 } | ForEach-Object { [string]$_.v })
+        $at = [array]::IndexOf($vals, '　うち フロントコンテナから')
+        Assert-True ($at -ge 0 -and $vals[$at + 1] -like '3 件   所要合計 420.0 ms*') 'the setting swaps the roles'
+    }
+    It 'OpenXML の図形: 塗りつぶした閉じた形 (円柱・時間の帯) は輪郭線の有無にかかわらず書け、1 つの図形に閉じた形を並べられる' {
+        $wb = New-XlsxWorkbook; $ws = Add-XlsxWorksheet -Workbook $wb -Name 'fill'
+        $g = Add-XlsxShapeGroup -Sheet $ws -Width 100 -Height 40 -Name 'G'
+        $cmds = [System.Collections.Generic.List[object]]::new()
+        foreach ($x in 0, 30) { $cmds.Add(@('M', $x, 5)); $cmds.Add(@('L', ($x + 20), 5)); $cmds.Add(@('L', ($x + 20), 10)); $cmds.Add(@('L', $x, 10)); $cmds.Add(@('Z')) }
+        Add-XlsxPath -Sheet $g -Commands $cmds -FillColor 0x0000FF -LineColor $null -NoArrow -Name 'Bars'
+        $path = Join-Path $outDir 'fill-path.xlsx'
+        Save-XlsxWorkbook -Workbook $wb -Path $path
+        $dr = [xml]((Read-XlsxEntries $path)['xl/drawings/drawing1.xml'])
+        $sp = $dr.wsDr.oneCellAnchor.grpSp.sp
+        Assert-Equal 'FF0000' $sp.spPr.solidFill.srgbClr.val 'filled'
+        Assert-True ($null -ne $sp.spPr.ln.SelectSingleNode('*[local-name()="noFill"]')) 'no outline'
+        Assert-Equal 2 @($sp.spPr.custGeom.pathLst.path.ChildNodes | Where-Object { $_.LocalName -eq 'close' }).Count 'two closed shapes'
+        Assert-Equal '' ([string]$sp.spPr.custGeom.pathLst.path.fill) 'the path is filled'
+        Assert-Equal ([string](50 * 9525)) $sp.spPr.xfrm.ext.cx 'exact size: no margin for a line'
     }
     It 'NoTraceMap ではトレースマップを描かず、左 2 列だけを固定する。C# と PowerShell の出力は図を含めて同じ' {
         $models = [System.Collections.Generic.List[object]]::new()
@@ -1998,7 +2341,7 @@ try {
     It '配下だけが Fault のとき、入口セグメントのステータスを別に示す' {
         $m = Get-Model (New-Doc @(@{ id = 'down'; name = 'pay'; namespace = 'remote'; start_time = 1000.2; end_time = 1000.4; fault = $true; http = @{ response = @{ status = 500 } } }))
         Assert-Equal 'OK' (Get-Node $m 'seg0').Status 'root stays OK'
-        Assert-Equal 'Fault' (Get-OverallStatus $m.Nodes) 'worst node'
+        Assert-Equal 'Fault' (Get-WorstStatus $m.Nodes) 'worst node'
         $wb = New-XlsxWorkbook; $ws = Add-XlsxWorksheet -Workbook $wb -Name 'fault-child'
         [void](Write-TraceSheet $wb $ws $m 10 (Get-XRayTheme))
         $path = Join-Path $outDir 'fault-child.xlsx'
@@ -2104,7 +2447,7 @@ try {
         $inDir = Join-Root 'samples'
         $out = Join-Path $outDir 'trace.xlsx'
         & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $inDir -OutputPath $out -NoOpen | Out-Null
-        Assert-Equal 3 $LASTEXITCODE 'samples contains 3 traces + 2 tracelist txt files'
+        Assert-Equal 3 $LASTEXITCODE 'samples contains traces + 2 tracelist txt files'
         $jo = Read-XlsxWorkbook $out
         Assert-Equal 'Index' $jo.sheets[0].name 'index sheet'
         $allVals = @($jo.sheets | ForEach-Object { $_.cells } | ForEach-Object { [string]$_.v })
@@ -2903,7 +3246,7 @@ try {
         Assert-Equal 1 $nullTraces.Count 'only UnprocessedTraceIds entry (no bogus null trace)'
         Assert-Equal '1-a' $nullTraces[0].TraceId 'unprocessed trace id preserved'
         $zeroId = Get-TraceObjects (ConvertFrom-JsonText '{"Id":"1-a","Segments":[{"Id":0,"Document":{"id":"other","start_time":1,"end_time":2}}]}')
-        Assert-True ($zeroId[0].Error -like '*不一致*') ("Segment.Id=0 mismatch detected: " + $zeroId[0].Error)
+        Assert-True ($zeroId[0].Error -like '*Segment.Id と Document.id が一致しません*') ("Segment.Id=0 mismatch detected: " + $zeroId[0].Error)
     }
     It '空の http.response.status を 0 にせず欠測とし、OpenTelemetry SQL と AWS リソース情報を抽出する' {
         $m = Get-Model (New-Doc @(
@@ -3160,6 +3503,50 @@ try {
             try { Assert-Equal ([IO.Path]::GetPathRoot($outDir) + 'x\a.xlsx') (Resolve-ToolPath '\x\a.xlsx') 'root of the current drive' } finally { Pop-Location }
         }
     }
+    It '裏で先に動かす処理 (XRayWarmUp.ps1) は、どの部分もエラーなく終わり、何も出力しない' {
+        foreach ($part in 'Map', 'Book', 'List') {
+            $shell = [powershell]::Create([Management.Automation.Runspaces.InitialSessionState]::CreateDefault2())
+            try {
+                [void]$shell.AddCommand((Join-Root 'scripts\XRayWarmUp.ps1')).AddParameter('Part', $part)
+                $written = @($shell.Invoke())
+                Assert-Equal 0 $written.Count ($part + ': output')
+                Assert-Equal '' (@($shell.Streams.Error | ForEach-Object { [string]$_ }) -join ' / ') ($part + ': errors')
+                Assert-Equal 0 $shell.Streams.Warning.Count ($part + ': warnings')
+            } finally { $shell.Dispose() }
+        }
+    }
+    It '新しいプロセスでの変換 (C# のコンパイルと関数の初回を裏で並行して行う) は、裏の処理なしで作ったブックと同じ内容になる。ストリームにも同じものを書ける' {
+        $exe = (Get-Process -Id $PID).Path
+        $out = Join-Path $outDir 'fresh-process.xlsx'
+        $files = @('sample_trace_fault.json', 'sample_trace_front_back_db_synthetic.json', 'sample_trace_java_db_synthetic.json')
+        & $exe -NoProfile -ExecutionPolicy Bypass -File (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') (Join-Root ('samples\' + $files[0])) (Join-Root ('samples\' + $files[1])) (Join-Root ('samples\' + $files[2])) -OutputPath $out -NoOpen *>&1 | Out-Null
+        Assert-Equal 0 $LASTEXITCODE 'exit code'
+        $models = [System.Collections.Generic.List[object]]::new()
+        foreach ($f in $files) { $models.Add([pscustomobject]@{ SheetBase = [IO.Path]::GetFileNameWithoutExtension($f); Model = (Get-Model ([IO.File]::ReadAllText((Join-Root ('samples\' + $f)))) $f) }) }
+        $cfg = Get-ToolConfig
+        $stream = [IO.MemoryStream]::new()
+        [void](Export-XRayTraceWorkbook -Models $models -Buckets ([int]$cfg.TimelineBuckets) -Region ([string]$cfg.Region) -Stream $stream)
+        $same = Join-Path $outDir 'same-process.xlsx'
+        [IO.File]::WriteAllBytes($same, $stream.ToArray())
+        $fresh = Read-XlsxEntries $out; $here = Read-XlsxEntries $same
+        Assert-Equal $here.Count $fresh.Count 'same entry count'
+        foreach ($k in $here.Keys) { Assert-Equal (Get-ComparableXml $here[$k]) (Get-ComparableXml $fresh[$k]) ("same content: $k") }
+    }
+    It '裏のコンパイルが失敗したときは、使うときにコンパイルし直す' {
+        $exe = (Get-Process -Id $PID).Path
+        $probe = Join-Path $outDir 'native-retry.ps1'
+        $dir = (Join-Root 'scripts').Replace("'", "''")
+        [IO.File]::WriteAllText($probe, (@(
+            ". '$dir\XRayNative.ps1'",
+            '$good = $script:XlsxSerializerSource; $script:XlsxSerializerSource = ''this is not C#''',
+            'Start-XRayNativeCompile; $started = $null -ne $script:XRayNativeJob',
+            '$script:XlsxSerializerSource = $good',
+            ". '$dir\XRayCommon.ps1'",
+            '$o = ConvertFrom-JsonText ''{"a":[7]}''',
+            '''{0}|{1}|{2}|{3}'' -f $started, $o[''a''][0], (Initialize-XlsxSerializer), ($null -eq $script:XRayNativeJob)'
+        ) -join "`r`n"), (New-Object Text.UTF8Encoding($true)))
+        Assert-Equal 'True|7|True|True' ([string](& $exe -NoProfile -ExecutionPolicy Bypass -File $probe)) 'started in the background, then compiled again after the failure'
+    }
     It 'Build-GuideWorkbook.ps1 が Excel 互換のテーブル名でガイドブックを生成でき、配布ファイルと一致する' {
         $guideOut = Join-Path $outDir 'guide-rebuilt.xlsx'
         & (Join-Root 'scripts\Build-GuideWorkbook.ps1') -OutputPath $guideOut | Out-Null
@@ -3183,6 +3570,7 @@ try {
 }
 
 Write-Host ''
-Write-Host ("結果: {0} 件成功 / {1} 件失敗" -f $script:pass, $script:fail)
+$scope = ''; if ($Shards -gt 1) { $scope = ' ({0} 分割の {1} 番目。全 {2} 件)' -f $Shards, $Shard, $script:itIndex }
+Write-Host ("結果: {0} 件成功 / {1} 件失敗{2}" -f $script:pass, $script:fail, $scope)
 if ($script:fail -gt 0) { exit 1 }
 exit 0

@@ -1,6 +1,8 @@
 ﻿# XRayCommon.ps1 - X-Ray調査ツール共通関数 (dot-source して使用)
 # 注意: このファイルは UTF-8 (BOM付き) で保存すること (Windows PowerShell 5.1 で日本語を正しく読むため)
 
+if (-not $script:XlsxSerializerSource) { . "$PSScriptRoot\XRayNative.ps1" }
+
 function Get-ToolRoot {
     return (Split-Path -Parent $PSScriptRoot)
 }
@@ -20,7 +22,10 @@ function Read-ToolDataFile {
 }
 
 function Get-ToolConfig {
-    $cfg = @{ Region = 'ap-northeast-1'; TimelineBuckets = 40; SlowBorrowMs = 50; TraceListSortBy = 'InputOrder'; OpenOutput = $true; ClipboardSound = $true; TraceMap = $true }
+    $cfg = @{
+        Region = 'ap-northeast-1'; TimelineBuckets = 40; SlowBorrowMs = 50; TraceListSortBy = 'InputOrder'; OpenOutput = $true; ClipboardSound = $true; TraceMap = $true
+        FrontServices = @(); BackServices = @(); ClientServices = @()
+    }
     $path = Join-Path (Get-ToolRoot) 'config.psd1'
     if (Test-Path -LiteralPath $path) {
         $user = Read-ToolDataFile -Path $path
@@ -33,7 +38,19 @@ function Get-ToolConfig {
         if ($null -eq $number) { throw ('config.psd1 の {0} には数値を指定してください (指定値: {1})' -f $k, $cfg[$k]) }
         $cfg[$k] = $number
     }
+    foreach ($k in @('FrontServices', 'BackServices', 'ClientServices')) { $cfg[$k] = ConvertTo-ToolNameList -Value $cfg[$k] -Name $k }
     return $cfg
+}
+
+function ConvertTo-ToolNameList {
+    # サービス名の一覧の設定 (例: @('*front*', 'web-app')) を文字列の配列にする。1 つだけなら 'web-app' のように配列にしなくてもよい。空・$null は指定なし
+    param($Value, [string]$Name)
+    $names = @(foreach ($v in @($Value)) {
+            if ($null -eq $v) { continue }
+            if ($v -isnot [string]) { throw ('config.psd1 の {0} には、サービス名を @(''front-app'', ''*-web'') の形で指定してください (指定値: {1})' -f $Name, $v) }
+            if ($v.Trim()) { $v.Trim() }
+        })
+    return , [string[]]$names
 }
 
 function ConvertTo-ToolBool {
@@ -97,83 +114,14 @@ function ConvertFrom-ToolTextBytes {
 }
 
 $script:JsonParserKind = $null
-$script:XRayJsonReaderSource = @'
-namespace XRayTool {
-    using System;
-    using System.Collections.Generic;
-    using System.Text.Json;
-    // JSON を Dictionary<string,object> / object[] / long / decimal / double / string / bool / null に変換する。
-    // 文字列は書かれたまま (日時に変換しない)。キーは大文字小文字を区別し、重複キーは後勝ち。
-    public static class JsonReader {
-        public static object Parse(string text) {
-            var opt = new JsonDocumentOptions { MaxDepth = 1000, AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip };
-            using (var doc = JsonDocument.Parse(ReplaceLoneSurrogates(text), opt)) { return Convert(doc.RootElement); }
-        }
-        // 片方だけのサロゲート (文字数で切り詰めた文字列の末尾に残った絵文字の半分など) は、\ud83d と書かれていると GetString が例外を投げ、
-        // そのトレース全体を読めなくなる。元の表記から自分で復元し、Windows PowerShell 5.1 と同じく「�」(U+FFFD) に置き換える
-        static string Text(JsonElement e) {
-            try { return e.GetString(); } catch (InvalidOperationException) { return Unescape(e.GetRawText()); }
-        }
-        static string Name(JsonProperty p) {
-            try { return p.Name; } catch (InvalidOperationException) { return Unescape(p.ToString()); }
-        }
-        // raw: 先頭が " の JSON の文字列 (閉じる " の後ろは見ない)
-        static string Unescape(string raw) {
-            var sb = new System.Text.StringBuilder(raw.Length);
-            for (int i = 1; i < raw.Length && raw[i] != '"'; i++) {
-                char c = raw[i];
-                if (c != '\\') { sb.Append(c); continue; }
-                c = raw[++i];
-                if (c == 'u') { sb.Append((char)System.Convert.ToInt32(raw.Substring(i + 1, 4), 16)); i += 4; }
-                else if (c == 'n') sb.Append('\n');
-                else if (c == 'r') sb.Append('\r');
-                else if (c == 't') sb.Append('\t');
-                else if (c == 'b') sb.Append('\b');
-                else if (c == 'f') sb.Append('\f');
-                else sb.Append(c);   // " \ /
-            }
-            return ReplaceLoneSurrogates(sb.ToString());
-        }
-        static string ReplaceLoneSurrogates(string s) {
-            System.Text.StringBuilder sb = null;
-            for (int i = 0; i < s.Length; i++) {
-                if (!char.IsSurrogate(s[i])) continue;
-                if (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1])) { i++; continue; }
-                if (sb == null) sb = new System.Text.StringBuilder(s);
-                sb[i] = '\uFFFD';
-            }
-            return sb == null ? s : sb.ToString();
-        }
-        static object Convert(JsonElement e) {
-            switch (e.ValueKind) {
-                case JsonValueKind.Object:
-                    var d = new Dictionary<string, object>(StringComparer.Ordinal);
-                    foreach (var p in e.EnumerateObject()) { d[Name(p)] = Convert(p.Value); }
-                    return d;
-                case JsonValueKind.Array:
-                    var list = new List<object>();
-                    foreach (var x in e.EnumerateArray()) { list.Add(Convert(x)); }
-                    return list.ToArray();
-                case JsonValueKind.String: return Text(e);
-                case JsonValueKind.Number:
-                    long n; if (e.TryGetInt64(out n)) { return n; }
-                    decimal m; if (e.TryGetDecimal(out m)) { return m; }
-                    return e.GetDouble();
-                case JsonValueKind.True: return true;
-                case JsonValueKind.False: return false;
-                default: return null;
-            }
-        }
-    }
-}
-'@
 function ConvertFrom-JsonText {
     # Windows PowerShell 5.1: JavaScriptSerializer を使用 (大文字小文字違いのキーや巨大JSONでも失敗しにくい)
-    # PowerShell 7 以降: JavaScriptSerializer (System.Web.Extensions) が無いため System.Text.Json (下の XRayTool.JsonReader) を使う。
+    # PowerShell 7 以降: JavaScriptSerializer (System.Web.Extensions) が無いため System.Text.Json (XRayNative.ps1 の XRayTool.JsonReader) を使う。
     #   C# をコンパイルできない環境に限り ConvertFrom-Json -AsHashtable に戻す (7.4 以前では日時らしい文字列が変換される)。
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
     if ($null -eq $script:JsonParserKind) {
         $script:JsonParserKind = 'Hashtable'
+        Wait-XRayNativeCompile
         # Windows PowerShell 5.1 の .NET Framework 専用。PowerShell 7 では
         # Add-Type が成功しても依存型が実行時にロードできない場合がある。
         if ($PSVersionTable.PSEdition -eq 'Desktop') {
@@ -186,7 +134,7 @@ function ConvertFrom-JsonText {
             # C# のコンパイルが使えない環境 (制約付き言語モードなど) では ConvertFrom-Json に戻す。
             try {
                 if (-not ('XRayTool.JsonReader' -as [type])) {
-                    # 性能: Excel の書き出し (XRayXlsx.ps1 の C#) もこの後で必ず使うので、1 回のコンパイルにまとめる (2 回に分けると約 0.2 秒長い)
+                    # 裏でコンパイルしていないとき: Excel の書き出しの C# もこの後で必ず使うので、1 回のコンパイルにまとめる (2 回に分けると約 0.2 秒長い)
                     if (-not ('XRayTool.XlsxSheetWriter' -as [type])) {
                         try { Add-Type -TypeDefinition ($script:XRayJsonReaderSource + "`n" + $script:XlsxSerializerSource) -ErrorAction Stop } catch { Write-Verbose $_.Exception.Message }
                     }
@@ -529,8 +477,8 @@ function Initialize-XRayClipboardWatch {
 }
 
 # ---------------------------------------------------------------- X-Ray モデル & OpenXML
-. (Join-Path $PSScriptRoot 'XRayAnalysis.ps1')
-. (Join-Path $PSScriptRoot 'XRayXlsx.ps1')
+. "$PSScriptRoot\XRayAnalysis.ps1"
+. "$PSScriptRoot\XRayXlsx.ps1"
 
 function Get-TraceObjects {
     # 入力JSON(ルート)から トレース単位の情報を取り出す
@@ -564,7 +512,7 @@ function Get-TraceObjects {
                 if ($d -isnot [System.Collections.IDictionary]) { throw 'Segment.Document が JSON オブジェクトではありません。' }
                 if ([string]::IsNullOrWhiteSpace([string](Get-Val $d 'id'))) { throw 'Segment.Document に id がありません。' }
                 if ($seg.ContainsKey('Document') -and $null -ne $seg['Id'] -and '' -ne [string]$seg['Id'] -and [string]$seg['Id'] -ne [string]$d['id']) {
-                    throw 'Segment.Id と Document.id が不一致です。'
+                    throw 'Segment.Id と Document.id が一致しません。'
                 }
                 $docs.Add($d)
                 $segIndex++
@@ -837,7 +785,7 @@ function Get-XRayTraceIdFast {
         $src = $stack.Pop()
         $id = [string]$src['id']
         if ([string]::IsNullOrWhiteSpace($id)) { throw 'セグメント ID がありません。' }
-        if ($seen.ContainsKey($id)) { throw ('セグメント ID が重複しています (二重集計防止): {0}' -f $id) }
+        if ($seen.ContainsKey($id)) { throw ('同じセグメント ID が 2 つ以上あり、時間を正しく集計できません: {0}' -f $id) }
         $seen[$id] = $true
         $docTraceId = [string]$src['trace_id']
         if ($docTraceId) {
@@ -899,7 +847,7 @@ function New-XRayTraceModel {
             if ($traceId -and $traceId -ne $docTraceId) { throw 'トレース ID とセグメントの trace_id が一致しません。' }
             $traceId = $docTraceId
         }
-        if ($null -ne $idMap[$n.Id]) { throw ('セグメント ID が重複しています (二重集計防止): {0}' -f $n.Id) }
+        if ($null -ne $idMap[$n.Id]) { throw ('同じセグメント ID が 2 つ以上あり、時間を正しく集計できません: {0}' -f $n.Id) }
         $idMap[$n.Id] = $n
     }
 
@@ -1366,11 +1314,11 @@ function Format-XRayMsText {
 #  Legend:  トレースマップの凡例の文。Dash: トレースマップの枠を破線にする
 #  Rank:    重さ (大きいほど重い。ノードやエッジをまとめるときは最も重い状態にする)
 $script:XRayStatusDefs = @(
-    [pscustomobject]@{ Key = 'OK';       Aliases = @('正常');                                    Rgb = $null;            Map = 'MapOk'; Legend = '正常 (OK)';        Dash = $false; Rank = 0 }
-    [pscustomobject]@{ Key = 'Error';    Aliases = @('エラー');                                  Rgb = @(180, 105, 31);  Map = $null;   Legend = 'エラー (4xx)';     Dash = $false; Rank = 2 }
-    [pscustomobject]@{ Key = 'Throttle'; Aliases = @('Throttled', 'スロットル', 'スロットリング'); Rgb = @(141, 122, 30);  Map = $null;   Legend = 'スロットル (429)'; Dash = $false; Rank = 3 }
-    [pscustomobject]@{ Key = 'Fault';    Aliases = @('障害');                                    Rgb = @(158, 42, 43);   Map = $null;   Legend = '障害 (5xx)';       Dash = $false; Rank = 4 }
-    [pscustomobject]@{ Key = 'Pending';  Aliases = @('Partial', '保留中', '部分的');              Rgb = @(118, 118, 118); Map = 'Faint'; Legend = '処理中 (破線)';    Dash = $true;  Rank = 1 }
+    [pscustomobject]@{ Key = 'OK';       Aliases = @('正常');                                    Rgb = $null;            Map = 'MapOk'; Legend = '正常 (OK)';                  Dash = $false; Rank = 0 }
+    [pscustomobject]@{ Key = 'Error';    Aliases = @('エラー');                                  Rgb = @(180, 105, 31);  Map = $null;   Legend = 'エラー (Error・4xx)';        Dash = $false; Rank = 2 }
+    [pscustomobject]@{ Key = 'Throttle'; Aliases = @('Throttled', 'スロットル', 'スロットリング'); Rgb = @(141, 122, 30);  Map = $null;   Legend = 'スロットル (Throttle・429)'; Dash = $false; Rank = 3 }
+    [pscustomobject]@{ Key = 'Fault';    Aliases = @('障害');                                    Rgb = @(158, 42, 43);   Map = $null;   Legend = '障害 (Fault・5xx)';          Dash = $false; Rank = 4 }
+    [pscustomobject]@{ Key = 'Pending';  Aliases = @('Partial', '保留中', '部分的');              Rgb = @(118, 118, 118); Map = 'Faint'; Legend = '処理中 (破線)';              Dash = $true;  Rank = 1 }
 )
 $script:XRayStatusByKey = @{}
 foreach ($sd in $script:XRayStatusDefs) { $script:XRayStatusByKey[$sd.Key] = $sd }
@@ -1390,6 +1338,14 @@ function Get-XRayTheme {
     foreach ($sd in $script:XRayStatusDefs) {
         if ($null -ne $sd.Rgb) { $statusFill[$sd.Key] = & $c $sd.Rgb[0] $sd.Rgb[1] $sd.Rgb[2] }
     }
+    # 呼び出し元の役割の色 (XRayRoleDefs)。Tint はその色を白で薄めた色 (サービスの円の中と、応答待ちの帯)
+    $roleFill = @{}; $roleTint = @{}; $roleWait = @{}
+    foreach ($rd in (Get-XRayRoleDefs)) {
+        $r0 = $rd.Rgb[0]; $g0 = $rd.Rgb[1]; $b0 = $rd.Rgb[2]
+        $roleFill[$rd.Key] = & $c $r0 $g0 $b0
+        $roleTint[$rd.Key] = & $c ([int](255 - (255 - $r0) * 0.10)) ([int](255 - (255 - $g0) * 0.10)) ([int](255 - (255 - $b0) * 0.10))
+        $roleWait[$rd.Key] = & $c ([int](255 - (255 - $r0) * 0.35)) ([int](255 - (255 - $g0) * 0.35)) ([int](255 - (255 - $b0) * 0.35))
+    }
     return @{
         Font        = 'Meiryo UI'
         FontSize    = 10
@@ -1402,13 +1358,17 @@ function Get-XRayTheme {
         GroupFill   = (& $c 246 246 246)    # セグメント行 (サービスの区切り)
         Rule        = (& $c 191 191 191)    # 罫線 (濃)
         Hair        = (& $c 228 228 228)    # 罫線 (淡)
-        Tick        = (& $c 236 236 236)    # タイムラインの目盛り線
         InProgress  = (& $c 222 222 222)
         MapOk       = (& $c 46 125 50)      # トレースマップの正常 (コンソールの緑の枠に合わせる)
         MapInferred = (& $c 234 234 234)    # トレースマップの記録のない呼び出し先 (推論ノード) の塗り
-        MapCanvas   = (& $c 248 248 248)    # トレースマップの地 (固定表示する行の背景。名前やラベルの背景も同じ色)
+        MapCanvas   = (& $c 248 248 248)    # トレースマップの地 (図の領域の背景。名前や数字の背景も同じ色)
         MapEdge     = (& $c 140 140 140)    # トレースマップの矢印 (正常)
+        MapTrack    = (& $c 226 226 226)    # トレースマップの時間の帯の地 (トレースの開始〜終了)
+        MapBusy     = (& $c 107 107 107)    # トレースマップの時間の帯 (DB 以外の呼び出し先・AWS のサービス)
         StatusFill  = $statusFill           # 状態の塗り (XRayStatusDefs の Rgb)
+        RoleFill    = $roleFill             # 呼び出し元の役割の色 (XRayRoleDefs の Rgb)
+        RoleTint    = $roleTint
+        RoleWait    = $roleWait
     }
 }
 

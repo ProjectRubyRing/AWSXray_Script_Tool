@@ -29,7 +29,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'XRayCommon.ps1')
+. "$PSScriptRoot\XRayCommon.ps1"
 
 $root = Get-ToolRoot
 $cfg = Get-ToolConfig

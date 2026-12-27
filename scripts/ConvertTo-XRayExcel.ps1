@@ -33,8 +33,14 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'XRayCommon.ps1')
-. (Join-Path $PSScriptRoot 'XRayTraceWorkbook.ps1')
+# 性能: C# のコンパイルと、関数の初回の実行を裏で始めておき、その間に残りのスクリプトを読み込む (XRayNative.ps1、XRayWarmUp.ps1)。
+# ここでは Join-Path などのコマンドを使わない (最初のコマンドで起きるモジュールの読み込みに 0.2〜0.4 秒かかり、裏で始めるのがその分遅れる)
+. "$PSScriptRoot\XRayNative.ps1"
+Start-XRayNativeCompile
+Start-XRayWarmUp 'Map', 'Book'
+. "$PSScriptRoot\XRayCommon.ps1"
+. "$PSScriptRoot\XRayTraceWorkbook.ps1"
+Open-XRayWarmUpGate
 
 $inputWasExplicit = $PSBoundParameters.ContainsKey('InputDir')
 if ($Clipboard -and ($inputWasExplicit -or $PSBoundParameters.ContainsKey('Path'))) {
@@ -47,7 +53,7 @@ if (-not $InputDir) { $InputDir = Join-Path (Join-Path $root 'input') 'json' }
 if (-not $OutputPath) { $OutputPath = Join-Path (Join-Path $root 'output') ('XRay_Trace_{0:yyyyMMdd_HHmmss_fff}.xlsx' -f (Get-Date)) }
 $OutputPath = Resolve-ToolPath $OutputPath
 if ([IO.Path]::GetExtension($OutputPath) -ne '.xlsx') { throw '出力には .xlsx ファイルを指定してください。' }
-if (-not $Force -and (Test-Path -LiteralPath $OutputPath)) { throw "既存の出力を上書きしません。別名を指定するか -Force を使ってください: $OutputPath" }
+if (-not $Force -and (Test-Path -LiteralPath $OutputPath)) { throw "同じ名前のファイルが既にあります。別の名前を指定するか、上書きする場合は -Force を付けてください: $OutputPath" }
 if ($Buckets -le 0) { $Buckets = [int]$cfg.TimelineBuckets }
 if ($Buckets -lt 10) { $Buckets = 10 }
 if ($Buckets -gt 200) { $Buckets = 200 }
@@ -78,7 +84,7 @@ if ($Clipboard) {
             if ($seenPaths.Add($item.FullName)) { $files.Add($item) }
         } else {
             $failed.Add($full)
-            Write-Warning "見つかりません: $full"
+            Write-Warning "ファイルまたはフォルダが見つかりません: $full"
         }
     }
     if ($files.Count -eq 0) { Write-Host '変換できるファイル (*.json / *.txt) がありません。' -ForegroundColor Yellow; exit 1 }
@@ -134,7 +140,7 @@ try {
             # よくある取り違え: トレース一覧 (input\tracelist 用) を Raw data として渡した。JSON の解析エラーではなく正しい手順を案内する
             if (-not $Clipboard -and (Get-ClipboardContentKind $text) -eq 'tracelist') {
                 $failed.Add($f.Name)
-                Write-Host ("  [解析NG] {0} : トレース一覧のようです。input\tracelist に置いて 3_FormatTraceList.bat で整形してください。" -f $f.Name) -ForegroundColor Red
+                Write-Host ("  [読み込み失敗] {0} : トレース一覧のようです。input\tracelist に置いて 3_FormatTraceList.bat で整形してください。" -f $f.Name) -ForegroundColor Red
                 continue
             }
             $parsed = ConvertFrom-JsonText $text
@@ -165,20 +171,21 @@ try {
                     Write-Warning ('{0} : トレース {1} : {2}' -f $f.Name, $t.TraceId, $_.Exception.Message)
                 }
             }
-            if ($okCount -gt 0) { Write-Host ("  [解析OK] {0} ({1}/{2} トレース)" -f $f.Name, $okCount, $traces.Count) }
+            if ($okCount -gt 0) { Write-Host ("  [読み込み] {0} ({1}/{2} トレース)" -f $f.Name, $okCount, $traces.Count) }
         } catch {
             $failed.Add($f.Name)
-            Write-Host ("  [解析NG] {0} : {1}" -f $f.Name, $_.Exception.Message) -ForegroundColor Red
+            Write-Host ("  [読み込み失敗] {0} : {1}" -f $f.Name, $_.Exception.Message) -ForegroundColor Red
         }
     }
 } finally {
     $sha.Dispose()
 }
-if ($models.Count -eq 0) { Write-Host '出力可能なトレースがありません。' -ForegroundColor Red; exit 2 }
+if ($models.Count -eq 0) { Write-Host '読み込めたトレースがないため、ブックを作成しませんでした。理由は上のメッセージを確認してください。' -ForegroundColor Red; exit 2 }
 
 $OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -WriteWorkbook {
     param($savePath)
-    [void](Export-XRayTraceWorkbook -Models $models -OutputPath $savePath -Buckets $Buckets -NoIndex:$NoIndex -NoDetails:$NoDetails -NoTraceMap:($NoTraceMap -or -not [bool]$cfg.TraceMap) -Region ([string]$cfg.Region))
+    [void](Export-XRayTraceWorkbook -Models $models -OutputPath $savePath -Buckets $Buckets -NoIndex:$NoIndex -NoDetails:$NoDetails -NoTraceMap:($NoTraceMap -or -not [bool]$cfg.TraceMap) -Region ([string]$cfg.Region) `
+            -RoleNames @{ Front = $cfg.FrontServices; Back = $cfg.BackServices; Client = $cfg.ClientServices })
 }
 Write-Host ("完了: {0}" -f $OutputPath) -ForegroundColor Green
 if ($failed.Count -gt 0) { Write-Host ("処理できなかった入力: {0}" -f ($failed -join ', ')) -ForegroundColor Yellow }

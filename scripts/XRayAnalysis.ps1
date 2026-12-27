@@ -19,6 +19,23 @@ $script:XRayCategoryDefs = @(
 )
 $script:XRayInProgressCode = 9
 
+# ---------------------------------------------------------------- 呼び出し元の役割 (トレースマップの色分け)
+# DB への呼び出しを「どこから呼んだか」で色分けする。サービスの円の札・DB への矢印・時間の内訳は、すべてこの表の色と名前を使う。
+#  Front:   入口のリクエストを最初に受けるサービス / Back: 他のサービスから呼ばれるサービス / Client: どのサービスも通らない、クライアントからの直接の呼び出し
+#  Other:   役割が決まらない呼び出し元 (API Gateway などの AWS のサービス、呼び出し元の記録がないもの)
+# Rgb: 互いに・状態の色 (緑・橙・黄土・赤)・分類の色・灰色の線と見分けがつき、色覚の違い (1 型・2 型) があっても区別でき、
+#   白い文字を載せても読める組を計算で選んだ (OKLab の距離: 互いに 15 以上、色覚の違いを模擬しても 10 以上。白文字とのコントラスト比 4.5 以上)。
+# Dash: 色だけに頼らないよう、クライアントからの直接の呼び出しは破線にする (図には必ず「フロント → DB」などの文字も添える)
+$script:XRayRoleDefs = @(
+    [pscustomobject]@{ Key = 'Front';  Label = 'フロント';     Rgb = @(19, 90, 228);  Dash = $false }
+    [pscustomobject]@{ Key = 'Back';   Label = 'バック';       Rgb = @(216, 27, 122); Dash = $false }
+    [pscustomobject]@{ Key = 'Client'; Label = 'クライアント'; Rgb = @(0, 128, 160);  Dash = $true }
+    [pscustomobject]@{ Key = 'Other';  Label = 'その他';       Rgb = @(90, 90, 90);   Dash = $false }
+)
+$script:XRayRoleByKey = @{}
+foreach ($rd in $script:XRayRoleDefs) { $script:XRayRoleByKey[$rd.Key] = $rd }
+function Get-XRayRoleDefs { return $script:XRayRoleDefs }
+
 function Get-XRayCategoryDefs { return $script:XRayCategoryDefs }
 
 $script:XRayCategoryByKey = @{}
@@ -39,7 +56,8 @@ $script:XRayDbContextRegex = '(?i)jdbc|sql|datasource|data\s*source|(?:^|[^a-z])
 $script:XRayNonDbContextRegex = '(?i)http|jetty|netty|grpc|webdriver|chromedriver|thread\s*pool'
 # 大文字小文字は区別する。Java の init / restore メソッドを Lambda の初期化と取り違えない。
 $script:XRayInitRegex = '^(?:Initialization|Init|Restore|Cold\s*Start)\z'
-$script:XRayManagedOriginRegex = '^AWS::(?:ApiGateway|CloudFront|Lambda\z|ElasticLoadBalancing|AppSync|StepFunctions|SNS|SQS|EventBridge|AppRunner::Service\z)'
+# AWS::AppRunner::Service は含めない: App Runner で動く利用者自身のアプリが発行するセグメントの origin (ECS・EKS のコンテナと同じ)
+$script:XRayManagedOriginRegex = '^AWS::(?:ApiGateway|CloudFront|Lambda\z|ElasticLoadBalancing|AppSync|StepFunctions|SNS|SQS|EventBridge)'
 
 # 性能: ノードごとに何度も使う正規表現は一度だけ作る (毎回パターン文字列とオプションから引かない)。
 # 大文字小文字の無視はカルチャに依存させない (トルコ語ロケールの I/ı などで判定が変わらないように)。
@@ -52,6 +70,33 @@ $script:XRayInitRx = [regex]::new($script:XRayInitRegex, [System.Text.RegularExp
 $script:XRayManagedOriginRx = [regex]::new($script:XRayManagedOriginRegex)
 # 分類で参照する属性キー (db.* / code.*)。X-Ray の annotation キーはドットを使えない (OpenTelemetry の "db.system" は "db_system")
 $script:XRayAttrKeyRx = [regex]::new('^(?:db|code)[._]', $script:XRayRxIgnoreCase)
+
+function Test-XRayCallSegment {
+    # 呼び出しそのものを表すセグメントか (呼び出し先であって、サービスではない)。Category を付けた後のノードに使う。
+    #  - X-Ray が補った推論セグメント (inferred)
+    #  - 親の無い呼び出し: OpenTelemetry の CLIENT スパンなどは、親が無いとサブセグメントではなくセグメントとして記録される。
+    #    namespace (aws / remote) はサブセグメントの項目なので、サービスのセグメントには付かない。
+    #    origin は呼び出しを記録した側 (コンテナなど) の種類で、呼び出し先の種類ではない
+    param($Node)
+    $doc = $Node.Doc
+    if ($doc['inferred'] -is [bool] -and $doc['inferred']) { return $true }
+    $ns = [string]$doc['namespace']
+    return $ns -eq 'aws' -or $ns -eq 'remote' -or ($Node.Category -eq 'DbQuery' -and $Node.Children.Count -eq 0)
+}
+
+function Get-XRayRecorderName {
+    # 呼び出しを記録したサービスの名前: OpenTelemetry のリソース属性 service.name (X-Ray では metadata の otel.resource.service.name になる)。無ければ空文字
+    param($Node)
+    $meta = $Node.Doc['metadata']
+    if ($meta -isnot [System.Collections.IDictionary]) { return '' }
+    foreach ($ns in $meta.psbase.Keys) {
+        $values = $meta[$ns]
+        if ($values -isnot [System.Collections.IDictionary]) { continue }
+        $name = $values['otel.resource.service.name']
+        if ($name -is [string] -and $name.Trim()) { return $name.Trim() }
+    }
+    return ''
+}
 
 function Get-XRayAttributeIndexes {
     # annotations / metadata のうち、分類と SQL の照合に使う db.* / code.* の キー→値 を、ノードごとに 1 段の索引にする
@@ -141,6 +186,14 @@ function Set-XRayNodeCategories {
             }
             elseif ($n.Origin -and $n.Origin -match $rxManaged) { $n.Category = 'Remote' }
             elseif ($hasDbAttr) { $n.Category = 'DbQuery' }
+            else {
+                # 親の無い呼び出しがセグメントとして記録されたもの (Test-XRayCallSegment)
+                $segNs = [string]$doc['namespace']
+                if ($segNs -eq 'aws' -or $segNs -eq 'remote') {
+                    $n.Category = 'Remote'
+                    if ($segNs -eq 'aws' -and $trimmedName -match '^(?:amazon ?)?dynamodb(?:v2)?\z') { $n.Category = 'DbQuery' }
+                }
+            }
             continue
         }
 
@@ -381,7 +434,14 @@ function Invoke-XRayTraceAnalysis {
         $cat = $n.Category
         $notes = @()
         if ($n.HierarchyNote) { $notes += $n.HierarchyNote }
-        if ($n.SelfIncomplete) { $notes += '子の時間範囲が不明なため、自己時間は未集計' }
+        if ($n.Kind -eq 'Segment' -and $null -eq $n.Parent -and -not $n.ParentId -and (Test-XRayCallSegment $n)) {
+            # トレースマップでは Client からの直接の呼び出しになる。どこから呼んだかの手がかりとして、記録したサービスの名前を添える
+            $note = 'どのサービスの処理にも属さない呼び出し (親の記録がなく、呼び出しだけが 1 つのセグメントになっている)'
+            $recorder = Get-XRayRecorderName $n
+            if ($recorder) { $note += '。記録したサービス: ' + $recorder }
+            $notes += $note
+        }
+        if ($n.SelfIncomplete) { $notes += '子の開始・終了の時刻がそろわないため、自己時間を計算できません' }
         if ($null -ne $outer[$i] -and ($cat -eq 'DbQuery' -or $cat -eq 'DbBorrow' -or $cat -eq 'DbConnect')) {
             $notes += ('外側の{0} (No.{1}) の内側 (件数・合計は外側で 1 回と数える)' -f $byKey[$cat].Label, $outer[$i].Row)
         }
@@ -410,6 +470,7 @@ function Invoke-XRayTraceAnalysis {
         $stats[$d.Key] = [pscustomobject]@{ Key = $d.Key; Count = 0; Events = 0; TimedEvents = 0; SelfCount = 0; SelfMs = 0.0; DurationMs = 0.0; MaxMs = $null }
     }
     $slow = 0; $selfMissing = 0
+    $queries = [System.Collections.Generic.List[object]]::new()   # DB クエリ (同じ分類の入れ子は外側だけ)
     for ($i = 0; $i -lt $count; $i++) {
         $n = $nodes[$i]
         $st = $stats[$n.Category]
@@ -420,6 +481,7 @@ function Invoke-XRayTraceAnalysis {
         } else { $selfMissing++ }
         if ($null -ne $outer[$i]) { continue }
         if ($n.SlowBorrow) { $slow++ }
+        if ($n.Category -eq 'DbQuery') { $queries.Add($n) }
         $st.Events++
         if ($null -ne $n.DurationMs) {
             $st.TimedEvents++
@@ -434,6 +496,7 @@ function Invoke-XRayTraceAnalysis {
             SelfTotalMs  = $selfTotal
             SelfMissing  = $selfMissing
             DbEvents     = $events
+            DbQueries    = $queries
             SlowBorrows  = $slow
             SlowBorrowMs = $SlowBorrowMs
         })

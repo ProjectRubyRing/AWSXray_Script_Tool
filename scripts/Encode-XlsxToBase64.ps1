@@ -31,7 +31,7 @@ $InputPath = Resolve-LocalPath $InputPath
 if (-not $OutputPath) { $OutputPath = $InputPath + '.base64.txt' }
 $OutputPath = Resolve-LocalPath $OutputPath
 if ([string]::Equals($InputPath, $OutputPath, [StringComparison]::OrdinalIgnoreCase)) { throw '入力と出力に同じパスは指定できません。' }
-if (-not $Force -and (Test-Path -LiteralPath $OutputPath)) { throw '既存出力を上書きする場合は -Force を指定してください。' }
+if (-not $Force -and (Test-Path -LiteralPath $OutputPath)) { throw '同じ名前のファイルが既にあります。上書きする場合は -Force を付けてください。' }
 if (-not (Test-Path -LiteralPath $InputPath -PathType Leaf)) { throw "入力ファイルがありません: $InputPath" }
 if ($LineLength -lt 4) { throw 'LineLength は4以上にしてください。' }
 $LineLength = $LineLength - ($LineLength % 4)

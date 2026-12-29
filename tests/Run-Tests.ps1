@@ -11,8 +11,7 @@
 param([ValidateRange(1, 64)][int]$Shards = 1, [ValidateRange(1, 64)][int]$Shard = 1)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-. (Join-Path $root 'scripts\XRayCommon.ps1'.Replace('\', [IO.Path]::DirectorySeparatorChar))
-. (Join-Path $root 'scripts\XRayTraceWorkbook.ps1'.Replace('\', [IO.Path]::DirectorySeparatorChar))
+. (Join-Path $root 'scripts\XRayCore.ps1'.Replace('\', [IO.Path]::DirectorySeparatorChar))
 
 $script:pass = 0; $script:fail = 0; $script:itIndex = 0
 function It {
@@ -1898,7 +1897,7 @@ try {
             "1-67571503-00112233445566778899aa03`tThrottled`t14 ms",
             "1-67571503-00112233445566778899aa04`t部分的`t15 ms"
         ) -join "`r`n"), (New-Object Text.UTF8Encoding($false)))
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $in -OutputPath $out -NoOpen *>&1 | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $in -OutputPath $out -NoOpen *>&1 | Out-Null
         $e = Read-XlsxEntries $out
         $st = [xml]$e['xl/styles.xml']
         $dxfFill = @{}
@@ -2423,7 +2422,7 @@ try {
             '1-67571503-00112233445566778899aac2,GET,/avg,10.5 ms'
         ))
         $out = Join-Path $outDir 'avg-midpoint.xlsx'
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $p -OutputPath $out -NoOpen | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $p -OutputPath $out -NoOpen | Out-Null
         Assert-Equal 0 $LASTEXITCODE
         $avgCell = Get-XlsxCell (Read-XlsxWorkbook $out).sheets[1] 2 6
         Assert-Equal 10.25 ([double]$avgCell.v) 'average kept (Excel shows 10.3, as AVERAGE of the list does)'
@@ -2436,7 +2435,7 @@ try {
             '1-67571503-00112233445566778899aac3,GET,/exact,34', '1-67571503-00112233445566778899aac4,GET,/exact,8',
             "1-67571503-00112233445566778899aac7,GET,/huge,$big", "1-67571503-00112233445566778899aac8,GET,/huge,$big"
         ))
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $p -OutputPath $out -Force -NoOpen | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $p -OutputPath $out -Force -NoOpen | Out-Null
         $s2 = (Read-XlsxWorkbook $out).sheets[1]
         Assert-Equal 'GET /exact' (Get-XlsxCell $s2 2 1).v 'first key'
         Assert-Equal '14.5' ([string](Get-XlsxCell $s2 2 6).v) 'exact average'
@@ -2444,10 +2443,10 @@ try {
         $huge = [double](Get-XlsxCell $s2 3 6).v
         Assert-True ($huge -gt 9.9e307 -and $huge -lt 1.1e308) ('overflow fallback average: {0}' -f $huge)
     }
-    It 'ConvertTo-XRayExcel.ps1 をサンプルで最後まで実行できる' {
+    It 'XRayTool.ps1 Convert をサンプルで最後まで実行できる' {
         $inDir = Join-Root 'samples'
         $out = Join-Path $outDir 'trace.xlsx'
-        & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $inDir -OutputPath $out -NoOpen | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') Convert -InputDir $inDir -OutputPath $out -NoOpen | Out-Null
         Assert-Equal 3 $LASTEXITCODE 'samples contains traces + 2 tracelist txt files'
         $jo = Read-XlsxWorkbook $out
         Assert-Equal 'Index' $jo.sheets[0].name 'index sheet'
@@ -2475,7 +2474,7 @@ try {
         $tool = Join-Path $outDir 'freshclone'
         New-Item -ItemType Directory -Path $tool | Out-Null
         Copy-Item -LiteralPath (Join-Root 'scripts') -Destination $tool -Recurse
-        $log = & (Join-Path (Join-Path $tool 'scripts') 'ConvertTo-XRayExcel.ps1') -NoOpen *>&1 | Out-String
+        $log = & (Join-Path (Join-Path $tool 'scripts') 'XRayTool.ps1') Convert -NoOpen *>&1 | Out-String
         Assert-Equal 1 $LASTEXITCODE 'exit code (no JSON yet)'
         Assert-True (Test-Path -LiteralPath (Join-Path (Join-Path $tool 'input') 'json') -PathType Container) 'input\json created'
         Assert-True ($log.Contains('JSON ファイルが見つかりません')) 'guidance shown'
@@ -2492,7 +2491,7 @@ try {
             $in = Join-Path $outDir $cs.Name
             $out = Join-Path $outDir ($cs.Name + '.xlsx')
             [IO.File]::WriteAllText($in, $cs.Text, (New-Object Text.UTF8Encoding($false)))
-            & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $in -OutputPath $out -NoOpen *>&1 | Out-Null
+            & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $in -OutputPath $out -NoOpen *>&1 | Out-Null
             Assert-True (Test-Path -LiteralPath $out) ($cs.Name + ' output created')
             $sh = (Read-XlsxWorkbook $out).sheets[0]
             $id = (Get-XlsxCell $sh 2 2).v
@@ -2514,7 +2513,7 @@ try {
             "...cfifcaa6065bc2f6c06c6684`tOK`t356 ms`tGET`thttps://example.com/b",
             "1-675714ff-aabbcc...`tError`t12 ms`tGET`thttps://example.com/c"
         ) -join "`r`n"))
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $in -OutputPath $out -NoOpen *>&1 | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $in -OutputPath $out -NoOpen *>&1 | Out-Null
         $sh = (Read-XlsxWorkbook $out).sheets[0]
         $ids = @($sh.cells | Where-Object { $_.r -gt 1 -and $_.c -eq 2 } | Sort-Object r | ForEach-Object { Get-CellText $_.v })
         Assert-Equal 4 $ids.Count 'rows'
@@ -2539,7 +2538,7 @@ try {
         $id2 = '1-abcdefab-1111111111111111abcdefab'
         [IO.File]::WriteAllLines($csv, @('Trace ID,Status', "$id1,OK", "$id2,OK",
             '1-12345678...,OK', '1-ABCDEFAB⋯EFAB,OK', '…abcdefab,OK', '...0ABCDEFAB,OK', '…0abcdefab,OK'))
-        & (Join-Path $tool 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $out -NoOpen *>&1 | Out-Null
+        & (Join-Path $tool 'scripts\XRayTool.ps1') FormatList -InputPath $csv -OutputPath $out -NoOpen *>&1 | Out-Null
         Assert-Equal 0 $LASTEXITCODE
         $sheet = (Read-XlsxWorkbook $out).sheets[0]
         $links = @(Get-SheetLinks $sheet | Sort-Object r)
@@ -2555,16 +2554,16 @@ try {
             [IO.File]::WriteAllText($bad, $body)
             $out = Join-Path $outDir (($body -replace '[^A-Za-z]', '_') + '.xlsx')
             $files = @($bad, (Join-Root 'samples\sample_tracelist_tab.txt'))
-            $log = & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $files -OutputPath $out -NoOpen *>&1 | Out-String
+            $log = & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $files -OutputPath $out -NoOpen *>&1 | Out-String
             Assert-Equal 3 $LASTEXITCODE 'partial result'
             Assert-True ($log.Contains('no-records.txt') -and $log.Contains('有効な行がありません')) 'missing records warning'
             $sheet = (Read-XlsxWorkbook $out).sheets[0]
             Assert-Equal 4 @(Get-SheetLinks $sheet).Count 'valid file'
         }
     }
-    It 'Format-TraceList.ps1 をサンプルで最後まで実行できる' {
+    It 'XRayTool.ps1 FormatList をサンプルで最後まで実行できる' {
         $out = Join-Path $outDir 'list.xlsx'
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Root 'samples') -OutputPath $out -NoOpen | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath (Join-Root 'samples') -OutputPath $out -NoOpen | Out-Null
         Assert-Equal 0 $LASTEXITCODE
         $j = Read-XlsxWorkbook $out
         Assert-Equal 'TableStyleMedium1' $j.sheets[0].tables[0].style 'monotone table'
@@ -2573,14 +2572,14 @@ try {
         # 長い URL に合わせて URL 列(Col 7)が 60 より広く自動調整されること
         Assert-True ($j.sheets[0].colWidths[7] -ge 68) ("url col width {0}" -f $j.sheets[0].colWidths[7])
     }
-    It 'Format-TraceList.ps1 で時刻(20:50:35)をIPv6と誤認せず、カンマ付き時間や分を解析できる' {
+    It 'XRayTool.ps1 FormatList で時刻(20:50:35)をIPv6と誤認せず、カンマ付き時間や分を解析できる' {
         $txt = Join-Path $outDir 'edge_list.txt'
         $out = Join-Path $outDir 'edge_list.xlsx'
         [IO.File]::WriteAllLines($txt, @(
             "1-67571503-00112233445566778899aab1`tOK`t3 min ago`t20:50:35`t200`t1,250 ms`t1.5 min`tGET`thttps://example.com/a`t2001:db8::1",
             "1-67571503-00112233445566778899aab2`tOK`t20:50:36`t200`t< 1 ms`t2.5 s`tGET`thttps://example.com/b"
         ))
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $txt -OutputPath $out -NoOpen | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $txt -OutputPath $out -NoOpen | Out-Null
         $sh = (Read-XlsxWorkbook $out).sheets[0]
         Assert-Equal 1250 (Get-XlsxCell $sh 2 9).v 'comma ms'
         Assert-Equal 90000 (Get-XlsxCell $sh 2 10).v 'min to ms'
@@ -2600,7 +2599,7 @@ try {
         )
         [IO.File]::WriteAllLines($csv, $lines)
         $out = Join-Path $outDir 'csv.xlsx'
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $out -NoOpen
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $csv -OutputPath $out -NoOpen
         $j = Read-XlsxWorkbook $out
         $sh = $j.sheets[0]
         Assert-Equal 'https://example.com/Orders?q=a,b' (Get-XlsxCell $sh 2 7).v 'quoted URL'
@@ -2617,7 +2616,7 @@ try {
             '1-67571503-00112233445566778899aabe,keep,-10,20,GET,https://example.com/',
             '1-67571503-00112233445566778899aabf,keep,10,20,GET,https://example.com/'
         ))
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $out -NoOpen
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $csv -OutputPath $out -NoOpen
         Assert-Equal 3 $LASTEXITCODE
         $j = Read-XlsxWorkbook $out
         Assert-True ($null -eq (Get-XlsxCell $j.sheets[0] 2 9)) 'invalid time becomes null'
@@ -2631,7 +2630,7 @@ try {
         $src = Join-Path $outDir 'same-path.xlsx'
         [IO.File]::WriteAllText($src, 'original')
         $threw = $false
-        try { & (Join-Root 'scripts\Encode-XlsxToBase64.ps1') -InputPath $src -OutputPath $src -Force }
+        try { & (Join-Root 'scripts\XRayTool.ps1') EncodeBase64 -InputPath $src -OutputPath $src -Force }
         catch { $threw = $true }
         Assert-True $threw 'same path rejected'
         Assert-Equal 'original' ([IO.File]::ReadAllText($src))
@@ -2640,7 +2639,7 @@ try {
         $input = Join-Path $outDir 'multiline.txt'
         $out = Join-Path $outDir 'multiline.xlsx'
         [IO.File]::WriteAllLines($input, @('1-67571503-00112233445566778899aabe', 'OK', '14 ms', 'https://example.com/1-67571503-00112233445566778899aabf', '200'))
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $input -OutputPath $out -NoOpen
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $input -OutputPath $out -NoOpen
         $sh = (Read-XlsxWorkbook $out).sheets[0]
         Assert-Equal 1 @($sh.cells | Where-Object { $_.r -gt 1 -and $_.c -eq 2 -and $_.v }).Count 'trace rows'
         Assert-Equal 200 (Get-XlsxCell $sh 2 8).v 'HTTP code'
@@ -2650,7 +2649,7 @@ try {
         [void][IO.Directory]::CreateDirectory($inDir)
         [IO.File]::WriteAllText((Join-Path $inDir 'mixed.json'), '{"Traces":[{"Id":"bad","Segments":[{"Document":"{"}]},{"Id":"good","Segments":[{"Document":{"id":"good","start_time":1,"end_time":2}}]}]}')
         $out = Join-Path $outDir 'partial.xlsx'
-        & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $inDir -OutputPath $out -NoOpen
+        & (Join-Root 'scripts\XRayTool.ps1') Convert -InputDir $inDir -OutputPath $out -NoOpen
         Assert-Equal 3 $LASTEXITCODE 'partial exit status'
         $j = Read-XlsxWorkbook $out
         Assert-Equal 2 $j.sheets.Count 'index + one trace'
@@ -2661,7 +2660,7 @@ try {
         [void][IO.Directory]::CreateDirectory($inDir)
         [IO.File]::WriteAllText((Join-Path $inDir 'trace.json'), '{"id":"a","name":"app","start_time":1,"end_time":2,"metadata":{"default":{"unused_attribute":"value_only_in_details"}}}')
         $out = Join-Path $outDir 'nodetails.xlsx'
-        & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $inDir -OutputPath $out -NoDetails -NoOpen
+        & (Join-Root 'scripts\XRayTool.ps1') Convert -InputDir $inDir -OutputPath $out -NoDetails -NoOpen
         $wb = Read-XlsxWorkbook $out
         Assert-Equal 'Index' $wb.sheets[0].name 'index kept'
         $vals = @($wb.sheets[1].cells | ForEach-Object { [string]$_.v })
@@ -2678,10 +2677,10 @@ try {
            '1-67571503-00112233445566778899aaa3,Error,GET,/path,,800 ms',
            '1-67571503-00112233445566778899aaa4,Throttle,GET,/path,90 ms,90 ms'
         ))
-        $outil = Join-Root 'scripts\Format-TraceList.ps1'
+        $outil = Join-Root 'scripts\XRayTool.ps1'
         foreach ($sort in @('ResponseTime','Duration')) {
             $out = Join-Path $outDir ($sort + '.xlsx')
-            & $outil -InputPath $p -OutputPath $out -SortBy $sort -NoOpen
+            & $outil FormatList -InputPath $p -OutputPath $out -SortBy $sort -NoOpen
             $j = Read-XlsxWorkbook $out
             $ids = @($j.sheets[0].cells | Where-Object { $_.r -gt 1 -and $_.c -eq 2 } | Sort-Object r | ForEach-Object { $t = Get-CellText $_.v; $t.Substring($t.Length - 1) })
             if ($sort -eq 'ResponseTime') { Assert-Equal '2413' ($ids -join '') }
@@ -2717,7 +2716,7 @@ try {
         $out = Join-Path $outDir 'existing.xlsx'
         [IO.File]::WriteAllText($out, 'keep')
         $threw = $false
-        try { & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Root 'samples') -OutputPath $out -NoOpen }
+        try { & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath (Join-Root 'samples') -OutputPath $out -NoOpen }
         catch { $threw = $true }
         Assert-True $threw 'existing path rejected'
         Assert-Equal 'keep' ([IO.File]::ReadAllText($out))
@@ -2763,7 +2762,7 @@ try {
         $csv = Join-Path $tool 'list.csv'
         [IO.File]::WriteAllLines($csv, @('Trace ID,Status','...abcdefab,OK'))
         $out = Join-Path $tool 'report.xlsx'
-        & (Join-Path $tool 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $out -NoOpen
+        & (Join-Path $tool 'scripts\XRayTool.ps1') FormatList -InputPath $csv -OutputPath $out -NoOpen
         $sh = (Read-XlsxWorkbook $out).sheets[0]
         $shLinks = @(Get-SheetLinks $sh)
         Assert-Equal 1 $shLinks.Count
@@ -2772,7 +2771,7 @@ try {
         $second = @{ Id = $otherId; Segments = @(@{ Document = @{ id = 't' } }) } | ConvertTo-Json -Depth 8
         [IO.File]::WriteAllText((Join-Path $raw 'notepad.txt'), $second)
         $ambiguousOut = Join-Path $tool 'ambiguous.xlsx'
-        & (Join-Path $tool 'scripts\Format-TraceList.ps1') -InputPath $csv -OutputPath $ambiguousOut -NoOpen
+        & (Join-Path $tool 'scripts\XRayTool.ps1') FormatList -InputPath $csv -OutputPath $ambiguousOut -NoOpen
         $ambiguous = (Read-XlsxWorkbook $ambiguousOut).sheets[0]
         Assert-Equal 0 @(Get-SheetLinks $ambiguous).Count 'the raw .txt adds a second matching ID'
         Assert-True ((Get-XlsxCell $ambiguous 2 14).v -like '*一致する候補が 2 件*') 'ambiguity reported'
@@ -2784,7 +2783,7 @@ try {
         $dest = Join-Path $stash ($id + '.json')
         [IO.File]::WriteAllText($dest, 'original')
         function Get-Clipboard { param([switch]$Raw) 'Raw data [JSON] {"trace_id":"1-67571503-00112233445566778899aabe","id":"a","start_time":1,"end_time":2} Copied!' }
-        & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -OutputDir $stash -Once
+        & (Join-Root 'scripts\XRayTool.ps1') SaveClipboard -OutputDir $stash -Once
         Assert-Equal 0 $LASTEXITCODE
         Assert-Equal 'original' ([IO.File]::ReadAllText($dest))
         Assert-Equal 2 @(Get-ChildItem -LiteralPath $stash -Filter '*.json').Count
@@ -2794,12 +2793,12 @@ try {
         $segment = '{"trace_id":"t","id":"a","start_time":1}'
         function Get-Clipboard { param([switch]$Raw) $clip }
         foreach ($clip in @("[$segment,42]", "[$segment", ('{"Traces":[{"Segments":[' + $segment + ']}]'))) {
-            & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -Once -OutputDir $stash
+            & (Join-Root 'scripts\XRayTool.ps1') SaveClipboard -Once -OutputDir $stash
             Assert-Equal 1 $LASTEXITCODE 'invalid clipboard rejected'
         }
         Assert-Equal 0 @(Get-ChildItem $stash -File).Count
         $clip = "Raw data [JSON] [$segment] Copied!"
-        & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -Once -OutputDir $stash
+        & (Join-Root 'scripts\XRayTool.ps1') SaveClipboard -Once -OutputDir $stash
         Assert-Equal 0 $LASTEXITCODE
         Assert-Equal "[$segment]" ([IO.File]::ReadAllText((Join-Path $stash 't.json')))
     }
@@ -2810,23 +2809,23 @@ try {
         $lines = @($header, "...abcdefab`tGET`t/items`t2 ms", $header, "...abcdefab`tGET`t/items`t4 ms")
         [IO.File]::WriteAllLines((Join-Path $dir 'b.tsv'), $lines)
         $out = Join-Path $outDir 'pages.xlsx'
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $dir -OutputPath $out -NoOpen
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $dir -OutputPath $out -NoOpen
         Assert-Equal 3 $LASTEXITCODE
         $s2 = (Read-XlsxWorkbook $out).sheets[1]
         Assert-Equal 'GET /items' (Get-XlsxCell $s2 2 1).v
         Assert-Equal 2 (Get-XlsxCell $s2 2 2).v
         Assert-Equal 3 (Get-XlsxCell $s2 2 6).v
         $out = Join-Path $outDir 'pages-valid.xlsx'
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Path $dir 'b.tsv') -OutputPath $out -NoOpen
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath (Join-Path $dir 'b.tsv') -OutputPath $out -NoOpen
         Assert-Equal 0 $LASTEXITCODE 'repeated page header is valid'
     }
     It '異なる内容の既存ファイルはバックアップしてから復元する' {
-        $restore = Join-Root 'scripts\Restore-XlsxFromBase64.ps1'
+        $restore = Join-Root 'scripts\XRayTool.ps1'
         $orig = Join-Root 'XRay_Guide.xlsx'
         $out = Join-Path $outDir 'restored.xlsx'
         $base64 = Join-Root 'XRay_Guide.xlsx.base64.txt'
         [IO.File]::WriteAllText($out, 'backup content')
-        & $restore -InputPath $base64 -OutputPath $out
+        & $restore RestoreBase64 -InputPath $base64 -OutputPath $out
         $hash = (Get-FileHash -LiteralPath $orig).Hash
         Assert-Equal $hash (Get-FileHash -LiteralPath $out).Hash
         $bak = @(Get-ChildItem -LiteralPath $outDir -Filter 'restored.xlsx.*.bak')
@@ -2842,8 +2841,8 @@ try {
             $before = (Get-Acl -LiteralPath $out).Sddl
             $beforeBase64 = (Get-Acl -LiteralPath $base64).Sddl
         }
-        & (Join-Root 'scripts\Encode-XlsxToBase64.ps1') -OutputPath $base64 -Force *>&1 | Out-Null
-        & (Join-Root 'scripts\Restore-XlsxFromBase64.ps1') -InputPath $base64 -OutputPath $out -Force *>&1 | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') EncodeBase64 -OutputPath $base64 -Force *>&1 | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') RestoreBase64 -InputPath $base64 -OutputPath $out -Force *>&1 | Out-Null
         Assert-Equal (Get-FileHash -LiteralPath (Join-Root 'XRay_Guide.xlsx')).Hash (Get-FileHash -LiteralPath $out).Hash
         if ($env:OS -eq 'Windows_NT') {
             Assert-Equal $before (Get-Acl -LiteralPath $out).Sddl 'restored XLSX descriptor'
@@ -2864,7 +2863,7 @@ try {
         }
         $before = Get-Acl -LiteralPath $target
         Assert-True $before.AreAccessRulesProtected 'fixture has protected ACL'
-        & (Join-Root 'scripts\Replace-XRayFile.ps1') -TempPath $stage -OutputPath $target
+        & (Join-Root 'scripts\XRayTool.ps1') ReplaceFile -TempPath $stage -OutputPath $target
         Assert-Equal 'new' ([IO.File]::ReadAllText($target))
         Assert-Equal $before.Sddl (Get-Acl -LiteralPath $target).Sddl 'protected descriptor'
         Assert-True (-not [IO.File]::Exists($stage)) 'temporary file consumed'
@@ -2879,7 +2878,7 @@ try {
         $lock = [IO.File]::Open($target, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
         $failed = $false
         try {
-            try { & (Join-Root 'scripts\Replace-XRayFile.ps1') -TempPath $stage -OutputPath $target }
+            try { & (Join-Root 'scripts\XRayTool.ps1') ReplaceFile -TempPath $stage -OutputPath $target }
             catch { $failed = $true }
         } finally { $lock.Dispose() }
         Assert-True $failed 'locked replacement rejected'
@@ -2888,27 +2887,26 @@ try {
         Assert-Equal $before (Get-Acl -LiteralPath $target).Sddl 'locked descriptor'
     }
     It '新規復元・同一内容の再実行・破損データ拒否・相対パスでの往復を検証する' {
-        $restore = Join-Root 'scripts\Restore-XlsxFromBase64.ps1'
-        $encode = Join-Root 'scripts\Encode-XlsxToBase64.ps1'
+        $toolCli = Join-Root 'scripts\XRayTool.ps1'
         $base64 = Join-Root 'XRay_Guide.xlsx.base64.txt'
         $out = Join-Path $outDir 'new-guide.xlsx'
         $hash = (Get-FileHash -LiteralPath (Join-Root 'XRay_Guide.xlsx')).Hash
-        & $restore -InputPath $base64 -OutputPath $out
+        & $toolCli RestoreBase64 -InputPath $base64 -OutputPath $out
         Assert-Equal $hash (Get-FileHash -LiteralPath $out).Hash
         $mtime = [IO.File]::GetLastWriteTimeUtc($out)
-        & $restore -InputPath $base64 -OutputPath $out
+        & $toolCli RestoreBase64 -InputPath $base64 -OutputPath $out
         Assert-Equal 0 $LASTEXITCODE
         Assert-Equal $mtime ([IO.File]::GetLastWriteTimeUtc($out))
         Assert-Equal 0 @(Get-ChildItem -LiteralPath $outDir -Filter 'new-guide.xlsx.*.bak').Count
         $bad = Join-Path $outDir 'broken.base64.txt'
         [IO.File]::WriteAllText($bad, 'UEsAAA==')
-        & $restore -InputPath $bad -OutputPath $out -Force
+        & $toolCli RestoreBase64 -InputPath $bad -OutputPath $out -Force
         Assert-Equal 3 $LASTEXITCODE 'invalid ZIP exit status'
         Assert-Equal $hash (Get-FileHash -LiteralPath $out).Hash
         Push-Location $outDir
         try {
-            & $encode -InputPath 'new-guide.xlsx' -OutputPath 'sub\reencoded.b64.txt' | Out-Null
-            & $restore -InputPath 'sub\reencoded.b64.txt' -OutputPath 'sub\restored2.xlsx' -Force | Out-Null
+            & $toolCli EncodeBase64 -InputPath 'new-guide.xlsx' -OutputPath 'sub\reencoded.b64.txt' | Out-Null
+            & $toolCli RestoreBase64 -InputPath 'sub\reencoded.b64.txt' -OutputPath 'sub\restored2.xlsx' -Force | Out-Null
             Assert-Equal $hash (Get-FileHash -LiteralPath (Join-Path $outDir 'sub\restored2.xlsx')).Hash 'relative encode/restore'
         } finally { Pop-Location }
     }
@@ -2956,7 +2954,7 @@ try {
         $list = [IO.File]::ReadAllText((Join-Root 'samples\sample_tracelist_tab.txt'))
         # 呼び出し先のスクリプトから動的スコープで見える参照型に、コピー内容の並びと読み出し位置を持たせる
         $clip = @{ Seq = @('unrelated text', $raw, $raw, $list, ("  $raw`r`n"), $list, ''); Pos = 0 }
-        $log = & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -OutputDir $stash -TraceListDir $listDir -PollMs 100 -MaxPolls 7 -ClipboardProvider {
+        $log = & (Join-Root 'scripts\XRayTool.ps1') SaveClipboard -OutputDir $stash -TraceListDir $listDir -PollMs 100 -MaxPolls 7 -ClipboardProvider {
             $v = $clip.Seq[[math]::Min($clip.Pos, $clip.Seq.Count - 1)]; $clip.Pos++; $v
         } 6>&1 | ForEach-Object { "$_" }
         Assert-Equal 0 $LASTEXITCODE
@@ -2966,10 +2964,10 @@ try {
         Assert-Equal 2 @($log | Where-Object { $_ -like '*保存済みです*' }).Count 'duplicates reported'
         # 保存した一覧はそのまま 3_FormatTraceList で読める
         $out = Join-Path $outDir 'watch-list.xlsx'
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $listDir -OutputPath $out -NoOpen | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $listDir -OutputPath $out -NoOpen | Out-Null
         Assert-Equal 0 $LASTEXITCODE
         $orig = Join-Path $outDir 'watch-orig.xlsx'
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath (Join-Root 'samples\sample_tracelist_tab.txt') -OutputPath $orig -NoOpen | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath (Join-Root 'samples\sample_tracelist_tab.txt') -OutputPath $orig -NoOpen | Out-Null
         $a = (Read-XlsxWorkbook $out).sheets[0].cells | Where-Object { $_.c -ne 13 } | ForEach-Object { '{0},{1}={2}' -f $_.r, $_.c, $_.v }
         $b = (Read-XlsxWorkbook $orig).sheets[0].cells | Where-Object { $_.c -ne 13 } | ForEach-Object { '{0},{1}={2}' -f $_.r, $_.c, $_.v }
         Assert-Equal ($b -join ';') ($a -join ';') 'same rows as the original text (except source column)'
@@ -2979,7 +2977,7 @@ try {
         $raw = [IO.File]::ReadAllText((Join-Root 'samples\sample_trace_fault.json'))
         # 1 回のコピーで更新番号は 7 のまま。最初の読み取りはクリップボードを開けない ($null)、次で読める。
         $clip = @{ Reads = @($null, $raw); Pos = 0; SeqCalls = 0 }
-        $log = & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -OutputDir $stash -TraceListDir (Join-Path $outDir 'watch-locked-list') -PollMs 100 -MaxPolls 4 -ClipboardProvider {
+        $log = & (Join-Root 'scripts\XRayTool.ps1') SaveClipboard -OutputDir $stash -TraceListDir (Join-Path $outDir 'watch-locked-list') -PollMs 100 -MaxPolls 4 -ClipboardProvider {
             $v = $clip.Reads[[math]::Min($clip.Pos, $clip.Reads.Count - 1)]; $clip.Pos++; $v
         } -SequenceProvider { $clip.SeqCalls++; 7 } 6>&1 | ForEach-Object { "$_" }
         Assert-Equal 0 $LASTEXITCODE
@@ -2992,7 +2990,7 @@ try {
         $stash = Join-Path $outDir 'watch-seq'
         $raw = [IO.File]::ReadAllText((Join-Root 'samples\sample_trace_fault.json'))
         $clip = @{ Seqs = @(1, 1, 1, 2, 2); SeqPos = 0; Reads = 0 }
-        & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -OutputDir $stash -TraceListDir (Join-Path $outDir 'watch-seq-list') -PollMs 100 -MaxPolls 5 -ClipboardProvider {
+        & (Join-Root 'scripts\XRayTool.ps1') SaveClipboard -OutputDir $stash -TraceListDir (Join-Path $outDir 'watch-seq-list') -PollMs 100 -MaxPolls 5 -ClipboardProvider {
             $clip.Reads++; $raw
         } -SequenceProvider { $v = $clip.Seqs[[math]::Min($clip.SeqPos, $clip.Seqs.Count - 1)]; $clip.SeqPos++; $v } 6>&1 | Out-Null
         Assert-Equal 0 $LASTEXITCODE
@@ -3008,10 +3006,10 @@ try {
         $other = [byte[]]$bytes.Clone()
         $other[$other.Length - 2] = [byte](($other[$other.Length - 2] + 1) % 128)
         [IO.File]::WriteAllBytes((Join-Path $stash 'other.json'), $other)
-        & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -Once -OutputDir $stash -TraceListDir (Join-Path $outDir 'same-size-list') -ClipboardProvider { $raw } | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') SaveClipboard -Once -OutputDir $stash -TraceListDir (Join-Path $outDir 'same-size-list') -ClipboardProvider { $raw } | Out-Null
         Assert-Equal 0 $LASTEXITCODE
         Assert-Equal 2 @(Get-ChildItem -LiteralPath $stash -Filter '*.json').Count 'saved as a new file'
-        $log = & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -Once -OutputDir $stash -TraceListDir (Join-Path $outDir 'same-size-list') -ClipboardProvider { $raw } 6>&1 | ForEach-Object { "$_" }
+        $log = & (Join-Root 'scripts\XRayTool.ps1') SaveClipboard -Once -OutputDir $stash -TraceListDir (Join-Path $outDir 'same-size-list') -ClipboardProvider { $raw } 6>&1 | ForEach-Object { "$_" }
         Assert-Equal 0 $LASTEXITCODE
         Assert-Equal 1 @($log | Where-Object { $_ -like '*保存済みです*' }).Count 'identical bytes reported as saved'
         Assert-Equal 2 @(Get-ChildItem -LiteralPath $stash -Filter '*.json').Count 'no third file'
@@ -3024,7 +3022,7 @@ try {
         $single = Join-Path $outDir 'single.json'
         Copy-Item -LiteralPath (Join-Root 'samples\sample_trace_java_db_synthetic.json') -Destination $single
         $out = Join-Path $outDir 'dropped.xlsx'
-        $log = & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') $dd $single -OutputPath $out -NoOpen 6>&1 | ForEach-Object { "$_" }
+        $log = & (Join-Root 'scripts\XRayTool.ps1') Convert $dd $single -OutputPath $out -NoOpen 6>&1 | ForEach-Object { "$_" }
         Assert-Equal 0 $LASTEXITCODE
         $j = Read-XlsxWorkbook $out
         Assert-Equal 4 $j.sheets.Count 'index + a + notepad + single'
@@ -3032,13 +3030,13 @@ try {
     }
     It 'ドラッグ＆ドロップ: 一覧の複数ファイルを位置引数で受け取る / Raw data を一覧として渡すと案内する' {
         $out = Join-Path $outDir 'list-dd.xlsx'
-        & (Join-Root 'scripts\Format-TraceList.ps1') (Join-Root 'samples\sample_tracelist_tab.txt') (Join-Root 'samples\sample_tracelist_multiline.txt') -OutputPath $out -NoOpen | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList (Join-Root 'samples\sample_tracelist_tab.txt') (Join-Root 'samples\sample_tracelist_multiline.txt') -OutputPath $out -NoOpen | Out-Null
         $j = Read-XlsxWorkbook $out
         $sources = @($j.sheets[0].cells | Where-Object { $_.r -gt 1 -and $_.c -eq 13 } | ForEach-Object { $_.v } | Select-Object -Unique)
         Assert-Equal 2 $sources.Count 'rows from both files'
         $rawList = Join-Path $outDir 'raw-as-list.txt'
         Copy-Item -LiteralPath (Join-Root 'samples\sample_trace_ok_object_doc.json') -Destination $rawList
-        $log = & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $rawList -OutputPath (Join-Path $outDir 'raw-as-list.xlsx') -NoOpen -WarningAction SilentlyContinue 6>&1 | ForEach-Object { "$_" }
+        $log = & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $rawList -OutputPath (Join-Path $outDir 'raw-as-list.xlsx') -NoOpen -WarningAction SilentlyContinue 6>&1 | ForEach-Object { "$_" }
         Assert-Equal 2 $LASTEXITCODE
         Assert-True (@($log | Where-Object { $_ -like '*2_ConvertJsonToExcel.bat*' }).Count -ge 1) 'guidance for Raw data'
     }
@@ -3046,7 +3044,7 @@ try {
         $txt = Join-Path $outDir 'error-rate.txt'
         $out = Join-Path $outDir 'error-rate.xlsx'
         [IO.File]::WriteAllLines($txt, @("1-67571503-00112233445566778899aab9`tエラー率`tError`t200`t10 ms`tGET`thttps://example.com/a"))
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $txt -OutputPath $out -NoOpen | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $txt -OutputPath $out -NoOpen | Out-Null
         $sh = (Read-XlsxWorkbook $out).sheets[0]
         Assert-Equal 'Error' (Get-XlsxCell $sh 2 3).v 'real status kept'
         Assert-True ((Get-XlsxCell $sh 2 12).v -match 'エラー率') 'metric text kept in other'
@@ -3054,18 +3052,18 @@ try {
     It 'トレース一覧のテキストを Raw data として渡すと、JSON の解析エラーではなく 3_FormatTraceList.bat を案内する' {
         $dir = (New-Item -ItemType Directory -Path (Join-Path $outDir 'list-as-raw')).FullName
         Copy-Item -LiteralPath (Join-Root 'samples\sample_tracelist_tab.txt') -Destination $dir
-        $log = & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $dir -OutputPath (Join-Path $outDir 'list-as-raw.xlsx') -NoOpen 6>&1 | ForEach-Object { "$_" }
+        $log = & (Join-Root 'scripts\XRayTool.ps1') Convert -InputDir $dir -OutputPath (Join-Path $outDir 'list-as-raw.xlsx') -NoOpen 6>&1 | ForEach-Object { "$_" }
         Assert-Equal 2 $LASTEXITCODE 'nothing to convert'
         Assert-True (@($log | Where-Object { $_ -like '*トレース一覧のようです*3_FormatTraceList.bat*' }).Count -eq 1) 'guidance for a trace list'
     }
     It 'Raw data を入力フォルダに保存せずクリップボードだけから Excel に変換する' {
         $tool = (New-Item -ItemType Directory -Path (Join-Path $outDir 'clipboard-only')).FullName
         Copy-Item -LiteralPath (Join-Root 'scripts') -Destination $tool -Recurse
-        $convert = Join-Path $tool 'scripts\ConvertTo-XRayExcel.ps1'
+        $convert = Join-Path $tool 'scripts\XRayTool.ps1'
         $out = Join-Path $tool 'report.xlsx'
         $clip = 'Raw data [JSON] ' + [IO.File]::ReadAllText((Join-Root 'samples\sample_trace_fault.json')) + ' Copied!'
         function Get-Clipboard { param([switch]$Raw) $clip }
-        & $convert -Clipboard -OutputPath $out -NoOpen *>&1 | Out-Null
+        & $convert Convert -Clipboard -OutputPath $out -NoOpen *>&1 | Out-Null
         Assert-Equal 0 $LASTEXITCODE
         $report = Read-XlsxWorkbook $out
         Assert-Equal 2 $report.sheets.Count
@@ -3073,16 +3071,16 @@ try {
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $tool 'input'))) 'no saved clipboard'
         $bad = Join-Path $tool 'bad.xlsx'
         $message = ''
-        try { & $convert -Clipboard -Path $tool -OutputPath $bad -NoOpen }
+        try { & $convert Convert -Clipboard -Path $tool -OutputPath $bad -NoOpen }
         catch { $message = $_.Exception.Message }
         Assert-True ($message -like '*同時に指定できません*') 'ambiguous input rejected'
         foreach ($clip in @('Raw data [JSON] [{"id":"broken","start_time":1}', 'unrelated text', '')) {
-            & $convert -Clipboard -OutputPath $bad -NoOpen *>&1 | Out-Null
+            & $convert Convert -Clipboard -OutputPath $bad -NoOpen *>&1 | Out-Null
             Assert-Equal 2 $LASTEXITCODE
             Assert-True (-not (Test-Path -LiteralPath $bad)) 'no partial workbook'
         }
         $clip = '{"Traces":[{"Id":"a","Segments":[{"Document":{"id":"s"}}]},{"Id":"b","Segments":[]}]}'
-        & $convert -Clipboard -OutputPath $bad -NoOpen *>&1 | Out-Null
+        & $convert Convert -Clipboard -OutputPath $bad -NoOpen *>&1 | Out-Null
         Assert-Equal 3 $LASTEXITCODE
         Assert-Equal 2 (Read-XlsxWorkbook $bad).sheets.Count
     }
@@ -3090,15 +3088,15 @@ try {
         $id = '1-67571503-00112233445566778899aabe'
         $clip = "Response time [ms],Trace ID,URL,Duration [ms]" + [Environment]::NewLine + ('12,{0},"https://example.test/a,b",50' -f $id)
         $listDir = Join-Path $outDir 'csv-clip'
-        & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -Once -OutputDir (Join-Path $outDir 'csv-raw') -TraceListDir $listDir -ClipboardProvider { $clip }
+        & (Join-Root 'scripts\XRayTool.ps1') SaveClipboard -Once -OutputDir (Join-Path $outDir 'csv-raw') -TraceListDir $listDir -ClipboardProvider { $clip }
         Assert-Equal 0 $LASTEXITCODE 'clipboard save'
         foreach ($mode in @('file', 'clipboard')) {
             $out = Join-Path $outDir "$mode-from-clipboard.xlsx"
             if ($mode -eq 'file') {
-                & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $listDir -OutputPath $out -NoOpen
+                & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $listDir -OutputPath $out -NoOpen
             } else {
                 function Get-Clipboard { param([switch]$Raw) $clip }
-                & (Join-Root 'scripts\Format-TraceList.ps1') -Clipboard -OutputPath $out -NoOpen
+                & (Join-Root 'scripts\XRayTool.ps1') FormatList -Clipboard -OutputPath $out -NoOpen
             }
             Assert-Equal 0 $LASTEXITCODE "${mode}: CSV converted"
             $sh = (Read-XlsxWorkbook $out).sheets[0]
@@ -3111,12 +3109,12 @@ try {
         $id = '1-67571503-00112233445566778899aabe'
         $clip = "Trace ID`tResponse time`tDuration`r`n$id`t15 ms`t`r`n"
         $listDir = Join-Path $outDir 'tsv-clip'
-        & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -Once -OutputDir (Join-Path $outDir 'tsv-raw') -TraceListDir $listDir -ClipboardProvider { $clip }
+        & (Join-Root 'scripts\XRayTool.ps1') SaveClipboard -Once -OutputDir (Join-Path $outDir 'tsv-raw') -TraceListDir $listDir -ClipboardProvider { $clip }
         Assert-Equal 0 $LASTEXITCODE
         $saved = Get-ChildItem -LiteralPath $listDir -File
         Assert-Equal $clip ([IO.File]::ReadAllText($saved.FullName)) 'trailing empty TSV field'
         $out = Join-Path $outDir 'tsv-clip.xlsx'
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $listDir -OutputPath $out -NoOpen
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $listDir -OutputPath $out -NoOpen
         Assert-Equal 0 $LASTEXITCODE
         $sh = (Read-XlsxWorkbook $out).sheets[0]
         Assert-Equal 15 (Get-XlsxCell $sh 2 9).v
@@ -3127,12 +3125,12 @@ try {
         $raw = Join-Root 'samples\sample_trace_fault.json'
         $list = Join-Root 'samples\sample_tracelist_tab.txt'
         $detailsOut = Join-Path $outDir 'missing-detail.xlsx'
-        & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -Path @($missing, $raw) -OutputPath $detailsOut -NoOpen
+        & (Join-Root 'scripts\XRayTool.ps1') Convert -Path @($missing, $raw) -OutputPath $detailsOut -NoOpen
         Assert-Equal 3 $LASTEXITCODE 'raw partial exit'
         Assert-True (Test-Path -LiteralPath $detailsOut) 'raw partial workbook'
         foreach ($bad in @($missing, $raw)) {
             $listOut = Join-Path $outDir ('mixed-' + [IO.Path]::GetFileName($bad) + '.xlsx')
-            & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath @($list, $bad) -OutputPath $listOut -NoOpen
+            & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath @($list, $bad) -OutputPath $listOut -NoOpen
             Assert-Equal 3 $LASTEXITCODE 'list partial exit'
             Assert-True (Test-Path -LiteralPath $listOut) 'list partial workbook'
         }
@@ -3142,7 +3140,7 @@ try {
         Copy-Item -LiteralPath (Join-Root 'samples\sample_trace_fault.json') -Destination (Join-Path $dir '1-675714fb-3a1b2c3d4e5f60718293a4b5.json')
         Copy-Item -LiteralPath (Join-Root 'samples\sample_trace_ok_object_doc.json') -Destination (Join-Path $dir '1-675714fb-3a1b2c3d4e5f60718293a4b5_0a1b2c3d.json')
         $out = Join-Path $outDir 'idnames.xlsx'
-        & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -InputDir $dir -OutputPath $out -NoOpen *>&1 | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') Convert -InputDir $dir -OutputPath $out -NoOpen *>&1 | Out-Null
         $j = Read-XlsxWorkbook $out
         Assert-Equal 'Index,3a1b2c3d4e5f60718293a4b5,3a1b2c3d4e5f60718293a4b5_2' (@($j.sheets | ForEach-Object { $_.name }) -join ',')
         $links = @(Get-SheetLinks $j.sheets[0] | Sort-Object r, c)
@@ -3160,7 +3158,7 @@ try {
             "1-67571503-00112233445566778899aab1`t2.5 s`t12 ms`tPOST`thttps://example.com/a`r`n" +
             "トレース (1,000+)`r`n" +
             "1-67571503-00112233445566778899aab2`t3 s`t15 ms`tPOST`thttps://example.com/a`r`n"), (New-Object Text.UTF8Encoding($false)))
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $txt -OutputPath $out -NoOpen *>&1 | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $txt -OutputPath $out -NoOpen *>&1 | Out-Null
         Assert-Equal 0 $LASTEXITCODE 'title lines are not invalid rows'
         $sh = (Read-XlsxWorkbook $out).sheets[0]
         Assert-Equal 12 (Get-XlsxCell $sh 2 9).v 'response time by header'
@@ -3302,7 +3300,7 @@ try {
             "1-67571503-00112233445566778899aa03`t部分的`t2025-12-09 20:50:37 (1.3 min ago)`t200`t20`t30`t`tKeys`t-"
         ))
         $out = Join-Path $outDir 'console-real.xlsx'
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $tsv -OutputPath $out -NoOpen | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $tsv -OutputPath $out -NoOpen | Out-Null
         Assert-Equal 0 $LASTEXITCODE 'dashes and unquoted TSV quotes are valid'
         $wb = Read-XlsxWorkbook $out
         $s1 = $wb.sheets[0]; $s2 = $wb.sheets[1]
@@ -3332,14 +3330,14 @@ try {
             "Trace ID`tStatus`tHTTP method`tURL",
             "1-67571503-00112233445566778899aab1`tOK`tGET`thttps://example.com/users/{id}"
         ))
-        $log = & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -Path $listBrace -OutputPath (Join-Path $outDir 'brace.xlsx') -NoOpen 6>&1 | ForEach-Object { "$_" }
+        $log = & (Join-Root 'scripts\XRayTool.ps1') Convert -Path $listBrace -OutputPath (Join-Path $outDir 'brace.xlsx') -NoOpen 6>&1 | ForEach-Object { "$_" }
         Assert-Equal 2 $LASTEXITCODE
         Assert-True (@($log | Where-Object { $_ -like '*トレース一覧のようです*3_FormatTraceList.bat*' }).Count -eq 1) 'trace list with {id} redirected properly'
         # 角括弧を含むファイル名 + 同一パスの重複指定
         $rawBr = Join-Path $brDir 'trace[01].json'
         Copy-Item -LiteralPath (Join-Root 'samples\sample_trace_fault.json') -Destination $rawBr
         $outBr = Join-Path $outDir 'bracket-dedup.xlsx'
-        & (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') -Path @($rawBr, $rawBr) -OutputPath $outBr -NoOpen | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') Convert -Path @($rawBr, $rawBr) -OutputPath $outBr -NoOpen | Out-Null
         Assert-Equal 0 $LASTEXITCODE
         Assert-Equal 2 (Read-XlsxWorkbook $outBr).sheets.Count 'bracket path read and duplicate path deduplicated'
     }
@@ -3349,7 +3347,7 @@ try {
         $h = [IO.File]::Open($locked, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
         try {
             $err = ''
-            try { & (Join-Root 'scripts\Restore-XlsxFromBase64.ps1') -InputPath (Join-Root 'XRay_Guide.xlsx.base64.txt') -OutputPath $locked -Force }
+            try { & (Join-Root 'scripts\XRayTool.ps1') RestoreBase64 -InputPath (Join-Root 'XRay_Guide.xlsx.base64.txt') -OutputPath $locked -Force }
             catch { $err = $_.Exception.Message }
             Assert-True ($err -like '*Excel で開いている場合は閉じてください*') ("friendly lock message: $err")
         } finally { $h.Dispose() }
@@ -3379,14 +3377,14 @@ try {
     It 'クリップボード自動取り込み: X-Ray と無関係な JSON・プログラムの一部・角括弧で始まる文章は無視し、途中で切れた Raw data だけを知らせる' {
         $clip = @{ Pos = 0; Seq = @('public class A { string s = "x"; }', '{"name":"app","version":"1.0"}', '[注意] 明日の会議は 10 時からです', '{"Id":"1-a","Segments":[{"Id":"b","Document":"{\"id\":\"b\",\"start_time\":1') }
         $stash = Join-Path $outDir 'watch-unrelated'
-        $log = & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -OutputDir $stash -TraceListDir $stash -PollMs 100 -MaxPolls 4 -ClipboardProvider {
+        $log = & (Join-Root 'scripts\XRayTool.ps1') SaveClipboard -OutputDir $stash -TraceListDir $stash -PollMs 100 -MaxPolls 4 -ClipboardProvider {
             $v = $clip.Seq[[math]::Min($clip.Pos, 3)]; $clip.Pos++; $v
         } 6>&1 | ForEach-Object { "$_" }
         Assert-Equal 3 @($log | Where-Object { $_ -like '*X-Ray のデータではないコピーを無視しました*' }).Count 'unrelated copies ignored'
         Assert-Equal 1 @($log | Where-Object { $_ -like '*Raw data (JSON) として読み取れません*' }).Count 'only the truncated Raw data is reported'
         Assert-Equal 0 @(Get-ChildItem -LiteralPath $stash -File).Count 'nothing saved'
         # 自分で取り込みを指示したとき (Enter / -Once) は、無関係な JSON でも理由を示す
-        $log = & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -Once -OutputDir $stash -TraceListDir $stash -ClipboardProvider { '{"name":"app"}' } 6>&1 | ForEach-Object { "$_" }
+        $log = & (Join-Root 'scripts\XRayTool.ps1') SaveClipboard -Once -OutputDir $stash -TraceListDir $stash -ClipboardProvider { '{"name":"app"}' } 6>&1 | ForEach-Object { "$_" }
         Assert-Equal 1 $LASTEXITCODE 'explicit import fails'
         Assert-Equal 1 @($log | Where-Object { $_ -like '*Raw data (JSON) として読み取れません*' }).Count 'reason shown'
     }
@@ -3486,7 +3484,7 @@ try {
         $txt = Join-Path $outDir 'header-variants.txt'; $out = Join-Path $outDir 'header-variants.xlsx'
         [IO.File]::WriteAllText($txt, ("トレース  ID`tトレースのステータス`t期間`tレスポンス時間`tHTTPメソッド`tURLアドレス`r`n" +
             "1-67571503-00112233445566778899aab1`t障害`t2.5 s`t12 ms`tPOST`thttps://example.com/a`r`n"), (New-Object Text.UTF8Encoding($false)))
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $txt -OutputPath $out -NoOpen *>&1 | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $txt -OutputPath $out -NoOpen *>&1 | Out-Null
         Assert-Equal 0 $LASTEXITCODE 'read by the header'
         $sh = (Read-XlsxWorkbook $out).sheets[0]
         Assert-Equal '障害' (Get-XlsxCell $sh 2 3).v 'status'
@@ -3499,18 +3497,18 @@ try {
         Copy-Item -LiteralPath (Join-Root 'scripts') -Destination $tool -Recurse
         [IO.File]::WriteAllText((Join-Path $tool 'config.psd1'), "@{ TimelineBuckets = 'many' }")
         $msg = ''
-        try { & (Join-Path $tool 'scripts\ConvertTo-XRayExcel.ps1') -InputDir (Join-Root 'samples') -NoOpen } catch { $msg = $_.Exception.Message }
+        try { & (Join-Path $tool 'scripts\XRayTool.ps1') Convert -InputDir (Join-Root 'samples') -NoOpen } catch { $msg = $_.Exception.Message }
         Assert-True ($msg -like '*TimelineBuckets*数値を指定*many*') ("message: $msg")
         if ([IO.Path]::DirectorySeparatorChar -eq '\') {
             Push-Location $outDir
             try { Assert-Equal ([IO.Path]::GetPathRoot($outDir) + 'x\a.xlsx') (Resolve-ToolPath '\x\a.xlsx') 'root of the current drive' } finally { Pop-Location }
         }
     }
-    It '裏で先に動かす処理 (XRayWarmUp.ps1) は、どの部分もエラーなく終わり、何も出力しない' {
+    It '裏で先に動かす処理 (XRayTool.ps1 WarmUp) は、どの部分もエラーなく終わり、何も出力しない' {
         foreach ($part in 'Map', 'Book', 'List') {
             $shell = [powershell]::Create([Management.Automation.Runspaces.InitialSessionState]::CreateDefault2())
             try {
-                [void]$shell.AddCommand((Join-Root 'scripts\XRayWarmUp.ps1')).AddParameter('Part', $part)
+                [void]$shell.AddCommand((Join-Root 'scripts\XRayTool.ps1')).AddParameter('Action', 'WarmUp').AddParameter('Part', $part)
                 $written = @($shell.Invoke())
                 Assert-Equal 0 $written.Count ($part + ': output')
                 Assert-Equal '' (@($shell.Streams.Error | ForEach-Object { [string]$_ }) -join ' / ') ($part + ': errors')
@@ -3522,7 +3520,7 @@ try {
         $exe = (Get-Process -Id $PID).Path
         $out = Join-Path $outDir 'fresh-process.xlsx'
         $files = @('sample_trace_fault.json', 'sample_trace_front_back_db_synthetic.json', 'sample_trace_java_db_synthetic.json')
-        & $exe -NoProfile -ExecutionPolicy Bypass -File (Join-Root 'scripts\ConvertTo-XRayExcel.ps1') (Join-Root ('samples\' + $files[0])) (Join-Root ('samples\' + $files[1])) (Join-Root ('samples\' + $files[2])) -OutputPath $out -NoOpen *>&1 | Out-Null
+        & $exe -NoProfile -ExecutionPolicy Bypass -File (Join-Root 'scripts\XRayTool.ps1') Convert (Join-Root ('samples\' + $files[0])) (Join-Root ('samples\' + $files[1])) (Join-Root ('samples\' + $files[2])) -OutputPath $out -NoOpen *>&1 | Out-Null
         Assert-Equal 0 $LASTEXITCODE 'exit code'
         $models = [System.Collections.Generic.List[object]]::new()
         foreach ($f in $files) { $models.Add([pscustomobject]@{ SheetBase = [IO.Path]::GetFileNameWithoutExtension($f); Model = (Get-Model ([IO.File]::ReadAllText((Join-Root ('samples\' + $f)))) $f) }) }
@@ -3540,19 +3538,19 @@ try {
         $probe = Join-Path $outDir 'native-retry.ps1'
         $dir = (Join-Root 'scripts').Replace("'", "''")
         [IO.File]::WriteAllText($probe, (@(
-            ". '$dir\XRayNative.ps1'",
+            ". '$dir\XRayTool.ps1'",
             '$good = $script:XlsxSerializerSource; $script:XlsxSerializerSource = ''this is not C#''',
             'Start-XRayNativeCompile; $started = $null -ne $script:XRayNativeJob',
             '$script:XlsxSerializerSource = $good',
-            ". '$dir\XRayCommon.ps1'",
+            ". '$dir\XRayCore.ps1'",
             '$o = ConvertFrom-JsonText ''{"a":[7]}''',
             '''{0}|{1}|{2}|{3}'' -f $started, $o[''a''][0], (Initialize-XlsxSerializer), ($null -eq $script:XRayNativeJob)'
         ) -join "`r`n"), (New-Object Text.UTF8Encoding($true)))
         Assert-Equal 'True|7|True|True' ([string](& $exe -NoProfile -ExecutionPolicy Bypass -File $probe)) 'started in the background, then compiled again after the failure'
     }
-    It 'Build-GuideWorkbook.ps1 が Excel 互換のテーブル名でガイドブックを生成でき、配布ファイルと一致する' {
+    It 'XRayTool.ps1 BuildGuide が Excel 互換のテーブル名でガイドブックを生成でき、配布ファイルと一致する' {
         $guideOut = Join-Path $outDir 'guide-rebuilt.xlsx'
-        & (Join-Root 'scripts\Build-GuideWorkbook.ps1') -OutputPath $guideOut | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') BuildGuide -OutputPath $guideOut | Out-Null
         Assert-Equal 0 $LASTEXITCODE
         $wb = Read-XlsxWorkbook $guideOut
         Assert-Equal '使い方,フィルタ式,調査の観点,出力シートの見方' (@($wb.sheets | ForEach-Object { $_.name }) -join ',') 'guide sheet names'
@@ -3655,7 +3653,7 @@ try {
             "TOTAL`tnot-a-code`tnot-a-time"
         ) -join "`r`n"), [Text.UTF8Encoding]::new($false))
         $warns = @()
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $tsvPath -OutputPath $outXlsx -NoOpen -Force -WarningVariable warns 3>&1 | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $tsvPath -OutputPath $outXlsx -NoOpen -Force -WarningVariable warns 3>&1 | Out-Null
         Assert-Equal 3 $LASTEXITCODE 'partial failure exit code 3'
         $warnText = ($warns | ForEach-Object { [string]$_ }) -join "`n"
         Assert-True ($warnText -notlike '*空欄として扱います*') ('no per-column warning for dropped bad-ID row: ' + $warnText)
@@ -3664,7 +3662,7 @@ try {
         $headless = Join-Path $outDir 'headless-age.txt'
         $outHeadless = Join-Path $outDir 'headless-age.xlsx'
         [IO.File]::WriteAllText($headless, "1-675714fb-3a1b2c3d4e5f60718293a4b5`tOK`t3 min ago`t(2025-12-09 20:50:35)`t200`t12 ms`t15 ms`tGET`t/ok", [Text.UTF8Encoding]::new($false))
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $headless -OutputPath $outHeadless -NoOpen -Force | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $headless -OutputPath $outHeadless -NoOpen -Force | Out-Null
         Assert-Equal 0 $LASTEXITCODE 'headless ok'
         $sh = (Read-XlsxWorkbook $outHeadless).sheets[0]
         Assert-Equal '3 min ago' (Get-XlsxCell $sh 2 5).v 'existing Age preserved'
@@ -3788,7 +3786,7 @@ try {
             "1-67571503-00112233445566778899ab03`tOK`t2025-12-09 20:50:37 (UTC+09:00)`t200`t2 seconds`t1 minute`tPOST`t/items?sort=asc"
         ), [Text.UTF8Encoding]::new($true))
         $warns = @()
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $tsv -OutputPath $out1 -NoOpen -Force -WarningVariable warns 3>&1 | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $tsv -OutputPath $out1 -NoOpen -Force -WarningVariable warns 3>&1 | Out-Null
         Assert-Equal 0 $LASTEXITCODE 'no warnings or invalid rows'
         Assert-Equal 0 $warns.Count 'zero warnings for ja time units'
         $wb = Read-XlsxWorkbook $out1
@@ -3818,14 +3816,14 @@ try {
             "トレースID`tステータス`tタイムスタンプ`t経過時間(Age)`tレスポンスタイム[ms]`t所要時間(Duration)[ms]",
             "1-67571503-00112233445566778899ab04`tOK`t2025-12-09 21:00:00`t3分前`t10.5`t22.5"
         ), [Text.UTF8Encoding]::new($true))
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $reimport -OutputPath $out2 -NoOpen -Force | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $reimport -OutputPath $out2 -NoOpen -Force | Out-Null
         Assert-Equal 0 $LASTEXITCODE 'reimport with output headers succeeded'
         $rs = (Read-XlsxWorkbook $out2).sheets[0]
         Assert-Equal '3分前' (Get-XlsxCell $rs 2 5).v 'Age preserved on reimport'
         Assert-Equal 22.5 (Get-XlsxCell $rs 2 10).v 'DurationMsNumber preserved on reimport'
         $hl = Join-Path $outDir 'hl-tz.txt'; $outHl = Join-Path $outDir 'hl-tz.xlsx'
         [IO.File]::WriteAllText($hl, "1-67571503-00112233445566778899ab05`tOK`t2025-12-09 20:50:35 (UTC)`t200`t10 ms`t20 ms`tGET`t/tz", [Text.UTF8Encoding]::new($true))
-        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $hl -OutputPath $outHl -NoOpen -Force | Out-Null
+        & (Join-Root 'scripts\XRayTool.ps1') FormatList -InputPath $hl -OutputPath $outHl -NoOpen -Force | Out-Null
         $hls = (Read-XlsxWorkbook $outHl).sheets[0]
         Assert-Equal '2025-12-09 20:50:35 (UTC)' (Get-XlsxCell $hls 2 4).v 'headless UTC kept in Timestamp'
         Assert-Equal '' (Get-XlsxCell $hls 2 5).v 'headless Age remains empty'
@@ -3835,8 +3833,8 @@ try {
         $clipDir = Join-Path $outDir 'long-id-clip'
         $j1 = '{"id":"s1","trace_id":"' + $longId + '","name":"svc","start_time":1,"end_time":2}'
         $j2 = '{"id":"s1","trace_id":"' + $longId + '","name":"svc","start_time":1,"end_time":3}'
-        [void](& (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -Once -OutputDir $clipDir -TraceListDir $clipDir -ClipboardProvider { $j1 } 6>&1)
-        $log2 = & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -Once -OutputDir $clipDir -TraceListDir $clipDir -ClipboardProvider { $j2 } 6>&1 | ForEach-Object { "$_" }
+        [void](& (Join-Root 'scripts\XRayTool.ps1') SaveClipboard -Once -OutputDir $clipDir -TraceListDir $clipDir -ClipboardProvider { $j1 } 6>&1)
+        $log2 = & (Join-Root 'scripts\XRayTool.ps1') SaveClipboard -Once -OutputDir $clipDir -TraceListDir $clipDir -ClipboardProvider { $j2 } 6>&1 | ForEach-Object { "$_" }
         Assert-Equal 2 @(Get-ChildItem -LiteralPath $clipDir -Filter '*.json' -File).Count 'two distinct files saved'
         Assert-Equal 1 @($log2 | Where-Object { $_ -like '*同じトレース ID で内容の異なるファイルがあります*' }).Count 'same truncated stem warning shown'
         foreach ($ps1 in @(Get-ChildItem -LiteralPath (Join-Root 'scripts') -Filter '*.ps1' -File) + @(Get-Item -LiteralPath (Join-Root 'tests\Run-Tests.ps1'))) {
@@ -3862,6 +3860,34 @@ try {
             $h2 = [BitConverter]::ToString($sha.ComputeHash($decodedBytes))
             Assert-Equal $h1 $h2 'XRay_Guide.xlsx matches XRay_Guide.xlsx.base64.txt SHA-256'
         } finally { $sha.Dispose() }
+    }
+    It 'scripts 配下が XRayTool.ps1 と XRayCore.ps1 の 2 ファイルに統合され、XRayTool.ps1 単体でも Base64 変換・復元が動作する' {
+        $scriptFiles = @(Get-ChildItem -LiteralPath (Join-Root 'scripts') -File | Sort-Object Name)
+        Assert-Equal 'XRayCore.ps1,XRayTool.ps1' (($scriptFiles | ForEach-Object { $_.Name }) -join ',') 'only 2 scripts in scripts folder'
+        # 全 .bat が XRayTool.ps1 の有効なアクションを指定していること
+        foreach ($bat in @(Get-ChildItem -LiteralPath (Get-ToolRoot) -Filter '*.bat' -File)) {
+            $raw = [IO.File]::ReadAllText($bat.FullName)
+            Assert-True ($raw -match 'scripts\\XRayTool\.ps1"\s+(SaveClipboard|Convert|FormatList|RestoreBase64)\b') ('bat points to XRayTool.ps1: ' + $bat.Name)
+        }
+        # アクション未指定の直接実行は案内エラーを出し、dot-source 時は何も出力せずに読み込めること
+        $noActionMsg = ''
+        try { & (Join-Root 'scripts\XRayTool.ps1') } catch { $noActionMsg = $_.Exception.Message }
+        Assert-True ($noActionMsg -like '*実行する操作を指定してください*') ('missing action error: ' + $noActionMsg)
+        # XRayCore.ps1 が無い単体フォルダでも XRayTool.ps1 だけで EncodeBase64 / RestoreBase64 / ReplaceFile が完結すること
+        $soloRoot = (New-Item -ItemType Directory -Path (Join-Path $outDir 'solo-tool')).FullName
+        $soloScripts = (New-Item -ItemType Directory -Path (Join-Path $soloRoot 'scripts')).FullName
+        $soloTool = Join-Path $soloScripts 'XRayTool.ps1'
+        Copy-Item -LiteralPath (Join-Root 'scripts\XRayTool.ps1') -Destination $soloTool
+        Copy-Item -LiteralPath (Join-Root 'XRay_Guide.xlsx.base64.txt') -Destination (Join-Path $soloRoot 'XRay_Guide.xlsx.base64.txt')
+        $exe = (Get-Process -Id $PID).Path
+        & $exe -NoProfile -ExecutionPolicy Bypass -File $soloTool RestoreBase64 *>&1 | Out-Null
+        Assert-Equal 0 $LASTEXITCODE 'standalone RestoreBase64 succeeded without XRayCore.ps1'
+        $soloGuide = Join-Path $soloRoot 'XRay_Guide.xlsx'
+        Assert-Equal (Get-FileHash -LiteralPath (Join-Root 'XRay_Guide.xlsx')).Hash (Get-FileHash -LiteralPath $soloGuide).Hash 'standalone restored guide matches'
+        $reB64 = Join-Path $soloRoot 're.base64.txt'
+        & $exe -NoProfile -ExecutionPolicy Bypass -File $soloTool EncodeBase64 -InputPath $soloGuide -OutputPath $reB64 *>&1 | Out-Null
+        Assert-Equal 0 $LASTEXITCODE 'standalone EncodeBase64 succeeded without XRayCore.ps1'
+        Assert-Equal ([IO.File]::ReadAllText((Join-Root 'XRay_Guide.xlsx.base64.txt'))) ([IO.File]::ReadAllText($reB64)) 'standalone encoded text matches'
     }
 } finally {
     Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue

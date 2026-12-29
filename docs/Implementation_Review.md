@@ -2,6 +2,13 @@
 
 手元の入力ファイルを読む Windows 向けツールです。AWS コンソールの「トレース」一覧と詳細の「Raw data」を入力に使い、レポートのリンクを利用者がクリックしたときにブラウザーで対応する詳細を開きます。[AWS 公式のトレース表示手順](https://docs.aws.amazon.com/xray/latest/devguide/xray-console-traces.html)
 
+## 15 回目の変更（`scripts/` 配下の PowerShell スクリプト 14 ファイルを 2 ファイルに統合）
+
+- `scripts/` 配下に 14 ファイルあった `.ps1` 群を、持ち込み・配布・保守しやすいよう次の **2 ファイル** に統合した。
+  1. **`scripts/XRayTool.ps1`**: 統合 CLI エントリポイント（`SaveClipboard` / `Convert` / `FormatList` / `RestoreBase64` / `EncodeBase64` / `BuildGuide` / `ReplaceFile` / `WarmUp`）、C# ソースとバックグラウンド並列コンパイル・WarmUp 起動基盤、および単体でも動作するファイル置換・Base64 変換／復元機能を収録。`Convert` / `FormatList` 起動時は従来どおり `XRayCore.ps1` の構文解析が始まる前にバックグラウンドで C# コンパイルと WarmUp ランスペースを起動する。
+  2. **`scripts/XRayCore.ps1`**: 共通設定・JSON 解析・トレースモデル構築・処理分類と自己時間計算・OpenXML（`.xlsx`）直接生成エンジン・トレースマップ階層レイアウト／DrawingML 描画・詳細ブック／Index 出力・WarmUp 実行関数を収録（副作用なく dot-source 可能）。
+- 6 つの `.bat` ファイル、`XRay_Guide.xlsx` / `XRay_Guide.xlsx.base64.txt`、`README.md`、`tests/Run-Tests.ps1` を新構成に更新した。
+
 ## 14 回目の変更（全スクリプト再監査・境界バグ修正・日本語表現改善・C# 高速化拡大、基点 `fc89e8d`）
 
 ### 見つかった不具合と修正
@@ -450,19 +457,12 @@ Raw data の階層は埋め込みの親を優先し、独立ドキュメント�
 
 | 経路 | 主なファイル | 処理と境界 |
 |---|---|---|
-| クリップボード取り込み | `1_SaveRawJsonFromClipboard.bat` / `Save-RawJsonFromClipboard.ps1` | 既定はクリップボードを監視し (更新番号が変わったときだけ読む)、内容を判定 (`Get-ClipboardContentKind`) して Raw data は外側の JSON を抽出・検証して `input\json`、一覧は `input\tracelist` に UTF-8 で保存。同じ内容は保存しない。同名・別内容は別名にし、元ファイルを保持する。保存・失敗を音とウィンドウのタイトルで知らせる。`-Manual` / キー入力を監視できない環境は Enter 方式、`-Once` は 1 回。 |
-| Raw data → 詳細レポート | `2_ConvertJsonToExcel.bat` / `ConvertTo-XRayExcel.ps1` | `input\json` の `*.json` / `*.txt`、またはドロップされたファイル・フォルダ (`-Path`) を読む。同じ内容のファイルは 1 回だけ。JSON ごとにトレースを分け、解析可能分を集めて `.xlsx` を直接生成する（Excel は起動しない）。部分出力は終了コード 3、出力可能なトレースなしは 2。作成後に既定で開く (`OpenOutput`)。 |
-| Raw data の直接変換 | `2_ConvertJsonToExcel_Clipboard.bat` / `ConvertTo-XRayExcel.ps1 -Clipboard` | コピーした JSON だけを同じ詳細レポートに変換する。入力フォルダの読み書きは行わない。 |
-| 共通入力・モデル | `XRayCommon.ps1` | 設定、文字コード、JSON パーサー、X-Ray 応答の展開、セグメント ID 検査、階層組み立て、属性の展開、ファイルの公開、テーマと状態の定義を担当。PowerShell 5.1 は JavaScriptSerializer、7 は通常 System.Text.Json を用いる。 |
-| 分類・時間計算 | `XRayAnalysis.ps1` | スパン名・属性と親の分類から App、DB クエリ、借り受け、物理接続、外部／AWS、初期化に分類。所要・自己時間、DB イベント、タイムライン集計を作る。 |
-| 詳細の Excel 化 | `XRayTraceWorkbook.ps1` | タイムライン、DB イベント、エラー、属性、Index を組み立てる。`Write-XlsxRows` が行をまとめてシートに追加する。 |
-| OpenXML の生成 | `XRayXlsx.ps1` | シート・スタイル・テーブル・条件付き書式・図形を `.xlsx`（ZIP + XML）として書き出す。C#（`XRayNative.ps1`）で書き出し、コンパイルできない環境では同じ XML を PowerShell で書く。 |
-| C# の部分 | `XRayNative.ps1` | JSON の読み取り（PowerShell 7）・ノードの型・属性の展開・シートと図形の XML の書き出しの C# ソースと、それを別のランスペースで先にコンパイルする処理 (`Start-XRayNativeCompile` / `Wait-XRayNativeCompile`)。 |
-| 初回の準備 | `XRayWarmUp.ps1` | 変換で使う関数を、裏のランスペースで小さなデータを使って 1 回動かす。`XRayNative.ps1` の `Start-XRayWarmUp` が起動し、結果は捨てる。 |
-| トレースマップ | `XRayTraceMap.ps1` | モデルのノードから、コンソールのトレースマップと同じ考え方でサービス間の呼び出しグラフを作り (`New-XRayTraceMapGraph`)、フロント・バック・クライアントの役割と場所ごとの時間を求める (`Set-XRayTraceMapRoles`、`Parts`、`RoleOf`)。複製したグラフで層・通過点・並び順・車線・位置・線の経路を決め (`Set-XRayTraceMapLayers` / `Get-XRayTraceMapLayout`)、図形として詳細シートに描く (`Add-XRayTraceMapShapes`)。時間の表と図の見方は `Get-XRayTraceMapTimeLayout` / `Get-XRayTraceMapLegendLayout` / `Add-XRayTraceMapItems`。図形の XML は `XRayXlsx.ps1` の `Add-XlsxShapeGroup` / `Add-XlsxShape` / `Add-XlsxPath` / `Add-XlsxBars` / `Get-XlsxDrawingXml`。 |
-| 既存ファイルの置換 | `Replace-XRayFile.ps1` | レポートの上書き、Base64 の上書き、ガイド復元に共通の置換処理。既存ガイドの復元時は `-Force` がなければ内容の異なる旧版を退避する。 |
-| 一覧 → 集計レポート | 2種類の `3_FormatTraceList*.bat` / `Format-TraceList.ps1` | ファイルまたはクリップボードを選択。見出し付き CSV／TSV は列名で読み、見出しなしは推定。完全 ID を重複排除し、URL・HTTP メソッドごとに集計する。省略 ID は手元の候補から一意に一致した場合だけリンクを付ける。 |
-| 配布ガイド | `Build-GuideWorkbook.ps1` / `Encode-XlsxToBase64.ps1` / `4_RestoreExcelFromBase64.bat` / `Restore-XlsxFromBase64.ps1` | ガイドを生成し、Base64 に変換または復元する。復元時には ZIP 構造と主要パーツを確認する。 |
+| クリップボード取り込み | `1_SaveRawJsonFromClipboard.bat` / `XRayTool.ps1 SaveClipboard` | 既定はクリップボードを監視し (更新番号が変わったときだけ読む)、内容を判定 (`Get-ClipboardContentKind`) して Raw data は外側の JSON を抽出・検証して `input\json`、一覧は `input\tracelist` に UTF-8 で保存。同じ内容は保存しない。同名・別内容は別名にし、元ファイルを保持する。保存・失敗を音とウィンドウのタイトルで知らせる。`-Manual` / キー入力を監視できない環境は Enter 方式、`-Once` は 1 回。 |
+| Raw data → 詳細レポート | `2_ConvertJsonToExcel.bat` / `XRayTool.ps1 Convert` | `input\json` の `*.json` / `*.txt`、またはドロップされたファイル・フォルダ (`-Path`) を読む。同じ内容のファイルは 1 回だけ。JSON ごとにトレースを分け、解析可能分を集めて `.xlsx` を直接生成する（Excel は起動しない）。部分出力は終了コード 3、出力可能なトレースなしは 2。作成後に既定で開く (`OpenOutput`)。 |
+| Raw data の直接変換 | `2_ConvertJsonToExcel_Clipboard.bat` / `XRayTool.ps1 Convert -Clipboard` | コピーした JSON だけを同じ詳細レポートに変換する。入力フォルダの読み書きは行わない。 |
+| 一覧 → 集計レポート | 2種類の `3_FormatTraceList*.bat` / `XRayTool.ps1 FormatList` | ファイルまたはクリップボードを選択。見出し付き CSV／TSV は列名で読み、見出しなしは推定。完全 ID を重複排除し、URL・HTTP メソッドごとに集計する。省略 ID は手元の候補から一意に一致した場合だけリンクを付ける。 |
+| C# コンパイル・単体復元・置換 | `XRayTool.ps1` (`Start-XRayNativeCompile` / `RestoreBase64` / `EncodeBase64` / `ReplaceFile` / `BuildGuide`) | JSON 読み取り（PowerShell 7）・ノード型・属性展開・シート/図形 XML 書き出しの C# ソースと、別ランスペースでの先行コンパイルおよび `Start-XRayWarmUp` を提供。ガイド生成、Base64 変換・復元（ZIP 構造・主要パーツ検証付き）、ACL を保持する既存ファイル置換も担当し、`RestoreBase64` / `EncodeBase64` は `XRayTool.ps1` 単体でも動作する。 |
+| コア解析・OpenXML・トレースマップ | `XRayCore.ps1` | 設定・文字コード・JSON パーサー・セグメント階層構築・処理分類（App / DB クエリ / 借り受け / 初期接続 / 外部・AWS / 初期化）と自己時間算出・OpenXML（`.xlsx`）直接生成エンジン（C# 高速パスと Pure PowerShell フォールバックで同一 XML を出力）・トレースマップのグラフ構築／役割判定／Sugiyama 階層配置／DrawingML 図形描画・詳細シート／Index 出力・初回 WarmUp 関数をまとめて提供する。 |
 | 設定と検証 | `config.psd1`、`docs/XRay_Filter_Expressions.md`、`samples/`、`tests/`、`.github/workflows/powershell-tests.yml` | 設定・クエリ例・合成サンプルを同梱。テストは生成した本物の `.xlsx` の ZIP / XML を読み、セル・数式・書式・図形と実行経路を検証する（Excel は不要）。 |
 
 BAT は作業ディレクトリをツールのルートに合わせ、プロセス内だけ実行ポリシーを指定して PowerShell を呼び、終了コードを返します。`.gitattributes` は BAT の CRLF を保持し、`.gitignore` はローカルの入出力を除外します。

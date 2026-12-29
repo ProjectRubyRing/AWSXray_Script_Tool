@@ -11,7 +11,7 @@ rem Prefer an installed PowerShell 7 if present (faster JSON/script runtime). Wi
 set "XRAY_PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 if exist "%LOCALAPPDATA%\Microsoft\WindowsApps\pwsh.exe" set "XRAY_PS=%LOCALAPPDATA%\Microsoft\WindowsApps\pwsh.exe"
 if exist "%ProgramFiles%\PowerShell\7\pwsh.exe" set "XRAY_PS=%ProgramFiles%\PowerShell\7\pwsh.exe"
-"%XRAY_PS%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\ConvertTo-XRayExcel.ps1" -Clipboard %*
+"%XRAY_PS%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\XRayTool.ps1" Convert -Clipboard %*
 set "XRAY_RC=%ERRORLEVEL%"
 echo.
 pause

@@ -45,20 +45,8 @@ AWSXray_Script_Tool/
 │   ├── Implementation_Review.md       # 処理の流れ・修正理由・検証結果
 │   └── XRay_Filter_Expressions.md     # X-Ray コンソール用 フィルタ式リファレンス
 └── scripts/                           # PowerShell スクリプト本体（直接起動せず .bat から使用）
-    ├── XRayNative.ps1                 # C# で書いた部分（JSON の読み取り・シートと図形の XML の書き出しなど）と、その裏でのコンパイル
-    ├── XRayWarmUp.ps1                 # 起動を速くするため、変換で使う関数を裏で 1 回動かしておく処理（出力には関わらない）
-    ├── XRayXlsx.ps1                   # OpenXML (.xlsx) 直接生成ライブラリ（Excel COM 不要・.NET 標準機能のみ）
-    ├── XRayCommon.ps1                 # 共通関数（JSON 読み込み・トレースのモデル化・ファイル保存・テーマ・状態の定義）
-    ├── XRayAnalysis.ps1               # 処理の分類（アプリ / DB クエリ / DB 借り受け / DB 初期接続 など）と自己時間
-    ├── XRayTraceWorkbook.ps1          # トレース Excel のシート作成
-    ├── XRayTraceMap.ps1               # トレースマップ（サービス間の呼び出し図）の組み立て・フロント/バックの判定・階層型の配置・図形の作成
-    ├── Save-RawJsonFromClipboard.ps1
-    ├── ConvertTo-XRayExcel.ps1
-    ├── Format-TraceList.ps1
-    ├── Build-GuideWorkbook.ps1
-    ├── Replace-XRayFile.ps1           # 作業ファイルと既存ファイルの置換
-    ├── Encode-XlsxToBase64.ps1
-    └── Restore-XlsxFromBase64.ps1
+    ├── XRayTool.ps1                   # 統合 CLI エントリポイント（各 .bat からの起動・C# 並列コンパイル基盤・Base64 変換/単体復元）
+    └── XRayCore.ps1                   # コアライブラリ（JSON 解析・モデル化・処理分類・OpenXML .xlsx 直接生成・トレースマップ描画）
 tests/                                 # 自動テスト（生成した本物の .xlsx を直接検証。Excel 起動不要）
     └── Run-Tests.ps1
 ```
@@ -76,7 +64,7 @@ tests/                                 # 自動テスト（生成した本物の
 
 この操作では `input\json\` に JSON を保存しません。自動保存用の 1 番の BAT を起動している場合は、そちらが別途保存します。保存したくない場合はコピーの前に 1 番を `q` で終了してください。Excel には URL・SQL などが残り得ます。
 
-PowerShell からは `pwsh -NoProfile -File .\scripts\ConvertTo-XRayExcel.ps1 -Clipboard` でも実行できます。`-NoDetails` や `-NoOpen` との併用も可能です。`-Path` や `-InputDir` とは併用できません。
+PowerShell からは `pwsh -NoProfile -File .\scripts\XRayTool.ps1 Convert -Clipboard` でも実行できます。`-NoDetails` や `-NoOpen` との併用も可能です。`-Path` や `-InputDir` とは併用できません。
 
 ### 複数のトレースや一覧を集めて調べる
 
@@ -125,7 +113,7 @@ PowerShell からは `pwsh -NoProfile -File .\scripts\ConvertTo-XRayExcel.ps1 -C
 - 大きなトレースでまずタイムラインとDBイベントを見たい場合、PowerShell で下記を実行すると詳細属性の展開だけを省略できます。Index・エラー・タイムラインは残ります。**機密情報の削除機能ではありません。** URL・SQL などは他の欄に残り得ます。
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\ConvertTo-XRayExcel.ps1 -NoDetails
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\XRayTool.ps1 Convert -NoDetails
 ```
 
 ## 各機能の詳細
@@ -300,10 +288,10 @@ X-Ray コンソールのトレース一覧画面を表ごとコピーしたテ�
 
 メールやチャット等で `.xlsx` ファイルの添付が制限される環境向けに、ガイドExcel（`XRay_Guide.xlsx`）を Base64 テキスト化した `XRay_Guide.xlsx.base64.txt` と復元スクリプトを用意しています。
 
-- **復元する**: `4_RestoreExcelFromBase64.bat` を実行（または `scripts\Restore-XlsxFromBase64.ps1` を実行）  
-  → `XRay_Guide.xlsx.base64.txt` から `XRay_Guide.xlsx` を復元し、SHA256 ハッシュを表示します。既存ファイルと内容が同じならそのまま終了し、異なる場合は既存ファイルを `.bak` に退避して置換します。置換がアクセス拒否になる環境では、`scripts\Restore-XlsxFromBase64.ps1 -OutputPath .\XRay_Guide_restored.xlsx` で新しい名前に復元できます。
+- **復元する**: `4_RestoreExcelFromBase64.bat` を実行（または `scripts\XRayTool.ps1 RestoreBase64` を実行）  
+  → `XRay_Guide.xlsx.base64.txt` から `XRay_Guide.xlsx` を復元し、SHA256 ハッシュを表示します。既存ファイルと内容が同じならそのまま終了し、異なる場合は既存ファイルを `.bak` に退避して置換します。置換がアクセス拒否になる環境では、`scripts\XRayTool.ps1 RestoreBase64 -OutputPath .\XRay_Guide_restored.xlsx` で新しい名前に復元できます。
 - **任意の `.xlsx` を Base64 化する**:  
-  `powershell -ExecutionPolicy Bypass -File scripts\Encode-XlsxToBase64.ps1 -InputPath "対象の.xlsx"`
+  `powershell -ExecutionPolicy Bypass -File scripts\XRayTool.ps1 EncodeBase64 -InputPath "対象の.xlsx"`
 
 ---
 
@@ -317,7 +305,7 @@ powershell -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
 
 複数のウィンドウで分けて実行すると短く済みます（`-Shards 3 -Shard 1`、`-Shards 3 -Shard 2`、`-Shards 3 -Shard 3` の 3 つで全件）。
 
-> ガイドの内容を変えたときは、`scripts\Build-GuideWorkbook.ps1` を実行し、続いて `scripts\Encode-XlsxToBase64.ps1 -Force` で配布用テキストを更新します。
+> ガイドの内容を変えたときは、`scripts\XRayTool.ps1 BuildGuide` を実行し、続いて `scripts\XRayTool.ps1 EncodeBase64 -Force` で配布用テキストを更新します。
 
 ---
 

@@ -2,6 +2,51 @@
 
 手元の入力ファイルを読む Windows 向けツールです。AWS コンソールの「トレース」一覧と詳細の「Raw data」を入力に使い、レポートのリンクを利用者がクリックしたときにブラウザーで対応する詳細を開きます。[AWS 公式のトレース表示手順](https://docs.aws.amazon.com/xray/latest/devguide/xray-console-traces.html)
 
+## 14 回目の変更（全スクリプト再監査・境界バグ修正・日本語表現改善・C# 高速化拡大、基点 `fc89e8d`）
+
+### 見つかった不具合と修正
+
+| 事象（基点で再現） | 原因 | 修正 |
+|---|---|---|
+| 親の無い呼び出しセグメント（OTel `CLIENT` スパン等）の配下に同一分類のサブセグメントや X-Ray 推論セグメント（`inferred: true`）があると、サマリの DB クエリ件数・トレースマップの呼び出し回数が二重計上され、推論セグメントの自己時間が `Net`（通信など）へ漏れ、`StripParts` 描画で `$sp[2].Access` が null 参照になり得る | `XRayAnalysis.ps1` の `$outer` 走査が `Segment` 境界で一律停止していた。また `New-XRayTraceMapGraph` が推論セグメント側で `$owner[$o] = $x` として別セグメント扱いし、自己呼び出し区間に `$null` エッジを追加していた | 親が呼び出し単独のセグメント（`Test-XRayCallSegment`）のときは `$outer` と `$owner` / `$outerCall` を外側の呼び出しセグメントへ統合し、DB `StripParts` にも `$null -ne $sp[2]` ガードを追加した |
+| `cause.exceptions` に例外オブジェクトが記録されているが `type` が省略・空欄のとき、エラー欄の例外型にノードのステータス名（`Fault : msg` や `OK : msg`）が表示される。前後に空白のある文字列 `cause` 参照 ID（`" ex01 "`）が解決されない | `Get-NodeErrorRows` で `ex['type']` が空のフォールバックに `$Node.Status` を使っており、`ExceptionIndex.ContainsKey` の前に `cause` 文字列を `Trim()` していなかった | `type` 欠落時は `'(例外の種類記載なし)'` を表示し、文字列 `cause` は `Trim()` してから `ExceptionIndex` を参照するようにした |
+| トレース一覧のタイムスタンプ列に `2025-12-09 20:50:35 (UTC)` / `(JST)` / `(UTC+09:00)` のようなタイムゾーン括弧があると、`経過時間(Age)` 列に `UTC` 等が入る。また日本語等の時間単位（`ミリ秒`・`マイクロ秒`・`秒`・`分`・`seconds`・`minutes`）が読み取り失敗警告になり、`?foo=1` のようなクエリのみの URL が集計シートで空キーになり得る | `$TimestampFirstInCellRx` が括弧内を無条件に `Age` とみなし、`$TimeRegex` の単位定義が英語短縮形のみ、集計キー生成で `?` 除去前に空判定を行っていた | 括弧内が経過時間表現（`$ParenAgeRx`）のときだけ `Age` へ分離し、日本語・英語フル時間単位を `ConvertTo-Ms` に追加、クエリ文字列除去後に空なら `'(URLなし)'` とした |
+| `sql.sanitized_query` や `db.query.text` が空白文字のみのとき、後続の `sql.url` や `db.statement` へのフォールバックが阻害される。Quarkus/WildFly の `Agroal` プールや OpenTelemetry の `db.namespace` 属性が DB 文脈として認識されない | `New-XRayNode` が `if (-not $resource)`（非空文字列なら空白のみでも真）で判定しており、`$XRayDbContextRegex` と `$hasDbAttr` に `agroal` / `r2dbc` / `sqlserver` / `mssql` / `db.name` / `db.namespace` が無かった | 非空白文字（`\S`）を含む場合のみ採用するよう統一し、DB 文脈パターンと属性判定を拡充した |
+| サロゲートペア境界（31,999 文字目の直後に絵文字等）で 32,000 文字切り詰めされた文字列が `ConvertTo-CellText -SingleLine` と `Write-XlsxRows` の両方を通ると、末尾が `....(truncated)`（ドット 4 つ）になる | 1 回目の切り詰めで `31,999 + 14 = 32,013` 文字（`> 32,000`）になり、2 回目が 32,000 文字目（先頭の `.`）まで残して再切り詰めしていた | `ConvertTo-CellText`・`TraceNode.CleanSingleLine`・`XlsxRowBlockBuilder.CleanCellText` を冪等化し、切り詰め済みの `...(truncated)`（32,014 文字以下）を再切り詰めしないようにした |
+| `Set-XlsxStyle` / `Set-XlsxBorder` に空配列 `-Rows @()` を渡すと、`R1=0, R2=0` の範囲操作が登録され `MaxCol` が広がる | `Rows.Count -gt 0` が偽のとき `$PSBoundParameters.ContainsKey('Rows')` を見ずに `R1..R2` 分岐へ落ちていた | `-Rows` が指定されて要素数 0 のときは即座に `return` し、`C1 < 1` もクランプした |
+| その他境界ケース | `2_ConvertJsonToExcel_Clipboard.bat` / `3_FormatTraceList_Clipboard.bat` が追加引数（`%*`）を転送しない / `Save-RawJsonFromClipboard.ps1` で 100 文字超のカスタム `trace_id` の同名確認が切り詰め前の長さで行われる / `Split-XRayMapText` のサロゲート判定が上位サロゲートの対を確認していない / `tests/Run-Tests.ps1` の時刻なし全体行テストが旧名称 `'全体'` を探して行 0（常に `$null`）を参照していた | 各 BAT に `%*` を追加、100 文字切り詰め後に同名確認を実行、`IsHighSurrogate` + `IsLowSurrogate` の組判定に統一、テストの `Get-XlsxCell` に座標範囲検査（`< 1` 禁止）を追加して全体行検証を修正した |
+
+### レポート文言・見出しの改善
+
+- **一覧シート（`Format-TraceList.ps1`）**: 見出しの和英不統一を解消し、`経過(Age)` → `経過時間(Age)`、`Duration[ms]` → `所要時間(Duration)[ms]` に改善（新旧いずれの見出しでも再読み込み可能）。
+- **詳細シート・Index シート（`XRayCommon.ps1` / `XRayAnalysis.ps1` / `XRayTraceMap.ps1` / `XRayTraceWorkbook.ps1`）**:
+  - 階層復元の注記（`親ノードの ID と parent_id が不一致 …`、`parent_id の循環参照を検出したため、ここで親子関係を切断してルートとして表示`、`親ノード (parent_id: …) がこのトレース内に存在しないため、ルートとして表示`）をより明確な表現に改善。
+  - タイムライン・サマリ・エラー・詳細属性・DB 接続イベント・トレースマップ・Index の案内文を自然な日本語に整理（「`開始・終了時刻がそろわない N ノードを集計から除外 (処理中または時刻不整合)`」「`※ 標準の SQL 計装 (X-Ray SDK for Java の TracingDataSource など) はクエリのみを記録します。借り受け・初期接続を計測するにはデータソースや接続プールへの追加計装が必要です`」「`記録されたエラー・例外はありません`」「`所属サービス不明の処理`」など）。
+- 変更に合わせて `Build-GuideWorkbook.ps1`・`XRay_Guide.xlsx`・`XRay_Guide.xlsx.base64.txt`・`README.md` を更新。
+
+### 高速化
+
+- **起動・バックグラウンドコンパイルの軽量化（`XRayNative.ps1` / `XRayWarmUp.ps1`）**:
+  - Windows PowerShell 5.1 の `Start-XRayNativeCompile` が `[powershell]::Create()`（既定の `InitialSessionState.CreateDefault()` 構築でメインスレッドを約 460 ms ブロック）を呼んでいた箇所を、空の `InitialSessionState.Create()` + `CSharpCodeProvider`（`/optimize+`・インメモリ生成）へ置き換え、メインスレッドのブロックを約 90 ms（5 倍以上高速）に短縮した。PowerShell 7 でも `InitialSessionState.CreateDefault2()` をウォームアップと共有し、完了後の `Runspace` / `WaitHandle` を確実に破棄するようにした。
+  - `XRayWarmUp.ps1` の 5 ms ポーリング待機（`Start-Sleep -Milliseconds 5`）を `AsyncWaitHandle.WaitOne` によるイベント待機へ置き換えた。
+- **モデル構築・解析・詳細シート構築・図レイアウトの C# 高速化（Pure PowerShell フォールバックと 100% XML 一致を維持）**:
+  - `TraceNode.BuildTree`（セグメント木の反復構築・HTTP/状態/リソース抽出）、`TraceNode.ComputeSelfTimes`（区間ソートと自己時間計算）、`TimelineBuilder`（タイムライン行配列と全体行バケット集計）、`DetailFlattener.FlattenAll` / `MeasureKeyWidths` / `BuildDetailSection`（数万行の詳細属性ブロック・区切り線・長キー折り返し行の直接構築）、`XlsxTextMetrics`、`MapTextMetrics`、`MapLayoutHelper`（単調回帰 `SetLayerY` / `GetPortOffsets` / `GetStripRuns`）、`XlsxShape.CreatePath` を C# 5.0 互換コードで実装した。
+  - `XlsxSheetWriter` の XML 出力で、行番号文字列・書式属性文字列の事前キャッシュと `char[]` チャンク直接フラッシュにより大量セル書き出し時の文字列確保を削減し、`JsonReader`（PS 7）でも配列長を `GetArrayLength()` で事前確保した。
+
+| 計測項目（この PC、基点 `fc89e8d` → 今回） | PowerShell 7.7.1 | Windows PowerShell 5.1 |
+|---|---:|---:|
+| 4,001 ノード（26,001 詳細属性行）インプロセス合計（ウォーム後） | 2,110 ms → **1,490 ms**（-29.4%） | 1,282 ms → **1,049 ms**（-18.2%） |
+| 　うちモデル構築（`New-XRayTraceModel`） | 404 ms → **99 ms**（4.1 倍） | 83 ms → **33〜51 ms**（最大 2.5 倍） |
+| 　うち詳細・タイムライン行構築（`Timeline` + `Detail` + `Composite`） | 775 ms → **59 ms**（13.1 倍） | 825 ms → **178 ms**（4.6 倍） |
+| E2E 別プロセス変換：1 トレース 4,001 ノード（`-NoOpen`） | 4,557 ms → **3,315 ms**（-27.3%） | 5,187 ms → **4,819 ms**（-7.1%） |
+| E2E 別プロセス変換：サンプル 4 トレース（`-NoOpen`） | 3,685 ms → **3,120 ms**（-15.3%） | 5,255 ms → **5,054 ms**（-3.8%） |
+| 自動テスト全件通し実行（194 件 → 200 件） | 53.58 秒 → **54.59 秒**（+6 件追加込み） | 90.43 秒 → **79.84 秒**（-11.7%、+6 件追加込み） |
+
+### 検証（14 回目）
+
+- 自動テスト（`tests/Run-Tests.ps1`）: Windows PowerShell 5.1.26100.10248 と PowerShell 7.7.1 の両方で **200 件成功 / 0 件失敗**（194 → 200。6 件の複合回帰テストを追加し、C# パスと Pure PowerShell パスの全 ZIP エントリ XML 一致を確認）。
+- エンコーディング・配布物整合: 全 `.ps1`（15 ファイル）の UTF-8 BOM、全 `.bat`（6 ファイル）と `XRay_Guide.xlsx.base64.txt` の CRLF・引数転送（`%*`）、および `XRay_Guide.xlsx` と Base64 テキストの SHA256 完全一致を自動テストと実コマンドで確認。
+
 ## 13 回目の変更（全体点検・不具合修正・文言整理・高速化、基点 `18e4736`）
 
 ### 見つかった不具合と修正

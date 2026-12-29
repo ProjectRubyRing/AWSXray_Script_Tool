@@ -154,6 +154,15 @@ function New-XRayTraceMapGraph {
         $o = $x.Order
         $p = $x.Parent
         if ($x.Kind -eq 'Segment') {
+            if ($null -ne $p -and $x.Doc['inferred'] -is [bool] -and $x.Doc['inferred']) {
+                $pOwn = $owner[$p.Order]
+                if ($null -ne $pOwn -and (Test-XRayCallSegment $pOwn)) {
+                    # 親の無い呼び出しセグメント (OTel CLIENT スパン等) の配下に推論セグメントが付いた場合も、同じ 1 回の呼び出しとしてまとめる
+                    $owner[$o] = $pOwn
+                    $outerCall[$o] = $outerCall[$p.Order]
+                    continue
+                }
+            }
             $owner[$o] = $x
             # 親の無い呼び出しそのものがセグメントとして記録された場合 (OTel の CLIENT スパンなど)、
             # その内側のサブセグメントは同じ呼び出しの一部であり、呼び出し先からの新たな下流呼び出しにしない
@@ -407,7 +416,7 @@ function Get-XRayMapPartLabel {
         'External'   { return '外部・AWS の呼び出し' }
         'OwnManaged' { return 'AWS サービス自身の処理' }
         'Net'        { return 'サービス間の通信など' }
-        default      { return '所属が不明な処理' }
+        default      { return '所属サービス不明の処理' }
     }
 }
 
@@ -520,6 +529,11 @@ function Measure-XRayMapText {
     if ($Bold) { $cache = $script:XRayMapEmCacheBold; $tbl = $script:XRayMapGlyphWBold; $kana = 900 }
     $em = $cache[$Text]
     if ($null -ne $em) { return $em * $Size / 750.0 }
+    if ($script:XlsxSerializerReady) {
+        $em = [XRayTool.MapTextMetrics]::MeasureEm($Text, [bool]$Bold)
+        $cache[$Text] = $em
+        return $em * $Size / 750.0
+    }
     $em = 0
     foreach ($ch in $Text.ToCharArray()) {
         $c = [int]$ch
@@ -539,6 +553,7 @@ function Get-XRayMapCharWidths {
     # 文字 (UTF-16 の 1 単位) ごとの幅 (1 em = 1000) の配列。Measure-XRayMapText と同じ見積もりで、省略・折り返しの位置を決めるのに使う。
     # サロゲート ペアは上位側に 1 文字分の幅を持たせ、下位側は 0 (ペアを分けない)
     param([string]$Text, [bool]$Bold)
+    if ($script:XlsxSerializerReady) { return , [XRayTool.MapTextMetrics]::CharWidths($Text, $Bold) }
     $tbl = $script:XRayMapGlyphW; $kana = 816
     if ($Bold) { $tbl = $script:XRayMapGlyphWBold; $kana = 900 }
     $out = [int[]]::new($Text.Length)
@@ -565,6 +580,7 @@ function Get-XRayMapLineHeight {
 function Get-XRayMapFitText {
     # 図のラベル用に、幅 MaxWidth (ピクセル) に収まるよう末尾を「…」で省略する (全文は図形の代替テキストとタイムラインにある)
     param([string]$Text, [double]$Size, [double]$MaxWidth, [switch]$Bold)
+    if ($script:XlsxSerializerReady) { return [XRayTool.MapTextMetrics]::FitText($Text, $Size, $MaxWidth, [bool]$Bold) }
     $s = [string](ConvertTo-CellText $Text -SingleLine)
     if ((Measure-XRayMapText $s $Size -Bold:$Bold) -le $MaxWidth) { return $s }
     $ell = [string][char]0x2026
@@ -602,6 +618,11 @@ function Split-XRayMapText {
     $cacheKey = [string]$Size + '|' + $MaxBoxWidth + '|' + [int][bool]$Bold + '|' + $Text
     $known = $script:XRayMapSplitCache[$cacheKey]
     if ($null -ne $known) { return , $known }
+    if ($script:XlsxSerializerReady) {
+        $splitArr = [XRayTool.MapTextMetrics]::SplitText($Text, $Size, $MaxBoxWidth, [bool]$Bold)
+        $script:XRayMapSplitCache[$cacheKey] = $splitArr
+        return , $splitArr
+    }
     # 性能: 1 文字ごとに幅と文字枠の計算の関数を呼ばない (Windows PowerShell 5.1 は 1 回の呼び出しに数十 µs かかる)。
     #   文字枠の幅 = ceil(w + max(12, w * 0.08)) (Get-XRayMapTextBoxWidth)。これが上限を超えるのは、w + max(12, w * 0.08) が上限の整数部を超えるとき
     $limit = [math]::Floor($MaxBoxWidth)
@@ -638,7 +659,7 @@ function Split-XRayMapText {
             if ($breaks[$rest[$j - 1]]) { $cut = $j; break }
             if ($j -lt $n -and $rest[$j] -eq '(') { $cut = $j; break }
         }
-        if ($cut -lt $n -and [char]::IsLowSurrogate($rest[$cut])) { $cut-- }
+        if ($cut -gt 1 -and $cut -lt $n -and [char]::IsHighSurrogate($rest[$cut - 1]) -and [char]::IsLowSurrogate($rest[$cut])) { $cut-- }
         $lines.Add($rest.Substring(0, $cut).TrimEnd())
         $rest = $rest.Substring($cut).TrimStart()
         $base += $n - $rest.Length
@@ -936,6 +957,10 @@ function Set-XRayMapLayerY {
     # (間隔の分をずらすと単調回帰になる。プール隣接違反アルゴリズムで解き、上下の範囲で切り詰める)。
     # ノードの重みを通過点より大きくし、ぶつかるときは長い線の側が譲る (サービスの連なりが波打たない)
     param([int[]]$Ids, [double[]]$Desired, [double[]]$Up, [double[]]$Down, [bool[]]$IsDummy, [double]$Sep, [double]$DummySep, [double]$Top, [double]$Bottom, [double[]]$Y)
+    if ($script:XlsxSerializerReady) {
+        [XRayTool.MapLayoutHelper]::SetLayerY($Ids, $Desired, $Up, $Down, $IsDummy, $Sep, $DummySep, $Top, $Bottom, $Y)
+        return
+    }
     $k = $Ids.Count
     if ($k -eq 0) { return }
     $G = [double[]]::new($k)
@@ -1041,6 +1066,7 @@ function Get-XRayMapPortOffsets {
     # 間隔 (同じ相手との 2 本 = 往復の呼び出しは PairStep、それ以外は Step) と範囲 (± MaxHalf) を守りながら、希望の位置に最も近づける
     # (まっすぐ進める線は一直線になり、上下の相手へ向かう線はその方向へ寄る)。並べた幅が範囲を超えるときは、間隔の比を保って縮める
     param([int[]]$Partners, [double[]]$Desired, [double]$Step, [double]$PairStep, [double]$MaxHalf = [double]::MaxValue)
+    if ($script:XlsxSerializerReady) { return , [XRayTool.MapLayoutHelper]::GetPortOffsets($Partners, $Desired, $Step, $PairStep, $MaxHalf) }
     $k = $Partners.Count
     $at = [double[]]::new($k)
     for ($j = 1; $j -lt $k; $j++) {
@@ -1122,6 +1148,9 @@ function Get-XRayMapStripRuns {
     # 時間の区間 @(開始, 終了) (エポック秒。終了が無ければトレースの終わりまで) を、幅 Width (px) の帯の上で塗る範囲 @(左, 右, 左, 右, …) にする。
     # 短い区間も 1.5 px は塗り、重なり・隙間が 1 px 未満の区間はまとめる (何百回の呼び出しでも範囲の数は帯の幅までに収まる)
     param($Spans, [double]$Start, [double]$TotalMs, [double]$Width)
+    if ($script:XlsxSerializerReady -and $Spans -is [System.Collections.IList]) {
+        return , [XRayTool.MapLayoutHelper]::GetStripRuns($Spans, $Start, $TotalMs, $Width)
+    }
     $lo = [double[]]::new($Spans.Count); $hi = [double[]]::new($Spans.Count); $m = 0
     $scale = $Width * 1000.0 / $TotalMs
     foreach ($sp in $Spans) {
@@ -1421,7 +1450,7 @@ function Get-XRayTraceMapLayout {
         } elseif ($node.IsDb) {
             foreach ($rd in $script:XRayRoleDefs) {
                 $mine = [System.Collections.Generic.List[object]]::new()
-                foreach ($sp in $node.Spans) { if ($sp[2].Access -eq $rd.Key) { $mine.Add($sp) } }
+                foreach ($sp in $node.Spans) { if ($null -ne $sp[2] -and $sp[2].Access -eq $rd.Key) { $mine.Add($sp) } }
                 if ($mine.Count -gt 0) { $parts.Add([pscustomobject]@{ Tone = 'Fill'; Role = $rd.Key; Runs = (Get-XRayMapStripRuns $mine $traceStart $g.TotalMs $stripW) }) }
             }
         } else { $parts.Add([pscustomobject]@{ Tone = 'Fill'; Role = ''; Runs = (Get-XRayMapStripRuns $node.Spans $traceStart $g.TotalMs $stripW) }) }

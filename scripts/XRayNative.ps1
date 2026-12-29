@@ -9,16 +9,67 @@
 
 $script:XRayNativeJob = $null
 $script:XRayWarmUpGate = $null
+$script:XRayWarmUpJobs = $null
+$script:XRayInitialState = $null
+
+function Clear-XRayWarmUpJobs {
+    # 完了済みの裏ランスペースを破棄し、対話セッションでの連続実行時にメモリを残さない
+    if ($null -eq $script:XRayWarmUpJobs) { return }
+    $stillRunning = $false
+    foreach ($w in $script:XRayWarmUpJobs) {
+        if ($null -eq $w.Shell) { continue }
+        if ($w.Handle.IsCompleted) {
+            try { $w.Shell.Dispose() } catch { Write-Verbose $_.Exception.Message }
+            $w.Shell = $null
+        } else {
+            $stillRunning = $true
+        }
+    }
+    if (-not $stillRunning) {
+        $script:XRayWarmUpJobs = $null
+        if ($null -ne $script:XRayWarmUpGate) {
+            try { $script:XRayWarmUpGate.Dispose() } catch { Write-Verbose $_.Exception.Message }
+            $script:XRayWarmUpGate = $null
+        }
+    }
+}
 
 function Start-XRayNativeCompile {
     # C# のコンパイルを裏で始める (コンパイル済みなら何もしない)
+    Clear-XRayWarmUpJobs
     if ($null -ne $script:XRayNativeJob) { return }
     foreach ($asm in [AppDomain]::CurrentDomain.GetAssemblies()) { if ($null -ne $asm.GetType('XRayTool.XlsxSheetWriter', $false)) { return } }
     try {
-        # PowerShell 7 では JSON の読み取り部も同時にコンパイルする (2 回に分けると約 0.2 秒長い。5.1 は .NET Framework の JavaScriptSerializer を使う)
-        $source = $script:XlsxSerializerSource
-        if ($PSVersionTable.PSEdition -ne 'Desktop') { $source = $script:XRayJsonReaderSource + "`n" + $source }
-        $shell = [powershell]::Create()
+        if ($PSVersionTable.PSEdition -eq 'Desktop') {
+            # Windows PowerShell 5.1: 空の InitialSessionState (数 ms で起動) から CSharpCodeProvider を直接呼び、
+            # CreateDefault() のスナップイン読込 (約 0.4 秒のメインスレッド停止) を避ける
+            $emptyState = [Management.Automation.Runspaces.InitialSessionState]::Create()
+            $shell = [powershell]::Create($emptyState)
+            [void]$shell.AddScript(@'
+param([string]$Source)
+$cp = New-Object System.CodeDom.Compiler.CompilerParameters -ArgumentList @(,[string[]]@('System.dll', 'System.Core.dll'))
+$cp.GenerateInMemory = $true
+$cp.GenerateExecutable = $false
+$cp.TreatWarningsAsErrors = $false
+$cp.CompilerOptions = '/optimize+'
+$prov = New-Object Microsoft.CSharp.CSharpCodeProvider
+try {
+    $res = $prov.CompileAssemblyFromSource($cp, $Source)
+    if ($res.Errors.HasErrors) { throw $res.Errors[0].ErrorText }
+    [void]$res.CompiledAssembly
+} finally {
+    $prov.Dispose()
+}
+'@).AddArgument($script:XlsxSerializerSource)
+            $script:XRayNativeJob = [pscustomobject]@{ Shell = $shell; Handle = $shell.BeginInvoke() }
+            return
+        }
+        # PowerShell 7 では JSON の読み取り部も同時にコンパイルする (CreateDefault2 を WarmUp と共有して起動負荷を抑える)
+        $source = $script:XRayJsonReaderSource + "`n" + $script:XlsxSerializerSource
+        if ($null -eq $script:XRayInitialState) {
+            $script:XRayInitialState = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()
+        }
+        $shell = [powershell]::Create($script:XRayInitialState)
         [void]$shell.AddScript('param($Source) Add-Type -TypeDefinition $Source -ErrorAction Stop').AddArgument($source)
         $script:XRayNativeJob = [pscustomobject]@{ Shell = $shell; Handle = $shell.BeginInvoke() }
     } catch { Write-Verbose ('C# のコンパイルを裏で始められません (使うときにコンパイルします): {0}' -f $_.Exception.Message) }
@@ -27,9 +78,9 @@ function Start-XRayNativeCompile {
 function Wait-XRayNativeCompile {
     # 裏で始めたコンパイルが終わるのを待つ (始めていなければ何もしない)。成否は型の有無で判定する
     $job = $script:XRayNativeJob
-    if ($null -eq $job) { return }
+    if ($null -eq $job) { Clear-XRayWarmUpJobs; return }
     $script:XRayNativeJob = $null
-    try { [void]$job.Shell.EndInvoke($job.Handle) } catch { Write-Verbose $_.Exception.Message } finally { $job.Shell.Dispose() }
+    try { [void]$job.Shell.EndInvoke($job.Handle) } catch { Write-Verbose $_.Exception.Message } finally { $job.Shell.Dispose(); Clear-XRayWarmUpJobs }
 }
 
 function Start-XRayWarmUp {
@@ -41,13 +92,17 @@ function Start-XRayWarmUp {
     try {
         $gate = [Threading.ManualResetEvent]::new($false)
         # 表側と同じ作り (CreateDefault2) のランスペース: 標準のコマンドをモジュールとして読み込むので、その準備も表側と共有される
-        $state = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()
+        if ($null -eq $script:XRayInitialState) {
+            $script:XRayInitialState = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()
+        }
+        $jobs = [System.Collections.Generic.List[object]]::new()
         foreach ($part in $Parts) {
-            $shell = [powershell]::Create($state)
+            $shell = [powershell]::Create($script:XRayInitialState)
             [void]$shell.AddCommand("$PSScriptRoot\XRayWarmUp.ps1").AddParameter('Ready', $gate).AddParameter('Native', $script:XRayNativeJob.Handle).AddParameter('Part', $part)
-            [void]$shell.BeginInvoke()   # 終わりは待たない (結果は使わない。プロセスが先に終わってもよい)
+            $jobs.Add([pscustomobject]@{ Shell = $shell; Handle = $shell.BeginInvoke() })
         }
         $script:XRayWarmUpGate = $gate
+        $script:XRayWarmUpJobs = $jobs
     } catch { Write-Verbose ('関数の初回の実行を裏で始められません (処理時間が延びるだけで、結果は変わりません): {0}' -f $_.Exception.Message) }
 }
 
@@ -111,9 +166,10 @@ namespace XRayTool {
                     foreach (var p in e.EnumerateObject()) { d[Name(p)] = Convert(p.Value); }
                     return d;
                 case JsonValueKind.Array:
-                    var list = new List<object>();
-                    foreach (var x in e.EnumerateArray()) { list.Add(Convert(x)); }
-                    return list.ToArray();
+                    var arr = new object[e.GetArrayLength()];
+                    int ai = 0;
+                    foreach (var x in e.EnumerateArray()) { arr[ai++] = Convert(x); }
+                    return arr;
                 case JsonValueKind.String: return Text(e);
                 case JsonValueKind.Number:
                     long n; if (e.TryGetInt64(out n)) { return n; }
@@ -147,6 +203,712 @@ namespace XRayTool {
         public int Depth, Order, Row, CategoryCode;
         public string Note = "", HierarchyNote = "";
         public readonly List<object> Children = new List<object>();
+
+        struct StackItem {
+            public IDictionary Doc;
+            public string Kind;
+            public TraceNode Parent;
+            public StackItem(IDictionary doc, string kind, TraceNode parent) { Doc = doc; Kind = kind; Parent = parent; }
+        }
+
+        public static string AsPsString(object v) {
+            if (v == null) return "";
+            var s = v as string;
+            if (s != null) return s;
+            if (v is bool) return (bool)v ? "True" : "False";
+            var f = v as IFormattable;
+            return f != null ? f.ToString(null, CultureInfo.InvariantCulture) : v.ToString();
+        }
+
+        static string NonBlankScalar(object v) {
+            if (v == null || v is IDictionary) return null;
+            string s = AsPsString(v);
+            return string.IsNullOrWhiteSpace(s) ? null : s;
+        }
+
+        static object ToEpochDouble(object tv) {
+            if (tv == null || tv is bool) return null;
+            if (tv is double) {
+                double d = (double)tv;
+                return (double.IsNaN(d) || double.IsInfinity(d)) ? null : (object)d;
+            }
+            if (tv is decimal) {
+                decimal dv = (decimal)tv;
+                decimal whole = decimal.Truncate(dv);
+                if (whole != dv && whole < 9007199254740992m && whole > -9007199254740992m) {
+                    return (object)((double)whole + (double)(dv - whole));
+                }
+                return (object)(double)dv;
+            }
+            if (tv is long) return (object)(double)(long)tv;
+            if (tv is int) return (object)(double)(int)tv;
+            var s = tv as string;
+            if (s != null) {
+                if (string.IsNullOrWhiteSpace(s)) return null;
+                double parsed;
+                if (!double.TryParse(s.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out parsed) || double.IsNaN(parsed) || double.IsInfinity(parsed)) return null;
+                return (object)parsed;
+            }
+            try {
+                double num = Convert.ToDouble(tv, CultureInfo.InvariantCulture);
+                return (double.IsNaN(num) || double.IsInfinity(num)) ? null : (object)num;
+            } catch { return null; }
+        }
+
+        // ConvertTo-CellText -SingleLine と同一の整形 (制御文字の除去、改行・タブの単一空白化、32000 文字制限。再実行しても同じ結果になる冪等な整形)
+        public static string CleanSingleLine(string s) {
+            if (string.IsNullOrEmpty(s)) return "";
+            bool alreadyTrunc = s.Length <= 32014 && s.EndsWith("...(truncated)", StringComparison.Ordinal);
+            bool need = s.Length > 32000 && !alreadyTrunc;
+            if (!need) {
+                for (int i = 0; i < s.Length; i++) {
+                    if (s[i] < 0x20) { need = true; break; }
+                }
+            }
+            if (!need) return s;
+            var sb = new StringBuilder(Math.Min(s.Length, 32032));
+            bool pendingSpace = false;
+            for (int i = 0; i < s.Length; i++) {
+                char c = s[i];
+                if (c < 0x20) {
+                    if (c == '\r' || c == '\n' || c == '\t') pendingSpace = true;
+                    continue;
+                }
+                if (pendingSpace) {
+                    sb.Append(' ');
+                    pendingSpace = false;
+                }
+                sb.Append(c);
+            }
+            if (pendingSpace) sb.Append(' ');
+            string res = sb.ToString();
+            if (res.Length > 32000 && !(res.Length <= 32014 && res.EndsWith("...(truncated)", StringComparison.Ordinal))) {
+                int len = 32000;
+                if (char.IsHighSurrogate(res[len - 1])) len--;
+                res = res.Substring(0, len) + "...(truncated)";
+            }
+            return res;
+        }
+
+        public static TraceNode BuildTree(IDictionary rootDoc, string rootKind, TraceNode rootParent, IList nodes) {
+            var stack = new Stack<StackItem>();
+            stack.Push(new StackItem(rootDoc, rootKind, rootParent));
+            TraceNode first = null;
+            while (stack.Count > 0) {
+                StackItem cur = stack.Pop();
+                IDictionary src = cur.Doc;
+                TraceNode par = cur.Parent;
+                string id = AsPsString(src["id"]);
+                if (string.IsNullOrWhiteSpace(id)) throw new InvalidOperationException("セグメント ID がありません。");
+
+                var http = src["http"] as IDictionary;
+                var req = http != null ? http["request"] as IDictionary : null;
+                var resp = http != null ? http["response"] as IDictionary : null;
+
+                object httpStatus = null;
+                object rawStatus = resp != null ? resp["status"] : null;
+                if (rawStatus != null && !(rawStatus is bool)) {
+                    var rsStr = rawStatus as string;
+                    if (rsStr != null) {
+                        string rs = rsStr.Trim();
+                        if (rs.Length == 3 && rs[0] >= '1' && rs[0] <= '5' && char.IsDigit(rs[1]) && char.IsDigit(rs[2])) {
+                            int parsedCode;
+                            if (int.TryParse(rs, NumberStyles.None, CultureInfo.InvariantCulture, out parsedCode) && parsedCode >= 100 && parsedCode <= 599) {
+                                httpStatus = parsedCode;
+                            }
+                        }
+                    } else if (rawStatus is int) {
+                        int iv = (int)rawStatus;
+                        if (iv >= 100 && iv <= 599) httpStatus = iv;
+                    } else if (rawStatus is long) {
+                        long lv = (long)rawStatus;
+                        if (lv >= 100 && lv <= 599) httpStatus = (int)lv;
+                    } else if (rawStatus is decimal || rawStatus is double || rawStatus is float) {
+                        double dv = Convert.ToDouble(rawStatus, CultureInfo.InvariantCulture);
+                        if (!double.IsNaN(dv) && !double.IsInfinity(dv) && dv == Math.Truncate(dv) && dv >= 100.0 && dv <= 599.0) {
+                            httpStatus = (int)dv;
+                        }
+                    }
+                }
+
+                bool fault = (src["fault"] is bool) && (bool)src["fault"];
+                bool err = (src["error"] is bool) && (bool)src["error"];
+                bool thr = (src["throttle"] is bool) && (bool)src["throttle"];
+                bool inProgress = (src["in_progress"] is bool) && (bool)src["in_progress"];
+                if (httpStatus != null) {
+                    int hs = (int)httpStatus;
+                    if (hs >= 500) fault = true;
+                    else if (hs == 429) { thr = true; err = true; }
+                    else if (hs >= 400) err = true;
+                }
+                string status = fault ? "Fault" : (thr ? "Throttle" : (err ? "Error" : (inProgress ? "Pending" : "OK")));
+
+                string origin = AsPsString(src["origin"]);
+                if (origin.Length == 0) origin = AsPsString(src["namespace"]);
+
+                var aws = src["aws"] as IDictionary;
+                var sql = src["sql"] as IDictionary;
+                string resource = req != null ? NonBlankScalar(req["url"]) : null;
+                if (resource == null && aws != null) {
+                    string op = NonBlankScalar(aws["operation"]);
+                    if (op != null) {
+                        string target = NonBlankScalar(aws["table_name"]);
+                        if (target == null) {
+                            var tNames = aws["table_names"] as IList;
+                            if (tNames != null && tNames.Count > 0) {
+                                var parts = new string[tNames.Count];
+                                for (int ti = 0; ti < tNames.Count; ti++) parts[ti] = AsPsString(tNames[ti]);
+                                string joined = string.Join(", ", parts);
+                                if (!string.IsNullOrWhiteSpace(joined)) target = joined;
+                            }
+                        }
+                        if (target == null) target = NonBlankScalar(aws["queue_url"]);
+                        if (target == null) {
+                            string bucket = NonBlankScalar(aws["bucket_name"]);
+                            if (bucket != null) {
+                                string objKey = NonBlankScalar(aws["key"]);
+                                target = objKey != null ? (bucket + "/" + objKey) : bucket;
+                            }
+                        }
+                        if (target == null) target = NonBlankScalar(aws["function_name"]);
+                        if (target == null) target = NonBlankScalar(aws["topic_arn"]);
+                        if (target == null) target = NonBlankScalar(aws["stream_name"]);
+                        if (target == null) target = NonBlankScalar(aws["state_machine_arn"]);
+                        resource = target != null ? (op + " (" + target + ")") : op;
+                    }
+                }
+                if (resource == null && sql != null) resource = NonBlankScalar(sql["sanitized_query"]);
+                if (resource == null && sql != null) resource = NonBlankScalar(sql["url"]);
+                if (resource == null) {
+                    var meta = src["metadata"] as IDictionary;
+                    if (meta != null) {
+                        foreach (object mns in meta.Keys) {
+                            var md = meta[mns] as IDictionary;
+                            if (md == null) continue;
+                            string q = NonBlankScalar(md["db.query.text"]);
+                            if (q == null) q = NonBlankScalar(md["db.statement"]);
+                            if (q != null) { resource = q; break; }
+                        }
+                    }
+                    if (resource == null) {
+                        var ann = src["annotations"] as IDictionary;
+                        if (ann != null) {
+                            string q = NonBlankScalar(ann["db_query_text"]);
+                            if (q == null) q = NonBlankScalar(ann["db_statement"]);
+                            if (q != null) resource = q;
+                        }
+                    }
+                }
+                if (resource == null) resource = NonBlankScalar(src["resource_arn"]);
+                if (resource == null) resource = "";
+
+                string parentId = AsPsString(src["parent_id"]);
+                string hierarchyNote = "";
+                if (par != null) {
+                    string parId = (string)par.Id;
+                    if (parentId.Length > 0 && !string.Equals(parentId, parId, StringComparison.OrdinalIgnoreCase)) {
+                        hierarchyNote = "親ノードの ID と parent_id が不一致 (記載値: " + parentId + ") のため、埋め込み先の親ノード配下に表示";
+                    }
+                    parentId = parId;
+                }
+                string method = req != null ? AsPsString(req["method"]) : "";
+
+                var node = new TraceNode();
+                node.Id = id;
+                node.ParentId = parentId;
+                node.Name = AsPsString(src["name"]);
+                node.Kind = cur.Kind;
+                node.Origin = origin;
+                node.Start = ToEpochDouble(src["start_time"]);
+                node.End = ToEpochDouble(src["end_time"]);
+                node.InProgress = inProgress;
+                node.Status = status;
+                node.Method = method;
+                node.HttpStatus = httpStatus;
+                node.Resource = resource;
+                node.Doc = src;
+                node.Parent = par;
+                node.Order = nodes.Count;
+                node.HierarchyNote = hierarchyNote;
+
+                nodes.Add(node);
+                if (first == null) first = node;
+                else par.Children.Add(node);
+
+                object subs = src["subsegments"];
+                if (subs != null) {
+                    var subDict = subs as IDictionary;
+                    if (subDict != null) {
+                        stack.Push(new StackItem(subDict, "Subsegment", node));
+                    } else {
+                        var subList = subs as IList;
+                        if (subList != null) {
+                            for (int k = subList.Count - 1; k >= 0; k--) {
+                                object sub = subList[k];
+                                var sd = sub as IDictionary;
+                                if (sd != null) stack.Push(new StackItem(sd, "Subsegment", node));
+                                else if (sub != null) throw new InvalidOperationException("subsegments に不正な要素があります。");
+                            }
+                        } else {
+                            throw new InvalidOperationException("subsegments に不正な要素があります。");
+                        }
+                    }
+                }
+            }
+            return first;
+        }
+
+        public static bool ComputeSelfTimes(IList nodes, IDictionary codesByCat) {
+            int count = nodes.Count;
+            for (int i = 0; i < count; i++) {
+                if (!(nodes[i] is TraceNode)) return false;
+            }
+            for (int i = 0; i < count; i++) {
+                var n = (TraceNode)nodes[i];
+                n.Row = i + 1;
+                object codeObj = codesByCat[n.Category];
+                n.CategoryCode = codeObj != null ? Convert.ToInt32(codeObj, CultureInfo.InvariantCulture) : 0;
+                n.DurationMs = null;
+                n.SelfMs = null;
+                n.SelfIntervals = null;
+                n.SlowBorrow = false;
+                n.SelfIncomplete = false;
+                if (n.Start != null && n.End != null) {
+                    double s = (double)n.Start, e = (double)n.End;
+                    if (e >= s) n.DurationMs = (e - s) * 1000.0;
+                }
+            }
+            for (int i = 0; i < count; i++) {
+                var n = (TraceNode)nodes[i];
+                if (n.DurationMs == null) continue;
+                List<object> kids = n.Children;
+                int kc = kids.Count;
+                double ns = (double)n.Start, ne = (double)n.End;
+                double dur = (double)n.DurationMs;
+                if (kc == 0) {
+                    n.SelfMs = n.DurationMs;
+                    if (dur > 0.0) n.SelfIntervals = new object[] { new object[] { ns, ne } };
+                    continue;
+                }
+                var starts = new double[kc];
+                var ends = new double[kc];
+                int m = 0;
+                bool inOrder = true;
+                for (int ki = 0; ki < kc; ki++) {
+                    var c = (TraceNode)kids[ki];
+                    if (c.Start != null && c.End != null && (double)c.End < (double)c.Start) {
+                        n.SelfIncomplete = true;
+                        break;
+                    }
+                    if ((c.Start != null && (double)c.Start >= ne) || (c.End != null && (double)c.End <= ns)) continue;
+                    if (c.Start == null || c.End == null) {
+                        n.SelfIncomplete = true;
+                        break;
+                    }
+                    double s = (double)c.Start; if (s < ns) s = ns;
+                    double e = (double)c.End; if (e > ne) e = ne;
+                    if (e > s) {
+                        if (m > 0 && s < starts[m - 1]) inOrder = false;
+                        starts[m] = s;
+                        ends[m] = e;
+                        m++;
+                    }
+                }
+                if (n.SelfIncomplete) continue;
+                if (!inOrder) Array.Sort(starts, ends, 0, m);
+                double cursor = ns;
+                double sum = 0.0;
+                var ivs = new List<object>();
+                for (int k = 0; k < m; k++) {
+                    if (starts[k] > cursor) {
+                        ivs.Add(new object[] { cursor, starts[k] });
+                        sum += starts[k] - cursor;
+                    }
+                    if (ends[k] > cursor) cursor = ends[k];
+                }
+                if (ne > cursor) {
+                    ivs.Add(new object[] { cursor, ne });
+                    sum += ne - cursor;
+                }
+                n.SelfIntervals = ivs.ToArray();
+                n.SelfMs = sum * 1000.0;
+            }
+            return true;
+        }
+    }
+
+    public static class XlsxTextMetrics {
+        public static double GetTextWidth(string s, bool bold) {
+            if (string.IsNullOrEmpty(s)) return 0.0;
+            int w = s.Length;
+            for (int i = 0; i < s.Length; i++) {
+                if (s[i] > 0x7F) w++;
+            }
+            return bold ? w * 1.08 : (double)w;
+        }
+
+        public static double GetFitWidth(IList texts, double min, double max, double pad, bool bold) {
+            double boldFactor = bold ? 1.08 : 1.0;
+            double m = 0.0;
+            if (texts != null) {
+                for (int ti = 0; ti < texts.Count; ti++) {
+                    string s = TraceNode.AsPsString(texts[ti]);
+                    int raw = s.Length;
+                    for (int i = 0; i < s.Length; i++) {
+                        if (s[i] > 0x7F) raw++;
+                    }
+                    double w = raw * boldFactor;
+                    if (w + pad >= max) return max;
+                    if (w > m) m = w;
+                }
+            }
+            double res = Math.Ceiling(m + pad);
+            if (res < min) res = min;
+            if (res > max) res = max;
+            return res;
+        }
+    }
+
+    public static class MapTextMetrics {
+        static readonly int[] GlyphW = new int[] {
+            340, 379, 449, 804, 621, 1032, 727, 259, 439, 439, 621, 804, 349, 439, 349, 449, 621, 621, 621, 621, 621, 621, 621, 621, 621, 621,
+            430, 430, 804, 804, 804, 531, 1020, 678, 673, 672, 749, 618, 571, 728, 743, 403, 444, 661, 557, 831, 741, 762, 596, 762, 683, 635,
+            636, 729, 683, 1001, 669, 631, 651, 439, 621, 439, 804, 621, 621, 580, 608, 507, 608, 577, 335, 607, 618, 254, 329, 551, 254, 959,
+            618, 594, 608, 608, 413, 498, 379, 618, 566, 833, 556, 566, 506, 600, 439, 600, 804
+        };
+        static readonly int[] GlyphWBold = new int[] {
+            332, 385, 537, 833, 677, 1141, 828, 296, 492, 492, 677, 833, 347, 468, 347, 594, 677, 677, 677, 677, 677, 677, 677, 677, 677, 677,
+            404, 404, 833, 833, 833, 582, 1003, 740, 731, 688, 790, 653, 616, 775, 806, 509, 507, 743, 603, 908, 810, 801, 687, 801, 750, 674,
+            661, 783, 729, 1051, 729, 702, 673, 492, 677, 492, 833, 677, 677, 630, 666, 547, 666, 620, 391, 666, 680, 305, 374, 625, 305, 1026,
+            680, 649, 666, 666, 470, 550, 426, 680, 609, 895, 641, 609, 567, 652, 500, 652, 833
+        };
+
+        static bool IsBreakChar(char c) {
+            return c == ' ' || c == '\u3001' || c == '\u3002' || c == ':' || c == '.' || c == '-' || c == '_' || c == '@' || c == '/';
+        }
+
+        public static int MeasureEm(string text, bool bold) {
+            if (string.IsNullOrEmpty(text)) return 0;
+            int[] tbl = bold ? GlyphWBold : GlyphW;
+            int kana = bold ? 900 : 816;
+            int em = 0;
+            for (int i = 0; i < text.Length; i++) {
+                int c = text[i];
+                if (c >= 0x20 && c <= 0x7E) em += tbl[c - 0x20];
+                else if (c >= 0xDC00 && c <= 0xDFFF) continue;
+                else if (c == 0xB7) em += 350;
+                else if (c >= 0x3040 && c <= 0x30FF) em += kana;
+                else if (c < 0x2000) em += 620;
+                else em += 1000;
+            }
+            return em;
+        }
+
+        public static int[] CharWidths(string text, bool bold) {
+            if (text == null) return new int[0];
+            int[] tbl = bold ? GlyphWBold : GlyphW;
+            int kana = bold ? 900 : 816;
+            var outArr = new int[text.Length];
+            for (int i = 0; i < text.Length; i++) {
+                int c = text[i];
+                if (c >= 0x20 && c <= 0x7E) outArr[i] = tbl[c - 0x20];
+                else if (c >= 0xDC00 && c <= 0xDFFF) outArr[i] = 0;
+                else if (c == 0xB7) outArr[i] = 350;
+                else if (c >= 0x3040 && c <= 0x30FF) outArr[i] = kana;
+                else if (c < 0x2000) outArr[i] = 620;
+                else outArr[i] = 1000;
+            }
+            return outArr;
+        }
+
+        public static string FitText(string text, double size, double maxWidth, bool bold) {
+            string s = TraceNode.CleanSingleLine(text);
+            if (MeasureEm(s, bold) * size / 750.0 <= maxWidth) return s;
+            const string ell = "\u2026";
+            double budget = maxWidth - (1000.0 * size / 750.0);
+            int[] em = CharWidths(s, bold);
+            double w = 0.0;
+            int i = 0;
+            while (i < em.Length) {
+                double cw = em[i] * size / 750.0;
+                if (w + cw > budget) break;
+                w += cw;
+                i++;
+                while (i < em.Length && em[i] == 0) i++;
+            }
+            return s.Substring(0, i).TrimEnd() + ell;
+        }
+
+        public static string[] SplitText(string text, double size, double maxBoxWidth, bool bold) {
+            if (string.IsNullOrEmpty(text)) return new string[0];
+            double limit = Math.Floor(maxBoxWidth);
+            int[] em = CharWidths(text, bold);
+            int totalEm = 0;
+            for (int k = 0; k < em.Length; k++) totalEm += em[k];
+            double totalW = totalEm * size / 750.0;
+            double totalPad = totalW * 0.08;
+            if (totalPad < 12.0) totalPad = 12.0;
+            if (totalW + totalPad <= limit) return new string[] { text };
+
+            var lines = new List<string>();
+            string rest = text;
+            int baseIdx = 0;
+            while (rest.Length > 0) {
+                int n = rest.Length;
+                int i = 0;
+                double w = 0.0;
+                while (i < n) {
+                    double cw = em[baseIdx + i] * size / 750.0;
+                    if (i > 0) {
+                        double sum = w + cw;
+                        double pad = sum * 0.08;
+                        if (pad < 12.0) pad = 12.0;
+                        if (sum + pad > limit) break;
+                    }
+                    w += cw;
+                    i++;
+                    while (i < n && em[baseIdx + i] == 0) i++;
+                }
+                if (i == n) { lines.Add(rest); break; }
+                int cut = i;
+                int half = i / 2;
+                for (int j = i; j > half && j > 1; j--) {
+                    if (IsBreakChar(rest[j - 1])) { cut = j; break; }
+                    if (j < n && rest[j] == '(') { cut = j; break; }
+                }
+                if (cut > 1 && cut < n && char.IsHighSurrogate(rest[cut - 1]) && char.IsLowSurrogate(rest[cut])) cut--;
+                lines.Add(rest.Substring(0, cut).TrimEnd());
+                rest = rest.Substring(cut).TrimStart();
+                baseIdx += n - rest.Length;
+            }
+            return lines.ToArray();
+        }
+    }
+
+    public static class MapLayoutHelper {
+        public static double[] GetStripRuns(IList spans, double start, double totalMs, double width) {
+            int cnt = spans.Count;
+            var lo = new double[cnt];
+            var hi = new double[cnt];
+            int m = 0;
+            double scale = width * 1000.0 / totalMs;
+            for (int idx = 0; idx < cnt; idx++) {
+                var sp = spans[idx] as IList;
+                if (sp == null || sp[0] == null) continue;
+                double s = Convert.ToDouble(sp[0], CultureInfo.InvariantCulture);
+                bool hasEnd = sp[1] != null;
+                double e = hasEnd ? Convert.ToDouble(sp[1], CultureInfo.InvariantCulture) : 0.0;
+                if (hasEnd && e < s) continue;
+                double x0 = (s - start) * scale;
+                double x1 = hasEnd ? (e - start) * scale : width;
+                if (x0 < 0.0) x0 = 0.0;
+                if (x1 < x0 + 1.5) x1 = x0 + 1.5;
+                if (x1 > width) {
+                    x1 = width;
+                    if (x0 > x1 - 1.5) x0 = x1 - 1.5;
+                }
+                lo[m] = x0;
+                hi[m] = x1;
+                m++;
+            }
+            if (m > 1) Array.Sort(lo, hi, 0, m);
+            var runs = new List<double>();
+            for (int i = 0; i < m; i++) {
+                int last = runs.Count - 1;
+                if (last > 0 && lo[i] < runs[last] + 1.0) {
+                    if (hi[i] > runs[last]) runs[last] = hi[i];
+                } else {
+                    runs.Add(lo[i]);
+                    runs.Add(hi[i]);
+                }
+            }
+            return runs.ToArray();
+        }
+
+        public static double[] GetPortOffsets(int[] partners, double[] desired, double step, double pairStep, double maxHalf) {
+            int k = partners.Length;
+            var at = new double[k];
+            for (int j = 1; j < k; j++) {
+                double gapY = partners[j] == partners[j - 1] ? pairStep : step;
+                at[j] = at[j - 1] + gapY;
+            }
+            if (k == 0) return at;
+            double span = at[k - 1];
+            if (span > 2.0 * maxHalf) {
+                double scale = 2.0 * Math.Max(0.0, maxHalf) / span;
+                for (int j = 0; j < k; j++) at[j] = at[j] * scale;
+                span = at[k - 1];
+            }
+            var sum = new double[k];
+            var cnt = new int[k];
+            var mean = new double[k];
+            int nb = 0;
+            for (int j = 0; j < k; j++) {
+                double want = Math.Max(-maxHalf, Math.Min(maxHalf, desired[j])) - at[j];
+                sum[nb] = want; cnt[nb] = 1; mean[nb] = want; nb++;
+                while (nb > 1 && mean[nb - 2] > mean[nb - 1]) {
+                    sum[nb - 2] += sum[nb - 1];
+                    cnt[nb - 2] += cnt[nb - 1];
+                    mean[nb - 2] = sum[nb - 2] / cnt[nb - 2];
+                    nb--;
+                }
+            }
+            int idx = 0;
+            for (int b = 0; b < nb; b++) {
+                double baseVal = Math.Max(-maxHalf, Math.Min(maxHalf - span, mean[b]));
+                for (int m = 0; m < cnt[b]; m++) { at[idx] += baseVal; idx++; }
+            }
+            return at;
+        }
+
+        public static void SetLayerY(int[] ids, double[] desired, double[] up, double[] down, bool[] isDummy, double sep, double dummySep, double top, double bottom, double[] y) {
+            int k = ids.Length;
+            if (k == 0) return;
+            var g = new double[k];
+            for (int i = 1; i < k; i++) {
+                int a = ids[i - 1], b = ids[i];
+                double s = (isDummy[a] || isDummy[b]) ? dummySep : sep;
+                g[i] = g[i - 1] + down[a] + s + up[b];
+            }
+            var size = new int[k];
+            var weight = new double[k];
+            var mean = new double[k];
+            int nb = 0;
+            for (int i = 0; i < k; i++) {
+                size[nb] = 1;
+                mean[nb] = desired[i] - g[i];
+                weight[nb] = isDummy[ids[i]] ? 1.0 : 20.0;
+                nb++;
+                while (nb > 1 && mean[nb - 2] > mean[nb - 1]) {
+                    double w = weight[nb - 2] + weight[nb - 1];
+                    mean[nb - 2] = (mean[nb - 2] * weight[nb - 2] + mean[nb - 1] * weight[nb - 1]) / w;
+                    weight[nb - 2] = w;
+                    size[nb - 2] += size[nb - 1];
+                    nb--;
+                }
+            }
+            double minQ = top + up[ids[0]];
+            double maxQ = bottom - down[ids[k - 1]] - g[k - 1];
+            if (maxQ < minQ) maxQ = minQ;
+            int idx = 0;
+            for (int b = 0; b < nb; b++) {
+                double q = mean[b];
+                if (q < minQ) q = minQ;
+                else if (q > maxQ) q = maxQ;
+                for (int j = 0; j < size[b]; j++) { y[ids[idx]] = q + g[idx]; idx++; }
+            }
+        }
+    }
+
+    public static class TimelineBuilder {
+        public static object[][] BuildTimelineRows(IList nodes, double totalMs, object traceStartObj, int buckets, IDictionary labelsByCat, IDictionary codesByCat, int pendingCode) {
+            int count = nodes.Count;
+            for (int i = 0; i < count; i++) {
+                if (!(nodes[i] is TraceNode)) return null;
+            }
+            bool hasStart = traceStartObj != null;
+            double t0 = hasStart ? Convert.ToDouble(traceStartObj, CultureInfo.InvariantCulture) : 0.0;
+            int lastBucket = buckets - 1;
+            int width = 8 + buckets + 6;
+            var result = new object[count][];
+            for (int i = 0; i < count; i++) {
+                var n = (TraceNode)nodes[i];
+                var vals = new object[width];
+                string name = TraceNode.AsPsString(n.Name);
+                if (n.Depth > 0) {
+                    name = (n.Depth > 1 ? new string(' ', (n.Depth - 1) * 2) : "") + "\u2514 " + name;
+                }
+                vals[0] = n.Row;
+                vals[1] = TraceNode.CleanSingleLine(name);
+                vals[2] = labelsByCat[n.Category];
+                vals[3] = n.Status;
+                if (n.HttpStatus != null) vals[4] = TraceNode.AsPsString(n.HttpStatus);
+                if (n.DurationMs != null) vals[6] = Math.Round((double)n.DurationMs, 3);
+                if (n.SelfMs != null) vals[7] = Math.Round((double)n.SelfMs, 3);
+
+                if (hasStart && n.Start != null) {
+                    double startMs = ((double)n.Start - t0) * 1000.0;
+                    vals[5] = Math.Round(startMs, 3);
+                    if (n.End == null || n.DurationMs != null) {
+                        object codeBoxed = codesByCat[n.Category];
+                        if (totalMs > 0.0) {
+                            double endMs = n.DurationMs != null ? ((double)n.End - t0) * 1000.0 : totalMs;
+                            int b0 = (int)Math.Floor(startMs / totalMs * buckets + 1e-9);
+                            int b1 = (int)Math.Ceiling(endMs / totalMs * buckets - 1e-9) - 1;
+                            if (b0 < 0) b0 = 0;
+                            if (b0 > lastBucket) b0 = lastBucket;
+                            if (b1 < b0) b1 = b0;
+                            if (b1 > lastBucket) b1 = lastBucket;
+                            if (n.DurationMs != null) {
+                                for (int b = b0; b <= b1; b++) vals[8 + b] = codeBoxed;
+                            } else {
+                                object pendBoxed = pendingCode;
+                                vals[8 + b0] = codeBoxed;
+                                for (int b = b0 + 1; b <= b1; b++) vals[8 + b] = pendBoxed;
+                            }
+                        } else {
+                            vals[8] = codeBoxed;
+                        }
+                    }
+                }
+                int k = 8 + buckets;
+                vals[k++] = TraceNode.CleanSingleLine(n.Note ?? "");
+                vals[k++] = TraceNode.CleanSingleLine(TraceNode.AsPsString(n.Origin));
+                vals[k++] = TraceNode.CleanSingleLine(TraceNode.AsPsString(n.Method));
+                vals[k++] = TraceNode.CleanSingleLine(TraceNode.AsPsString(n.Resource));
+                vals[k++] = TraceNode.CleanSingleLine(TraceNode.AsPsString(n.Id));
+                vals[k++] = TraceNode.CleanSingleLine(TraceNode.AsPsString(n.ParentId));
+                result[i] = vals;
+            }
+            return result;
+        }
+
+        public static int[] BuildCompositeCodes(IList nodes, double totalMs, object traceStartObj, int buckets) {
+            var codes = new int[buckets];
+            if (totalMs <= 0.0 || traceStartObj == null || nodes == null || nodes.Count == 0) return codes;
+            for (int i = 0; i < nodes.Count; i++) {
+                if (!(nodes[i] is TraceNode)) return null;
+            }
+            double t0 = Convert.ToDouble(traceStartObj, CultureInfo.InvariantCulture);
+            var cov = new double[buckets, 10];
+            int lastBucket = buckets - 1;
+            var edge = new double[buckets + 1];
+            for (int b = 0; b <= buckets; b++) edge[b] = totalMs * b / buckets;
+            for (int i = 0; i < nodes.Count; i++) {
+                var n = (TraceNode)nodes[i];
+                var ivs = n.SelfIntervals as IList;
+                if (ivs == null) continue;
+                int code = n.CategoryCode;
+                if (code <= 0 || code >= 10) continue;
+                for (int j = 0; j < ivs.Count; j++) {
+                    var iv = ivs[j] as IList;
+                    if (iv == null) continue;
+                    double s = (Convert.ToDouble(iv[0], CultureInfo.InvariantCulture) - t0) * 1000.0;
+                    double e = (Convert.ToDouble(iv[1], CultureInfo.InvariantCulture) - t0) * 1000.0;
+                    if (e <= s) continue;
+                    int b0 = (int)Math.Floor(s / totalMs * buckets + 1e-9);
+                    int b1 = (int)Math.Ceiling(e / totalMs * buckets - 1e-9) - 1;
+                    if (b0 < 0) b0 = 0;
+                    if (b0 > lastBucket) b0 = lastBucket;
+                    if (b1 < b0) b1 = b0;
+                    if (b1 > lastBucket) b1 = lastBucket;
+                    for (int b = b0; b <= b1; b++) {
+                        double lo = edge[b]; if (s > lo) lo = s;
+                        double hi = edge[b + 1]; if (e < hi) hi = e;
+                        if (hi > lo) cov[b, code] += hi - lo;
+                    }
+                }
+            }
+            for (int b = 0; b < buckets; b++) {
+                int best = 0;
+                double bestV = 0.0;
+                for (int c = 1; c < 10; c++) {
+                    if (cov[b, c] > bestV) { bestV = cov[b, c]; best = c; }
+                }
+                codes[b] = best;
+            }
+            return codes;
+        }
     }
 
     // トレース一覧の 1 行 (Format-TraceList.ps1 が作る)。行数の多い一覧で [pscustomobject] の作成負荷を避ける
@@ -163,6 +925,13 @@ namespace XRayTool {
         public LinkFormula(string location, string text, string formula) { Location = location; Text = text; Formula = formula; }
     }
 
+    public sealed class DetailSectionResult {
+        public XlsxRowBlock Block;
+        public int[] SepRows;
+        public int[] WrapAbsRows;
+        public int[] WrapLines;
+    }
+
     // ノードの属性を「キー.パス, 値」の行に展開する (XRayCommon.ps1 の Expand-XRayDetailRows の PowerShell 版と同じ規則・同じ結果)。
     // 属性の多いトレースでは数万行になり、PowerShell のループでは秒単位かかる
     public static class DetailFlattener {
@@ -170,6 +939,108 @@ namespace XRayTool {
             var rows = new List<string[]>();
             foreach (string k in SortedKeys(doc, keyComparer)) { if (!skipKeys.Contains(k)) Add(rows, k, doc[k], keyComparer); }
             return rows.ToArray();
+        }
+        public static object[] FlattenAll(IList nodes, IDictionary skipKeys, IComparer keyComparer) {
+            int count = nodes.Count;
+            var result = new object[count];
+            for (int i = 0; i < count; i++) {
+                var tn = nodes[i] as TraceNode;
+                var dict = tn != null ? tn.Doc as Dictionary<string, object> : null;
+                if (dict != null) result[i] = Flatten(dict, skipKeys, keyComparer);
+            }
+            return result;
+        }
+        public static double MeasureKeyWidths(object[] detailByNode, Dictionary<string, double> keyWidths) {
+            double keyMax = 0.0;
+            if (detailByNode == null) return 0.0;
+            for (int ni = 0; ni < detailByNode.Length; ni++) {
+                var kvs = detailByNode[ni] as IList;
+                if (kvs == null) continue;
+                for (int ki = 0; ki < kvs.Count; ki++) {
+                    var kv = kvs[ki] as IList;
+                    if (kv == null || kv.Count == 0) continue;
+                    string ks = TraceNode.AsPsString(kv[0]);
+                    if (keyWidths.ContainsKey(ks)) continue;
+                    double w = XlsxTextMetrics.GetTextWidth(ks, false);
+                    keyWidths[ks] = w;
+                    if (w > keyMax) keyMax = w;
+                }
+            }
+            return keyMax;
+        }
+        public static DetailSectionResult BuildDetailSection(
+            IList nodes,
+            object[] detailByNode,
+            IDictionary labelsByCat,
+            int dFirst,
+            double keyAvail,
+            int maxLines,
+            bool needWrapCheck,
+            Dictionary<string, double> keyWidths)
+        {
+            int nodeCount = nodes.Count;
+            int totalRows = 0;
+            for (int ni = 0; ni < nodeCount; ni++) {
+                if (!(nodes[ni] is TraceNode)) return null;
+                var kvs = detailByNode[ni] as IList;
+                if (kvs != null) totalRows += kvs.Count;
+            }
+            if (totalRows == 0) return new DetailSectionResult();
+            if (dFirst < 1 || ((long)dFirst + totalRows - 1) > 1048576) {
+                throw new InvalidOperationException("Excel の行数・列数上限を超えています。入力を分割してください。");
+            }
+            var kinds = new byte[totalRows, 9];
+            var strs = new string[totalRows, 9];
+            var nums = new double[totalRows, 9];
+            var disps = new string[totalRows, 9];
+            var sepRows = new List<int>();
+            var wrapAbs = new List<int>();
+            var wrapLines = new List<int>();
+            int ri = 0;
+            for (int ni = 0; ni < nodeCount; ni++) {
+                var n = (TraceNode)nodes[ni];
+                var kvs = detailByNode[ni] as IList;
+                if (kvs == null || kvs.Count == 0) continue;
+                if (ri > 0) sepRows.Add(dFirst + ri);
+                bool firstOfNode = true;
+                for (int ki = 0; ki < kvs.Count; ki++) {
+                    var kv = (IList)kvs[ki];
+                    string key = TraceNode.CleanSingleLine(TraceNode.AsPsString(kv[0]));
+                    string val = TraceNode.CleanSingleLine(TraceNode.AsPsString(kv[1]));
+                    if (needWrapCheck) {
+                        double kw;
+                        if (!keyWidths.TryGetValue(key, out kw)) kw = XlsxTextMetrics.GetTextWidth(key, false);
+                        if (kw > keyAvail) {
+                            wrapAbs.Add(dFirst + ri);
+                            int lines = (int)Math.Min((double)maxLines, Math.Ceiling(kw / keyAvail));
+                            wrapLines.Add(lines);
+                        }
+                    }
+                    if (firstOfNode) {
+                        kinds[ri, 0] = 2;
+                        nums[ri, 0] = n.Row;
+                        kinds[ri, 1] = 1;
+                        strs[ri, 1] = TraceNode.CleanSingleLine(TraceNode.AsPsString(n.Name));
+                        kinds[ri, 2] = 1;
+                        strs[ri, 2] = TraceNode.AsPsString(labelsByCat[n.Category]);
+                        firstOfNode = false;
+                    }
+                    kinds[ri, 3] = 1;
+                    strs[ri, 3] = key;
+                    kinds[ri, 8] = 1;
+                    strs[ri, 8] = val;
+                    ri++;
+                }
+            }
+            return new DetailSectionResult {
+                Block = new XlsxRowBlock {
+                    Row = dFirst, Col = 1, RowCount = totalRows, ColCount = 9,
+                    Kinds = kinds, Strs = strs, Nums = nums, Displays = disps
+                },
+                SepRows = sepRows.ToArray(),
+                WrapAbsRows = wrapAbs.ToArray(),
+                WrapLines = wrapLines.ToArray()
+            };
         }
         static string[] SortedKeys(IDictionary d, IComparer cmp) {
             var keys = new string[d.Count];
@@ -255,7 +1126,8 @@ namespace XRayTool {
     public static class XlsxRowBlockBuilder {
         static string CleanCellText(string s) {
             if (string.IsNullOrEmpty(s)) return "";
-            bool needClean = s.Length > 32000;
+            bool alreadyTrunc = s.Length <= 32014 && s.EndsWith("...(truncated)", StringComparison.Ordinal);
+            bool needClean = s.Length > 32000 && !alreadyTrunc;
             if (!needClean) {
                 for (int i = 0; i < s.Length; i++) {
                     char c = s[i];
@@ -273,7 +1145,7 @@ namespace XRayTool {
                 }
             }
             string res = sb == null ? s : sb.ToString();
-            if (res.Length > 32000) {
+            if (res.Length > 32000 && !(res.Length <= 32014 && res.EndsWith("...(truncated)", StringComparison.Ordinal))) {
                 int len = 32000;
                 if (char.IsHighSurrogate(res[len - 1])) len--;
                 res = res.Substring(0, len) + "...(truncated)";
@@ -745,6 +1617,15 @@ namespace XRayTool {
             return reg.GetXfId(nfId, fId, flId, bId, hAlign, vAlign, wrap, indent);
         }
 
+        static void FlushBuffer(TextWriter writer, StringBuilder buf, ref char[] scratch) {
+            int len = buf.Length;
+            if (len == 0) return;
+            if (scratch == null || scratch.Length < len) scratch = new char[Math.Max(len, 131072)];
+            buf.CopyTo(0, scratch, 0, len);
+            writer.Write(scratch, 0, len);
+            buf.Clear();
+        }
+
         public static void WriteSheetData(
             TextWriter writer,
             XlsxStyleRegistry reg,
@@ -810,7 +1691,14 @@ namespace XRayTool {
             var sig = new StringBuilder();
             var slots = new CellSlot[maxCol + 1];
             var hasSlot = new bool[maxCol + 1];
-            var buf = new StringBuilder(65536);
+            var colNames = new string[maxCol + 1];
+            for (int c = 1; c <= maxCol; c++) colNames[c] = ColName(c);
+            var xfOpen = new List<string>(64);
+            var xfEmpty = new List<string>(64);
+            xfOpen.Add("\"");
+            xfEmpty.Add("\"/>");
+            var buf = new StringBuilder(131072);
+            char[] scratch = null;
 
             buf.Append("<sheetData>");
             for (int r = 1; r <= maxRow; r++) {
@@ -858,9 +1746,12 @@ namespace XRayTool {
                             for (int i = 0; i < rStyles.Count; i++) {
                                 var op = styleOps[rStyles[i]];
                                 if (!string.IsNullOrEmpty(op.FillRgb)) {
-                                    for (int c = op.C1; c <= op.C2; c++) { cache.Active[c] = true; }
-                                    if (op.C1 < cache.MinC) cache.MinC = op.C1;
-                                    if (op.C2 > cache.MaxC) cache.MaxC = op.C2;
+                                    int c1 = Math.Max(1, op.C1), c2 = Math.Min(maxCol, op.C2);
+                                    for (int c = c1; c <= c2; c++) { cache.Active[c] = true; }
+                                    if (c1 <= c2) {
+                                        if (c1 < cache.MinC) cache.MinC = c1;
+                                        if (c2 > cache.MaxC) cache.MaxC = c2;
+                                    }
                                 }
                             }
                         }
@@ -868,16 +1759,18 @@ namespace XRayTool {
                             for (int i = 0; i < rBorders.Count; i++) {
                                 var op = borderOps[rBorders[i]];
                                 int m = op.EdgeMask;
+                                int c1 = Math.Max(1, op.C1), c2 = Math.Min(maxCol, op.C2);
+                                if (c1 > c2) continue;
                                 bool horiz = ((m & 4) != 0 && (op.RowSet != null || r == op.R1))
                                           || ((m & 8) != 0 && (op.RowSet != null || r == op.R2))
                                           || ((m & 16) != 0 && op.RowSet == null && r < op.R2);
                                 if (horiz || (m & 32) != 0) {
-                                    for (int c = op.C1; c <= op.C2; c++) { cache.Active[c] = true; }
-                                    if (op.C1 < cache.MinC) cache.MinC = op.C1;
-                                    if (op.C2 > cache.MaxC) cache.MaxC = op.C2;
+                                    for (int c = c1; c <= c2; c++) { cache.Active[c] = true; }
+                                    if (c1 < cache.MinC) cache.MinC = c1;
+                                    if (c2 > cache.MaxC) cache.MaxC = c2;
                                 } else {
-                                    if ((m & 1) != 0) { cache.Active[op.C1] = true; if (op.C1 < cache.MinC) cache.MinC = op.C1; if (op.C1 > cache.MaxC) cache.MaxC = op.C1; }
-                                    if ((m & 2) != 0) { cache.Active[op.C2] = true; if (op.C2 < cache.MinC) cache.MinC = op.C2; if (op.C2 > cache.MaxC) cache.MaxC = op.C2; }
+                                    if ((m & 1) != 0 && op.C1 >= 1 && op.C1 <= maxCol) { cache.Active[op.C1] = true; if (op.C1 < cache.MinC) cache.MinC = op.C1; if (op.C1 > cache.MaxC) cache.MaxC = op.C1; }
+                                    if ((m & 2) != 0 && op.C2 >= 1 && op.C2 <= maxCol) { cache.Active[op.C2] = true; if (op.C2 < cache.MinC) cache.MinC = op.C2; if (op.C2 > cache.MaxC) cache.MaxC = op.C2; }
                                 }
                             }
                         }
@@ -927,7 +1820,8 @@ namespace XRayTool {
                 bool hasHt = rowHeights != null && rowHeights.TryGetValue(r, out ht);
                 if (maxC == 0 && !hasHt) continue;
 
-                buf.Append("<row r=\"").Append(r).Append('"');
+                string rStr = r.ToString(CultureInfo.InvariantCulture);
+                buf.Append("<row r=\"").Append(rStr).Append('"');
                 if (hasHt) {
                     buf.Append(" ht=\"").Append(ht.ToString("R", CultureInfo.InvariantCulture)).Append('"');
                     if (customHeightRows != null && customHeightRows.Contains(r)) {
@@ -936,7 +1830,7 @@ namespace XRayTool {
                 }
                 if (maxC == 0) {
                     buf.Append("/>");
-                    if (buf.Length >= 32768) { writer.Write(buf.ToString()); buf.Clear(); }
+                    if (buf.Length >= 65536) FlushBuffer(writer, buf, ref scratch);
                     continue;
                 }
                 buf.Append('>');
@@ -950,26 +1844,28 @@ namespace XRayTool {
                     if (xfId < 0) {
                         xfId = ResolveXf(reg, r, c, kind == 3, rStyles, rBorders, styleOps, borderOps);
                         xfs[c] = xfId;
+                        while (xfOpen.Count <= xfId) {
+                            string idText = xfOpen.Count.ToString(CultureInfo.InvariantCulture);
+                            xfOpen.Add("\" s=\"" + idText + "\"");
+                            xfEmpty.Add("\" s=\"" + idText + "\"/>");
+                        }
                     }
 
-                    buf.Append("<c r=\"").Append(ColName(c)).Append(r).Append('"');
-                    if (xfId != 0) { buf.Append(" s=\"").Append(xfId).Append('"'); }
-
                     if (kind == 0) {
-                        buf.Append("/>");
+                        buf.Append("<c r=\"").Append(colNames[c]).Append(rStr).Append(xfEmpty[xfId]);
                     } else if (kind == 1) {
                         int ssId = reg.InternString(slots[c].Str);
-                        buf.Append(" t=\"s\"><v>").Append(ssId).Append("</v></c>");
+                        buf.Append("<c r=\"").Append(colNames[c]).Append(rStr).Append(xfOpen[xfId]).Append(" t=\"s\"><v>").Append(ssId).Append("</v></c>");
                     } else if (kind == 2) {
                         double d = slots[c].Num;
                         if (double.IsNaN(d) || double.IsInfinity(d)) {
-                            buf.Append("/>");
+                            buf.Append("<c r=\"").Append(colNames[c]).Append(rStr).Append(xfEmpty[xfId]);
                         } else {
                             if (d == 0.0) d = 0.0;
-                            buf.Append("><v>").Append(d.ToString("R", CultureInfo.InvariantCulture)).Append("</v></c>");
+                            buf.Append("<c r=\"").Append(colNames[c]).Append(rStr).Append(xfOpen[xfId]).Append("><v>").Append(d.ToString("R", CultureInfo.InvariantCulture)).Append("</v></c>");
                         }
                     } else if (kind == 3) {
-                        buf.Append(" t=\"str\"><f>")
+                        buf.Append("<c r=\"").Append(colNames[c]).Append(rStr).Append(xfOpen[xfId]).Append(" t=\"str\"><f>")
                            .Append(XlsxStyleRegistry.EscapeXml(slots[c].Str, false))
                            .Append("</f><v>")
                            .Append(XlsxStyleRegistry.EscapeXml(slots[c].Display ?? "", false))
@@ -979,14 +1875,15 @@ namespace XRayTool {
                     hasSlot[c] = false;
                 }
                 buf.Append("</row>");
-                if (buf.Length >= 32768) { writer.Write(buf.ToString()); buf.Clear(); }
+                if (buf.Length >= 65536) FlushBuffer(writer, buf, ref scratch);
             }
             buf.Append("</sheetData>");
-            writer.Write(buf.ToString());
+            FlushBuffer(writer, buf, ref scratch);
         }
 
         public static void WriteSharedStrings(TextWriter writer, XlsxStyleRegistry reg) {
-            var buf = new StringBuilder(65536);
+            var buf = new StringBuilder(131072);
+            char[] scratch = null;
             buf.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"")
                .Append(reg.SharedStringCount)
                .Append("\" uniqueCount=\"")
@@ -997,10 +1894,10 @@ namespace XRayTool {
                 buf.Append("<si><t xml:space=\"preserve\">")
                    .Append(XlsxStyleRegistry.EscapeSharedString(list[i]))
                    .Append("</t></si>");
-                if (buf.Length >= 32768) { writer.Write(buf.ToString()); buf.Clear(); }
+                if (buf.Length >= 65536) FlushBuffer(writer, buf, ref scratch);
             }
             buf.Append("</sst>");
-            writer.Write(buf.ToString());
+            FlushBuffer(writer, buf, ref scratch);
         }
     }
 
@@ -1015,6 +1912,49 @@ namespace XRayTool {
         public bool[] RunBolds;
         public int[] RunLines;
         public int LineCount;
+
+        public static XlsxShape CreatePath(IList commands, string lineRgb, double lineWidth, bool arrow, bool lineDash, string fillRgb, string name, string description) {
+            int cmdCount = commands != null ? commands.Count : 0;
+            var opsChars = new char[cmdCount];
+            int ptTotal = 0;
+            for (int ci = 0; ci < cmdCount; ci++) {
+                var c = commands[ci] as IList;
+                string opStr = (c != null && c.Count > 0 && c[0] != null) ? c[0].ToString() : "";
+                char op = opStr.Length == 1 ? opStr[0] : '?';
+                int n = (op == 'M' || op == 'L') ? 2 : (op == 'C' ? 6 : (op == 'Z' ? 0 : -1));
+                if (n < 0 || c.Count != n + 1) {
+                    var parts = new List<string>();
+                    if (c != null) for (int k = 0; k < c.Count; k++) parts.Add(TraceNode.AsPsString(c[k]));
+                    throw new InvalidOperationException("線の指定が正しくありません: " + string.Join(" ", parts.ToArray()));
+                }
+                if (ci == 0 && op != 'M') throw new InvalidOperationException("線の指定は M (始点) から始めてください。");
+                opsChars[ci] = op;
+                ptTotal += n;
+            }
+            if (cmdCount < 2) throw new InvalidOperationException("線には始点と 1 つ以上の線分が必要です。");
+            var pts = new double[ptTotal];
+            int pi = 0;
+            for (int ci = 0; ci < cmdCount; ci++) {
+                var c = (IList)commands[ci];
+                for (int k = 1; k < c.Count; k++) pts[pi++] = Convert.ToDouble(c[k], CultureInfo.InvariantCulture);
+            }
+            var s = new XlsxShape();
+            s.Kind = "Path";
+            s.Name = name;
+            s.Description = description;
+            s.Ops = new string(opsChars);
+            s.Pts = pts;
+            s.Arrow = arrow;
+            if (!string.IsNullOrEmpty(lineRgb)) {
+                s.LineRgb = lineRgb;
+                s.LineWidth = lineWidth;
+                s.LineDash = lineDash;
+            }
+            if (!string.IsNullOrEmpty(fillRgb)) {
+                s.FillRgb = fillRgb;
+            }
+            return s;
+        }
     }
 
     // グループの中の図形の XML (XRayXlsx.ps1 の Get-XlsxShapeXml と同じ XML を書く)

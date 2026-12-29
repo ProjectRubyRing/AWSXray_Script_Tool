@@ -332,6 +332,7 @@ function Read-XlsxWorkbook {
 
 function Get-XlsxCell {
     param($Sheet, [int]$Row, [int]$Col)
+    if ($Row -lt 1 -or $Col -lt 1) { throw ("不正なセル座標です: ({0}, {1})" -f $Row, $Col) }
     $found = $null
     [void]$Sheet.cellMap.TryGetValue([XRayTest.SheetReader]::Key($Row, $Col), [ref]$found)
     return $found
@@ -3285,8 +3286,10 @@ try {
         $path = Join-Path $outDir 'notime.xlsx'
         Save-XlsxWorkbook -Workbook $wb -Path $path
         $sh = (Read-XlsxWorkbook $path).sheets[0]
-        $overallRow = @($sh.cells | Where-Object { $_.c -eq 2 -and $_.v -eq '全体' })[0].r
-        Assert-True ($null -eq (Get-XlsxCell $sh $overallRow 6)) 'overall start is empty when TraceStart is null'
+        $overallRow = @($sh.cells | Where-Object { $_.c -eq 2 -and $_.v -like '全体*' })[0].r
+        Assert-True ($overallRow -ge 1) 'overall timeline row found'
+        $overallStart = Get-XlsxCell $sh $overallRow 6
+        Assert-True ($null -eq $overallStart -or $null -eq $overallStart.v) 'overall start is empty when TraceStart is null'
     }
     It '一覧の AWS コンソール空欄ダッシュ (-, --, –, —)・TSV 生引用符・新見出し・日本語ステータス・タイムスタンプ先頭表記を正しく解析する' {
         $tsv = Join-Path $outDir 'console-real.tsv'
@@ -3691,6 +3694,174 @@ try {
         $psEntries = & $makeBook -ForcePs
         Assert-Equal $psEntries.Count $csEntries.Count 'entry count'
         foreach ($k in $psEntries.Keys) { Assert-Equal $psEntries[$k] $csEntries[$k] ("identical XML: $k") }
+    }
+
+    Write-Host '追加回帰テスト (14 回目のレビュー)'
+    It '親の無い呼び出しセグメント配下の入れ子サブセグメント・推論セグメントを二重計上せず、StripParts も安全に描画する' {
+        $tid = '1-67571584-5e1f00c0ffee000000000141'
+        $json = '{"Id":"' + $tid + '","Duration":0.2,"Segments":[' +
+            '{"Id":"s1","Document":{"id":"s1","name":"orderdb","trace_id":"' + $tid + '","start_time":1000.0,"end_time":1000.2,"namespace":"remote","sql":{"sanitized_query":"SELECT 1"},' +
+                '"subsegments":[{"id":"s2","name":"orderdb","start_time":1000.02,"end_time":1000.18,"namespace":"remote","sql":{"sanitized_query":"SELECT 1"}}]}},' +
+            '{"Id":"inf1","Document":{"id":"inf1","parent_id":"s2","inferred":true,"name":"orderdb","origin":"Database::SQL","trace_id":"' + $tid + '","start_time":1000.03,"end_time":1000.17,"sql":{"sanitized_query":"SELECT 1"}}}' +
+        ']}'
+        $m = Get-Model $json
+        Assert-Equal 1 $m.Analysis.Stats['DbQuery'].Events 'outer call segment, nested subsegment, and inferred segment counted as 1 DB query'
+        Assert-True ((Get-Node $m 's2').Note -like '*外側のDBクエリ (No.1) に含まれる処理*') ('nested subsegment note: ' + (Get-Node $m 's2').Note)
+        Assert-True ((Get-Node $m 'inf1').Note -like '*外側のDBクエリ (No.1) に含まれる処理*') ('inferred segment note: ' + (Get-Node $m 'inf1').Note)
+        $g = New-XRayTraceMapGraph $m
+        Assert-Equal 2 $g.Nodes.Count 'Client + orderdb'
+        Assert-Equal 1 $g.Nodes[1].Count 'orderdb count is 1 (not double-counted by inferred segment)'
+        Assert-Equal 200.0 ([math]::Round($g.Nodes[1].TotalMs, 3)) 'orderdb duration is 200 ms'
+        Assert-Equal 1 $g.Edges.Count 'single edge Client -> orderdb'
+        Assert-Equal 1 $g.Parts.Count 'only DbClient part (no Net leak)'
+        Assert-Equal 'DbClient' $g.Parts[0].Key 'DbClient part key'
+        Assert-Equal 200.0 ([math]::Round($g.Parts[0].Ms, 3)) 'all 200 ms self time in DbClient'
+        $lay = Get-XRayTraceMapLayout $g
+        Assert-Equal 1 $lay.Nodes[1].StripParts.Count 'DB strip part rendered without null error'
+    }
+    It '例外の type 省略時にステータス名を例外型と誤表示せず、空白付き cause 参照 ID も解決する' {
+        $json = '{"Id":"1-ex","Segments":[{"Document":{"id":"a","name":"svc","start_time":1,"end_time":2,"cause":{"exceptions":[{"id":"ex01","message":"timeout occurred"}]},' +
+            '"subsegments":[{"id":"b","name":"sub-fault","start_time":1.1,"end_time":1.5,"fault":true,"cause":"  ex01  "},' +
+            '{"id":"c","name":"sub-notype","start_time":1.5,"end_time":1.9,"fault":true,"cause":{"exceptions":[{"message":"raw failure"}]}}]}}]}'
+        $m = Get-Model $json
+        $wb = New-XlsxWorkbook; $ws = Add-XlsxWorksheet -Workbook $wb -Name 'ex'
+        [void](Write-TraceSheet $wb $ws $m 10 (Get-XRayTheme))
+        $p = Join-Path $outDir 'ex-typeless.xlsx'
+        Save-XlsxWorkbook -Workbook $wb -Path $p
+        $sh = (Read-XlsxWorkbook $p).sheets[0]
+        $msgs = @($sh.cells | Where-Object { $_.c -eq 5 -and $_.v -is [string] } | ForEach-Object { $_.v })
+        Assert-True ($msgs -contains '(例外の種類記載なし) : timeout occurred') 'OK node with type-less exception shows placeholder'
+        Assert-True ($msgs -contains '(例外の種類記載なし) : timeout occurred (cause 参照: ex01)') 'trimmed cause reference ID resolved'
+        Assert-True ($msgs -contains '(例外の種類記載なし) : raw failure') 'Fault node with type-less exception does not show Fault as exception type'
+        Assert-Equal 0 @($msgs | Where-Object { $_ -like 'OK :*' -or $_ -like 'Fault :*' }).Count 'status never used as exception type'
+    }
+    It '空白のみの SQL 属性フォールバック・Agroal/db.namespace 分類・サロゲート境界の 32000 文字切り詰め冪等性と C#/PS 一致を守る' {
+        $emoji = [char]::ConvertFromUtf32(0x1F600)
+        $longSurrogate = ('x' * 31999) + $emoji + 'tail'
+        $json = '{"Id":"1-edge","Segments":[{"Document":{"id":"root","name":"app","origin":"AWS::ECS::Container","start_time":0,"end_time":1,' +
+            '"metadata":{"default":{"long_val":"' + $longSurrogate + '"}},' +
+            '"subsegments":[' +
+                '{"id":"q1","name":"rds","namespace":"remote","start_time":0.1,"end_time":0.2,"sql":{"sanitized_query":"   ","url":"jdbc:postgresql://db.example.com:5432/app"}},' +
+                '{"id":"q2","name":"otel-q","namespace":"remote","start_time":0.2,"end_time":0.3,"metadata":{"default":{"db.query.text":" \t ","db.statement":"SELECT 42"}}},' +
+                '{"id":"b1","name":"io.quarkus.agroal.runtime.DataSource.getConnection","start_time":0.3,"end_time":0.4},' +
+                '{"id":"c1","name":"connect","start_time":0.31,"end_time":0.35,"metadata":{"default":{"db.namespace":"orders_db"}}}' +
+            ']}}]}'
+        $pCs = Join-Path $outDir 'edge-cs.xlsx'; $pPs = Join-Path $outDir 'edge-ps.xlsx'
+        $mCs = Get-Model $json 'edge'
+        Assert-Equal 'jdbc:postgresql://db.example.com:5432/app' (Get-Node $mCs 'q1').Resource 'blank sanitized_query falls back to sql.url'
+        Assert-Equal 'SELECT 42' (Get-Node $mCs 'q2').Resource 'blank db.query.text falls back to db.statement'
+        Assert-Equal 'DbBorrow' (Get-Node $mCs 'b1').Category 'Agroal pool recognized as DbBorrow'
+        Assert-Equal 'DbConnect' (Get-Node $mCs 'c1').Category 'OTel db.namespace provides DB context for connect'
+        [void](Export-XRayTraceWorkbook -Models @([pscustomobject]@{ SheetBase = 'edge'; Model = $mCs }) -OutputPath $pCs -Buckets 20)
+        $saved = $script:XlsxSerializerReady
+        try {
+            $script:XlsxSerializerReady = $false
+            $mPs = Get-Model $json 'edge'
+            [void](Export-XRayTraceWorkbook -Models @([pscustomobject]@{ SheetBase = 'edge'; Model = $mPs }) -OutputPath $pPs -Buckets 20 -ForcePowerShell)
+        } finally { $script:XlsxSerializerReady = $saved }
+        $eCs = Read-XlsxEntries $pCs; $ePs = Read-XlsxEntries $pPs
+        foreach ($k in $eCs.Keys) { Assert-Equal (Get-ComparableXml $ePs[$k]) (Get-ComparableXml $eCs[$k]) ("C#/PS parity on edge trace: $k") }
+        $sh = (Read-XlsxWorkbook $pCs).sheets[1]
+        $expectedTrunc = ('x' * 31999) + '...(truncated)'
+        $longCells = @($sh.cells | Where-Object { $_.c -eq 9 -and $_.v -is [string] -and $_.v.Length -gt 32000 })
+        Assert-Equal 1 $longCells.Count 'long detail value written'
+        Assert-True ($longCells[0].v -ceq $expectedTrunc) 'no 4-dot double truncation on surrogate boundary'
+    }
+    It 'Set-XlsxStyle / Set-XlsxBorder に空の -Rows @() を渡しても無効な行 0 操作や MaxCol 変更を起こさない' {
+        $wb = New-XlsxWorkbook
+        $ws = Add-XlsxWorksheet $wb 'EmptyRows'
+        Set-XlsxCell -Sheet $ws -Row 1 -Col 2 -Value 'ok' -AsText
+        $opsBefore = $ws.StyleOps.Count
+        Set-XlsxStyle -Sheet $ws -Rows @() -C1 1 -C2 50 -Bold $true
+        Set-XlsxBorder -Sheet $ws -Rows @() -C1 1 -C2 50 -EdgeMask 8 -Style 'thin' -Color 0
+        Assert-Equal $opsBefore $ws.StyleOps.Count 'empty -Rows adds no StyleOp'
+        Assert-Equal 0 $ws.BorderOps.Count 'empty -Rows adds no BorderOp'
+        Assert-Equal 2 $ws.MaxCol 'MaxCol not expanded to 50 by empty -Rows'
+    }
+    It 'トレース一覧: タイムゾーン括弧 (UTC/JST)・日本語時間単位・クエリのみ URL・新列見出しの再読込を正しく処理する' {
+        $tsv = Join-Path $outDir 'tz-ja-units.tsv'
+        $out1 = Join-Path $outDir 'tz-ja-units.xlsx'
+        [IO.File]::WriteAllLines($tsv, @(
+            "Trace ID`tStatus`tTimestamp`tResponse code`tResponse time`tDuration`tMethod`tURL",
+            "1-67571503-00112233445566778899ab01`tOK`t2025-12-09 20:50:35 (UTC)`t200`t125 ミリ秒`t1.5 秒`tGET`t?page=1",
+            "1-67571503-00112233445566778899ab02`tOK`t2025-12-09 20:50:36 (JST)`t200`t500 マイクロ秒`t0.5 分`t`t?only=query",
+            "1-67571503-00112233445566778899ab03`tOK`t2025-12-09 20:50:37 (UTC+09:00)`t200`t2 seconds`t1 minute`tPOST`t/items?sort=asc"
+        ), [Text.UTF8Encoding]::new($true))
+        $warns = @()
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $tsv -OutputPath $out1 -NoOpen -Force -WarningVariable warns 3>&1 | Out-Null
+        Assert-Equal 0 $LASTEXITCODE 'no warnings or invalid rows'
+        Assert-Equal 0 $warns.Count 'zero warnings for ja time units'
+        $wb = Read-XlsxWorkbook $out1
+        $s1 = $wb.sheets[0]; $s2 = $wb.sheets[1]
+        Assert-Equal '経過時間(Age)' (Get-XlsxCell $s1 1 5).v 'updated Age header'
+        Assert-Equal '所要時間(Duration)[ms]' (Get-XlsxCell $s1 1 10).v 'updated Duration header'
+        Assert-Equal '2025-12-09 20:50:35 (UTC)' (Get-XlsxCell $s1 2 4).v 'UTC kept in Timestamp'
+        Assert-Equal '' (Get-XlsxCell $s1 2 5).v 'UTC not misparsed as Age'
+        Assert-Equal '2025-12-09 20:50:36 (JST)' (Get-XlsxCell $s1 3 4).v 'JST kept in Timestamp'
+        Assert-Equal '' (Get-XlsxCell $s1 3 5).v 'JST not misparsed as Age'
+        Assert-Equal '2025-12-09 20:50:37 (UTC+09:00)' (Get-XlsxCell $s1 4 4).v 'UTC+09:00 kept in Timestamp'
+        Assert-Equal '' (Get-XlsxCell $s1 4 5).v 'UTC+09:00 not misparsed as Age'
+        Assert-Equal 125.0 (Get-XlsxCell $s1 2 9).v '125 ミリ秒 -> 125 ms'
+        Assert-Equal 1500.0 (Get-XlsxCell $s1 2 10).v '1.5 秒 -> 1500 ms'
+        Assert-Equal 0.5 (Get-XlsxCell $s1 3 9).v '500 マイクロ秒 -> 0.5 ms'
+        Assert-Equal 30000.0 (Get-XlsxCell $s1 3 10).v '0.5 分 -> 30000 ms'
+        Assert-Equal 2000.0 (Get-XlsxCell $s1 4 9).v '2 seconds -> 2000 ms'
+        Assert-Equal 60000.0 (Get-XlsxCell $s1 4 10).v '1 minute -> 60000 ms'
+        $sumKeys = @($s2.cells | Where-Object { $_.r -gt 1 -and $_.c -eq 1 } | ForEach-Object { $_.v })
+        Assert-True ($sumKeys -contains 'GET (URLなし)') 'GET + query-only URL grouped as GET (URLなし)'
+        Assert-True ($sumKeys -contains '(URLなし)') 'no method + query-only URL grouped as (URLなし)'
+        Assert-True ($sumKeys -contains 'POST /items') 'POST /items?sort=asc grouped as POST /items'
+        # 出力見出し「経過時間(Age)」「所要時間(Duration)[ms]」のまま再読込できること、見出しなしでも (UTC) が Age にならないこと
+        $reimport = Join-Path $outDir 'reimport.tsv'
+        $out2 = Join-Path $outDir 'reimport.xlsx'
+        [IO.File]::WriteAllLines($reimport, @(
+            "トレースID`tステータス`tタイムスタンプ`t経過時間(Age)`tレスポンスタイム[ms]`t所要時間(Duration)[ms]",
+            "1-67571503-00112233445566778899ab04`tOK`t2025-12-09 21:00:00`t3分前`t10.5`t22.5"
+        ), [Text.UTF8Encoding]::new($true))
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $reimport -OutputPath $out2 -NoOpen -Force | Out-Null
+        Assert-Equal 0 $LASTEXITCODE 'reimport with output headers succeeded'
+        $rs = (Read-XlsxWorkbook $out2).sheets[0]
+        Assert-Equal '3分前' (Get-XlsxCell $rs 2 5).v 'Age preserved on reimport'
+        Assert-Equal 22.5 (Get-XlsxCell $rs 2 10).v 'DurationMsNumber preserved on reimport'
+        $hl = Join-Path $outDir 'hl-tz.txt'; $outHl = Join-Path $outDir 'hl-tz.xlsx'
+        [IO.File]::WriteAllText($hl, "1-67571503-00112233445566778899ab05`tOK`t2025-12-09 20:50:35 (UTC)`t200`t10 ms`t20 ms`tGET`t/tz", [Text.UTF8Encoding]::new($true))
+        & (Join-Root 'scripts\Format-TraceList.ps1') -InputPath $hl -OutputPath $outHl -NoOpen -Force | Out-Null
+        $hls = (Read-XlsxWorkbook $outHl).sheets[0]
+        Assert-Equal '2025-12-09 20:50:35 (UTC)' (Get-XlsxCell $hls 2 4).v 'headless UTC kept in Timestamp'
+        Assert-Equal '' (Get-XlsxCell $hls 2 5).v 'headless Age remains empty'
+    }
+    It '100 文字超のカスタム trace_id 重複通知と、全スクリプト UTF-8 BOM・BAT CRLF/%*・配布ガイド Base64 整合を満たす' {
+        $longId = 'custom-trace-' + ('a' * 110)
+        $clipDir = Join-Path $outDir 'long-id-clip'
+        $j1 = '{"id":"s1","trace_id":"' + $longId + '","name":"svc","start_time":1,"end_time":2}'
+        $j2 = '{"id":"s1","trace_id":"' + $longId + '","name":"svc","start_time":1,"end_time":3}'
+        [void](& (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -Once -OutputDir $clipDir -TraceListDir $clipDir -ClipboardProvider { $j1 } 6>&1)
+        $log2 = & (Join-Root 'scripts\Save-RawJsonFromClipboard.ps1') -Once -OutputDir $clipDir -TraceListDir $clipDir -ClipboardProvider { $j2 } 6>&1 | ForEach-Object { "$_" }
+        Assert-Equal 2 @(Get-ChildItem -LiteralPath $clipDir -Filter '*.json' -File).Count 'two distinct files saved'
+        Assert-Equal 1 @($log2 | Where-Object { $_ -like '*同じトレース ID で内容の異なるファイルがあります*' }).Count 'same truncated stem warning shown'
+        foreach ($ps1 in @(Get-ChildItem -LiteralPath (Join-Root 'scripts') -Filter '*.ps1' -File) + @(Get-Item -LiteralPath (Join-Root 'tests\Run-Tests.ps1'))) {
+            $b = [IO.File]::ReadAllBytes($ps1.FullName)
+            Assert-True ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) ('UTF-8 BOM required: ' + $ps1.Name)
+        }
+        foreach ($bat in @(Get-ChildItem -LiteralPath (Get-ToolRoot) -Filter '*.bat' -File)) {
+            $raw = [IO.File]::ReadAllText($bat.FullName)
+            Assert-True ($raw -notmatch '(?<!\r)\n') ('CRLF required in bat: ' + $bat.Name)
+        }
+        foreach ($clipBat in '2_ConvertJsonToExcel_Clipboard.bat', '3_FormatTraceList_Clipboard.bat') {
+            $raw = [IO.File]::ReadAllText((Join-Root $clipBat))
+            Assert-True ($raw -match '-Clipboard\s+%\*') ($clipBat + ' forwards %* arguments')
+        }
+        $b64Path = Join-Root 'XRay_Guide.xlsx.base64.txt'
+        $b64Raw = [IO.File]::ReadAllText($b64Path)
+        Assert-True ($b64Raw -notmatch '(?<!\r)\n') 'XRay_Guide.xlsx.base64.txt uses CRLF'
+        $guideBytes = [IO.File]::ReadAllBytes((Join-Root 'XRay_Guide.xlsx'))
+        $decodedBytes = [Convert]::FromBase64String($b64Raw)
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $h1 = [BitConverter]::ToString($sha.ComputeHash($guideBytes))
+            $h2 = [BitConverter]::ToString($sha.ComputeHash($decodedBytes))
+            Assert-Equal $h1 $h2 'XRay_Guide.xlsx matches XRay_Guide.xlsx.base64.txt SHA-256'
+        } finally { $sha.Dispose() }
     }
 } finally {
     Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue

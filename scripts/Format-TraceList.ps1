@@ -51,7 +51,7 @@ if (-not $Force -and (Test-Path -LiteralPath $OutputPath)) { throw "同じ名前
 $StatusRegex = '^(OK|Error|Fault|Throttle|Throttled|Pending|Partial|正常|エラー|障害|スロットル|スロットリング|保留中|部分的)\z'
 $TimestampRegex = '\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?'
 $AgeRegex = '^\d+(\.\d+)?\s*(sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days|秒|分|時間|日)(\s*ago|前)?\z'
-$TimeRegex = '^(?:<\s*)?(\d{1,3}(?:,\d{3})*|\d+)(\.\d+)?\s*(ms|µs|μs|us|s|sec|secs|min|mins)\z'
+$TimeRegex = '^(?:<\s*)?(\d{1,3}(?:,\d{3})*|\d+)(\.\d+)?\s*(ms|ミリ秒|µs|μs|us|マイクロ秒|s|sec|secs|second|seconds|秒|min|mins|minute|minutes|分)\z'
 $MethodRegex = '^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|TRACE|CONNECT)\z'
 # AWS コンソールの一覧で値が無いセルに表示されるハイフン / ダッシュ表記 (負の数値 -10 等とは区別する)
 $DashPlaceholderRx = [regex]::new('^(?:-|–|—|--)\z')
@@ -76,6 +76,8 @@ function Test-IpAddress {
 $TimeRx = [regex]::new($TimeRegex, 'IgnoreCase, CultureInvariant')
 $TimestampInCellRx = [regex]::new('^(.*?)\s*\((' + $TimestampRegex + '[^)]*)\)\z')
 $TimestampFirstInCellRx = [regex]::new('^(' + $TimestampRegex + '[^()]*?)\s*\(([^)]+)\)\z')
+# タイムスタンプ直後の括弧内が経過時間かタイムゾーン表記 (UTC / JST / UTC+09:00 など) かを見分ける
+$ParenAgeRx = [regex]::new('^(?:(?:<\s*)?\d+(?:\.\d+)?\s*(?:ms|ミリ秒|µs|μs|us|マイクロ秒|s|sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days|秒|分|時間|日)(?:\s*(?:ago|前))?|just\s+now|直前|たった今)\z', 'IgnoreCase, CultureInvariant')
 
 function ConvertTo-Ms {
     param([string]$Text)
@@ -86,10 +88,10 @@ function ConvertTo-Ms {
     if (-not [double]::TryParse($m.Groups[1].Value.Replace(',', '') + $m.Groups[2].Value, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$v)) { return $null }
     if ([double]::IsNaN($v) -or [double]::IsInfinity($v) -or $v -lt 0 -or $v -gt ([double]::MaxValue / 60000.0)) { return $null }
     $unit = $m.Groups[3].Value.ToLowerInvariant()
-    if ($unit -eq 'ms') { return $v }
-    if ($unit -eq 's' -or $unit -eq 'sec' -or $unit -eq 'secs') { return $v * 1000.0 }
-    if ($unit -eq 'min' -or $unit -eq 'mins') { return $v * 60000.0 }
-    return $v / 1000.0   # µs / μs / us
+    if ($unit -eq 'ms' -or $unit -eq 'ミリ秒') { return $v }
+    if ($unit -eq 's' -or $unit -eq 'sec' -or $unit -eq 'secs' -or $unit -eq 'second' -or $unit -eq 'seconds' -or $unit -eq '秒') { return $v * 1000.0 }
+    if ($unit -eq 'min' -or $unit -eq 'mins' -or $unit -eq 'minute' -or $unit -eq 'minutes' -or $unit -eq '分') { return $v * 60000.0 }
+    return $v / 1000.0   # µs / μs / us / マイクロ秒
 }
 
 # 時間の表記 → ミリ秒 (変換できた表記だけ)。一覧では同じ表記が何度も出るので、同じ文字列を解析し直さない
@@ -176,8 +178,13 @@ function ConvertTo-TraceEntry {
         }
         $mTsFirst = $TimestampFirstInCellRx.Match($c)
         if ($mTsFirst.Success -and -not $e.Timestamp) {
-            $e.Timestamp = $mTsFirst.Groups[1].Value.Trim()
-            if (-not $e.Age) { $e.Age = $mTsFirst.Groups[2].Value.Trim() }
+            $parenVal = $mTsFirst.Groups[2].Value.Trim()
+            if ($ParenAgeRx.IsMatch($parenVal)) {
+                $e.Timestamp = $mTsFirst.Groups[1].Value.Trim()
+                if (-not $e.Age) { $e.Age = $parenVal }
+            } else {
+                $e.Timestamp = $c
+            }
             continue
         }
         if ($c -match $StatusRegex -and -not $e.Status) { $e.Status = $c; continue }
@@ -210,12 +217,12 @@ foreach ($names in @(
         @('TraceId', 'Trace ID', 'トレース ID', 'ID'),
         @('Status', 'Trace status', 'Status', 'ステータス', 'トレースステータス', 'トレースのステータス'),
         @('Timestamp', 'Timestamp (Age)', 'Timestamp', 'Start time', 'タイムスタンプ', 'タイムスタンプ (経過時間)', '開始時刻'),
-        @('Age', 'Age', '経過時間', '経過(Age)'),
+        @('Age', 'Age', '経過時間', '経過(Age)', '経過時間(Age)'),
         @('Code', 'Response code', 'レスポンスコード', 'HTTP status code', 'HTTP status', 'Status code', 'ステータスコード', 'HTTP ステータスコード', 'レスポンス'),
         @('ResponseMs', 'Response time', 'レスポンスタイム', 'レスポンス時間', '応答時間'),
         @('ResponseMsNumber', 'Response time [ms]', 'Response time (ms)', 'レスポンスタイム[ms]', 'レスポンスタイム (ms)', '応答時間[ms]', '応答時間 (ms)'),
-        @('DurationMs', 'Duration', '所要時間', '期間'),
-        @('DurationMsNumber', 'Duration [ms]', 'Duration (ms)', '所要時間[ms]', '所要時間 (ms)'),
+        @('DurationMs', 'Duration', '所要時間', '期間', '所要時間(Duration)'),
+        @('DurationMsNumber', 'Duration [ms]', 'Duration (ms)', '所要時間[ms]', '所要時間 (ms)', '所要時間(Duration)[ms]', '所要時間(Duration) (ms)'),
         @('Method', 'HTTP method', 'Method', 'HTTP メソッド', 'メソッド'),
         @('Url', 'URL address', 'URL', 'URI', 'URL アドレス'),
         @('ClientIp', 'Client IP', 'クライアント IP', 'クライアント IP アドレス')
@@ -325,12 +332,12 @@ function Read-TabularTraceEntries {
             if ($isTsv) {
                 if ($tsvPos -ge $tsvLines.Count) { break }
                 $ln = $tsvLines[$tsvPos]; $tsvPos++
-                if ($ln -notmatch '\S') { continue }
+                if ([string]::IsNullOrWhiteSpace($ln)) { continue }
                 # 性能: 引用符の無い行 (ほとんどの行) は分割するだけでよい (前後の空白は下で除く)
-                if ($ln -match '"') {
+                if ($ln.IndexOf([char]'"') -ge 0) {
                     $values = Split-TsvLineFields $ln
                     $blank = $true
-                    foreach ($v in $values) { if ($v -match '\S') { $blank = $false; break } }
+                    foreach ($v in $values) { if (-not [string]::IsNullOrWhiteSpace($v)) { $blank = $false; break } }
                     if ($blank) { continue }
                 } else { $values = $ln.Split($tab) }
             } else {
@@ -339,7 +346,7 @@ function Read-TabularTraceEntries {
                 catch [Microsoft.VisualBasic.FileIO.MalformedLineException] { $invalid++; continue }
                 if ($null -eq $values) { continue }
                 $blank = $true
-                foreach ($v in $values) { if ($v -match '\S') { $blank = $false; break } }
+                foreach ($v in $values) { if (-not [string]::IsNullOrWhiteSpace($v)) { $blank = $false; break } }
                 if ($blank) { continue }
             }
             # 区切り文字の無い 1 項目だけの行 (ページごとに一緒にコピーされた表のタイトルなど) はデータではないので読み飛ばす
@@ -351,7 +358,7 @@ function Read-TabularTraceEntries {
             # トレース ID が不正・空の行は他列の警告を出す前に除外する (除外行に対する誤警告・二重計上を防ぐ)
             $traceIdVal = ''
             $idAbbrev = $false
-            if ($idVal -match $rxFullId) { $traceIdVal = $idVal.ToLowerInvariant() }
+            if ($rxFullId.IsMatch($idVal)) { $traceIdVal = $idVal.ToLowerInvariant() }
             elseif ((Get-TraceIdKind $idVal) -eq 'abbreviated') { $traceIdVal = $idVal; $idAbbrev = $true }
             else { $invalid++; continue }
 
@@ -448,14 +455,22 @@ function Read-TabularTraceEntries {
                             }
                         }
                         'Timestamp' {
-                            if ($v.IndexOf('(') -ge 0) {
-                                if ($v -match $TimestampInCellRx) {
-                                    $e.Timestamp = $Matches[2].Trim()
-                                    if (-not $e.Age) { $e.Age = $Matches[1].Trim() }
-                                } elseif ($v -match $TimestampFirstInCellRx) {
-                                    $e.Timestamp = $Matches[1].Trim()
-                                    if (-not $e.Age) { $e.Age = $Matches[2].Trim() }
-                                } else { $e.Timestamp = $v }
+                            if ($v.IndexOf([char]'(') -ge 0) {
+                                $mIn = $TimestampInCellRx.Match($v)
+                                if ($mIn.Success) {
+                                    $e.Timestamp = $mIn.Groups[2].Value.Trim()
+                                    $agePart = $mIn.Groups[1].Value.Trim()
+                                    if (-not $e.Age -and $agePart) { $e.Age = $agePart }
+                                } else {
+                                    $mFirst = $TimestampFirstInCellRx.Match($v)
+                                    if ($mFirst.Success) {
+                                        $parenVal = $mFirst.Groups[2].Value.Trim()
+                                        if ($ParenAgeRx.IsMatch($parenVal)) {
+                                            $e.Timestamp = $mFirst.Groups[1].Value.Trim()
+                                            if (-not $e.Age) { $e.Age = $parenVal }
+                                        } else { $e.Timestamp = $v }
+                                    } else { $e.Timestamp = $v }
+                                }
                             } else { $e.Timestamp = $v }
                         }
                         default {
@@ -668,9 +683,11 @@ if ($abbrevCount -gt 0) {
 # ================================================================ 集計
 $groups = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
 foreach ($e in $entries) {
-    # メソッド + URL (クエリ文字列を除く)
-    $u = [string]$e.Url
-    if (-not $u) { $u = '(URLなし)' } else { $q = $u.IndexOf('?'); if ($q -ge 0) { $u = $u.Substring(0, $q) } }
+    # メソッド + URL (クエリ文字列を除く。クエリのみの URL も「(URLなし)」として扱う)
+    $u = ([string]$e.Url).Trim()
+    $q = $u.IndexOf([char]'?')
+    if ($q -ge 0) { $u = $u.Substring(0, $q).Trim() }
+    if (-not $u) { $u = '(URLなし)' }
     $key = ([string]$e.Method + ' ' + $u).Trim()
     $g = $groups[$key]
     if ($null -eq $g) {
@@ -742,7 +759,7 @@ $OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -WriteW
     $wb = New-XlsxWorkbook -DefaultFontName $T.Font -DefaultFontSize $T.FontSize
     $ws = Add-XlsxWorksheet -Workbook $wb -Name 'トレース一覧'
 
-    $headerRow = @('No', 'トレースID', 'ステータス', 'タイムスタンプ', '経過(Age)', 'メソッド', 'URL', 'レスポンスコード', 'レスポンスタイム[ms]', 'Duration[ms]', 'クライアントIP', 'その他', 'ソース')
+    $headerRow = @('No', 'トレースID', 'ステータス', 'タイムスタンプ', '経過時間(Age)', 'メソッド', 'URL', 'レスポンスコード', 'レスポンスタイム[ms]', '所要時間(Duration)[ms]', 'クライアントIP', 'その他', 'ソース')
     # 省略表記の ID があるときだけ「ID表記」列を末尾に付ける (通常の出力の列構成は変えない)
     $withIdNote = $abbrevCount -gt 0
     if ($withIdNote) { $headerRow += 'ID表記' }
@@ -767,16 +784,30 @@ $OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -WriteW
                     if ($formula) { $idCell = $formula }
                 }
             }
-            $ts = [string]$e.Timestamp; if ($ts.Length -gt 32000 -or $ts -match $rx) { $ts = ConvertTo-CellText $ts -SingleLine }
-            $ag = [string]$e.Age; if ($ag.Length -gt 32000 -or $ag -match $rx) { $ag = ConvertTo-CellText $ag -SingleLine }
-            $ul = [string]$e.Url; if ($ul.Length -gt 32000 -or $ul -match $rx) { $ul = ConvertTo-CellText $ul -SingleLine }
-            $ot = [string]$e.Other; if ($ot.Length -gt 32000 -or $ot -match $rx) { $ot = ConvertTo-CellText $ot -SingleLine }
-            $sr = [string]$e.Source; if ($sr.Length -gt 32000 -or $sr -match $rx) { $sr = ConvertTo-CellText $sr -SingleLine }
-            if ($withIdNote) {
-                $nt = [string]$e.IdNote; if ($nt.Length -gt 32000 -or $nt -match $rx) { $nt = ConvertTo-CellText $nt -SingleLine }
-                , @($no, $idCell, $e.Status, $ts, $ag, $e.Method, $ul, $e.Code, $e.ResponseMs, $e.DurationMs, $e.ClientIp, $ot, $sr, $nt)
+            if ($useNativeLink) {
+                $ts = [XRayTool.TraceNode]::CleanSingleLine([string]$e.Timestamp)
+                $ag = [XRayTool.TraceNode]::CleanSingleLine([string]$e.Age)
+                $ul = [XRayTool.TraceNode]::CleanSingleLine([string]$e.Url)
+                $ot = [XRayTool.TraceNode]::CleanSingleLine([string]$e.Other)
+                $sr = [XRayTool.TraceNode]::CleanSingleLine([string]$e.Source)
+                if ($withIdNote) {
+                    $nt = [XRayTool.TraceNode]::CleanSingleLine([string]$e.IdNote)
+                    , @($no, $idCell, $e.Status, $ts, $ag, $e.Method, $ul, $e.Code, $e.ResponseMs, $e.DurationMs, $e.ClientIp, $ot, $sr, $nt)
+                } else {
+                    , @($no, $idCell, $e.Status, $ts, $ag, $e.Method, $ul, $e.Code, $e.ResponseMs, $e.DurationMs, $e.ClientIp, $ot, $sr)
+                }
             } else {
-                , @($no, $idCell, $e.Status, $ts, $ag, $e.Method, $ul, $e.Code, $e.ResponseMs, $e.DurationMs, $e.ClientIp, $ot, $sr)
+                $ts = [string]$e.Timestamp; if ($ts.Length -gt 32000 -or $ts -match $rx) { $ts = ConvertTo-CellText $ts -SingleLine }
+                $ag = [string]$e.Age; if ($ag.Length -gt 32000 -or $ag -match $rx) { $ag = ConvertTo-CellText $ag -SingleLine }
+                $ul = [string]$e.Url; if ($ul.Length -gt 32000 -or $ul -match $rx) { $ul = ConvertTo-CellText $ul -SingleLine }
+                $ot = [string]$e.Other; if ($ot.Length -gt 32000 -or $ot -match $rx) { $ot = ConvertTo-CellText $ot -SingleLine }
+                $sr = [string]$e.Source; if ($sr.Length -gt 32000 -or $sr -match $rx) { $sr = ConvertTo-CellText $sr -SingleLine }
+                if ($withIdNote) {
+                    $nt = [string]$e.IdNote; if ($nt.Length -gt 32000 -or $nt -match $rx) { $nt = ConvertTo-CellText $nt -SingleLine }
+                    , @($no, $idCell, $e.Status, $ts, $ag, $e.Method, $ul, $e.Code, $e.ResponseMs, $e.DurationMs, $e.ClientIp, $ot, $sr, $nt)
+                } else {
+                    , @($no, $idCell, $e.Status, $ts, $ag, $e.Method, $ul, $e.Code, $e.ResponseMs, $e.DurationMs, $e.ClientIp, $ot, $sr)
+                }
             }
         })
     $rows = [object[]]::new($dataRows.Count + 1)

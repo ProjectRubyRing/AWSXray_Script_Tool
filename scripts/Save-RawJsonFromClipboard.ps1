@@ -119,6 +119,7 @@ function Save-RawJsonText {
     if ($traces.Count -gt 1) { $traceId = 'traces_' + (Get-Date -Format 'yyyyMMdd_HHmmss') }
     if (-not $traceId) { $traceId = 'trace_' + (Get-Date -Format 'yyyyMMdd_HHmmss') }
     $safe = ($traceId -replace '[^0-9A-Za-z\-_]', '_')
+    if ($safe.Length -gt 100) { $safe = $safe.Substring(0, 100) }
     $existsSameId = Test-Path -LiteralPath (Join-Path $OutputDir ($safe + '.json'))
     $path = Save-NewFile -Dir $OutputDir -Stem $safe -Ext '.json' -Bytes $bytes
     Write-Host ("  [Raw data] 保存しました: {0}" -f $path) -ForegroundColor Green

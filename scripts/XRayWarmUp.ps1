@@ -21,7 +21,10 @@ if ($Part -ne 'List') { . "$PSScriptRoot\XRayTraceWorkbook.ps1" }
 
 function Wait-WarmUpNative {
     # C# のコンパイルが終わるのを待つ。戻り値: C# の型を使えるか (使えない環境では、ここで続けても意味がない。裏でコンパイルをやり直さない)
-    for ($i = 0; $i -lt 6000 -and $null -ne $Native -and -not $Native.IsCompleted; $i++) { [Threading.Thread]::Sleep(5) }
+    if ($null -ne $Native -and -not $Native.IsCompleted) {
+        try { [void]([System.IAsyncResult]$Native).AsyncWaitHandle.WaitOne(30000) }
+        catch { for ($i = 0; $i -lt 6000 -and -not $Native.IsCompleted; $i++) { [Threading.Thread]::Sleep(5) } }
+    }
     $script:XlsxSerializerReady = $null
     return ($null -ne ('XRayTool.XlsxSheetWriter' -as [type]) -and (Initialize-XlsxSerializer))
 }

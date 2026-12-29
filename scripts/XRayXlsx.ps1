@@ -180,7 +180,15 @@ function Add-XlsxShape {
     if ($null -ne $LineColor) { $hex = $hexOf[$LineColor]; if ($null -eq $hex) { $hex = ConvertTo-XlsxRgbHex $LineColor }; $s.LineRgb = $hex; $s.LineWidth = $LineWidth; $s.LineDash = [bool]$LineDash }
     $lines = @($Paragraphs)
     if ($lines.Count -gt 0) {
-        $texts = @(); $sizes = @(); $bolds = @(); $rgbs = @(); $at = @()
+        $runTotal = 0
+        for ($li = 0; $li -lt $lines.Count; $li++) {
+            $p = $lines[$li]
+            $runs = $p.Runs
+            if ($null -eq $runs) { $runTotal++ } else { $runTotal += @($runs).Count }
+        }
+        $texts = [string[]]::new($runTotal); $sizes = [double[]]::new($runTotal)
+        $bolds = [bool[]]::new($runTotal); $rgbs = [string[]]::new($runTotal); $at = [int[]]::new($runTotal)
+        $ri = 0
         for ($li = 0; $li -lt $lines.Count; $li++) {
             # 1 行の文字の並び。Runs が無ければ行そのものを 1 つの並びとみなす
             $p = $lines[$li]
@@ -189,10 +197,11 @@ function Add-XlsxShape {
                 $size = 9.0; if ($r.Size) { $size = [double]$r.Size } elseif ($p.Size) { $size = [double]$p.Size }
                 $hex = $null
                 if ($null -ne $r.Color) { $hex = $hexOf[$r.Color]; if ($null -eq $hex) { $hex = ConvertTo-XlsxRgbHex $r.Color } }
-                $texts += [string]$r.Text; $sizes += $size; $bolds += [bool]$r.Bold; $rgbs += $hex; $at += $li
+                $texts[$ri] = [string]$r.Text; $sizes[$ri] = $size; $bolds[$ri] = [bool]$r.Bold; $rgbs[$ri] = $hex; $at[$ri] = $li
+                $ri++
             }
         }
-        $s.RunTexts = [string[]]$texts; $s.RunSizes = [double[]]$sizes; $s.RunBolds = [bool[]]$bolds; $s.RunRgbs = [string[]]$rgbs; $s.RunLines = [int[]]$at
+        $s.RunTexts = $texts; $s.RunSizes = $sizes; $s.RunBolds = $bolds; $s.RunRgbs = $rgbs; $s.RunLines = $at
         $s.LineCount = $lines.Count; $s.LineSpacing = $LineSpacing
         if ($HAlign -notin @('l', 'ctr', 'r')) { $HAlign = 'ctr' }
         if ($VAnchor -notin @('t', 'ctr', 'b')) { $VAnchor = 'ctr' }
@@ -216,6 +225,14 @@ function Add-XlsxPath {
     # FillColor を渡すと、Z で閉じた形を塗りつぶす。LineColor が $null なら輪郭線を描かない
     param($Sheet, $Commands, $LineColor = 0, [double]$LineWidth = 1.0, [switch]$NoArrow, [switch]$LineDash, $FillColor = $null,
         [string]$Name = 'Path', [string]$Description = '')
+    if ($script:XlsxSerializerReady -and $Commands -is [System.Collections.IList]) {
+        $lHex = $null
+        if ($null -ne $LineColor) { $lHex = $script:XlsxHexCache[$LineColor]; if ($null -eq $lHex) { $lHex = ConvertTo-XlsxRgbHex $LineColor } }
+        $fHex = $null
+        if ($null -ne $FillColor) { $fHex = $script:XlsxHexCache[$FillColor]; if ($null -eq $fHex) { $fHex = ConvertTo-XlsxRgbHex $FillColor } }
+        $Sheet.Shapes.Add([XRayTool.XlsxShape]::CreatePath($Commands, $lHex, $LineWidth, (-not $NoArrow), [bool]$LineDash, $fHex, $Name, $Description))
+        return
+    }
     $ops = ''
     $pts = [double[]]@(foreach ($c in $Commands) {
             $op = [string]$c[0]
@@ -756,15 +773,20 @@ function Set-XlsxStyle {
         [int]$Indent = -1
     )
     $rowSet = $null
+    if ($C1 -lt 1) { $C1 = 1 }
     if ($C2 -le 0) { $C2 = $C1 }
-    if ($null -ne $Rows -and $Rows.Count -gt 0) {
+    if ($PSBoundParameters.ContainsKey('Rows')) {
+        if ($null -eq $Rows -or $Rows.Count -eq 0) { return }
         $rowSet = [System.Collections.Generic.HashSet[int]]::new()
         foreach ($rr in $Rows) {
+            if ($rr -lt 1) { continue }
             [void]$rowSet.Add($rr)
             if ($rr -gt $Sheet.MaxRow) { $Sheet.MaxRow = $rr }
         }
+        if ($rowSet.Count -eq 0) { return }
         $R1 = 0; $R2 = 0
     } else {
+        if ($R1 -lt 1) { return }
         if ($R2 -le 0) { $R2 = $R1 }
         if ($R2 -gt $Sheet.MaxRow) { $Sheet.MaxRow = $R2 }
     }
@@ -807,15 +829,20 @@ function Set-XlsxBorder {
         $Color
     )
     $rowSet = $null
+    if ($C1 -lt 1) { $C1 = 1 }
     if ($C2 -le 0) { $C2 = $C1 }
-    if ($null -ne $Rows -and $Rows.Count -gt 0) {
+    if ($PSBoundParameters.ContainsKey('Rows')) {
+        if ($null -eq $Rows -or $Rows.Count -eq 0) { return }
         $rowSet = [System.Collections.Generic.HashSet[int]]::new()
         foreach ($rr in $Rows) {
+            if ($rr -lt 1) { continue }
             [void]$rowSet.Add($rr)
             if ($rr -gt $Sheet.MaxRow) { $Sheet.MaxRow = $rr }
         }
+        if ($rowSet.Count -eq 0) { return }
         $R1 = 0; $R2 = 0
     } else {
+        if ($R1 -lt 1) { return }
         if ($R2 -le 0) { $R2 = $R1 }
         if ($R2 -gt $Sheet.MaxRow) { $Sheet.MaxRow = $R2 }
     }

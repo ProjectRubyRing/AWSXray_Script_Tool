@@ -589,8 +589,12 @@ function New-XRayNode {
     #   スタックは連結リスト @(ドキュメント, 種類, 親ノード, 次の要素) にする (PowerShell 7 はメソッド呼び出しが 1 回 数〜十数 µs かかる)。
     param($Doc, [string]$Kind, $Parent, $Nodes)
     $IDict = [System.Collections.IDictionary]
+    $IList = [System.Collections.IList]
     $two53 = $script:DecimalTwo53
     $useNodeClass = Initialize-XlsxSerializer   # C# のノード型を使えるか (使えない環境では [pscustomobject])
+    if ($useNodeClass -and $Doc -is [System.Collections.Generic.Dictionary[string, object]]) {
+        return ([XRayTool.TraceNode]::BuildTree($Doc, $Kind, $Parent, $Nodes))
+    }
     $next = @($Doc, $Kind, $Parent, $null)
     $first = $null
     while ($null -ne $next) {
@@ -634,30 +638,32 @@ function New-XRayNode {
 
         $aws = $src['aws']; if ($aws -isnot $IDict) { $aws = $null }
         $sql = $src['sql']; if ($sql -isnot $IDict) { $sql = $null }
-        $resource = $null; if ($null -ne $req) { $resource = $req['url'] }
+        $resource = $null
+        if ($null -ne $req -and $req['url'] -isnot $IDict -and [string]$req['url'] -match '\S') { $resource = [string]$req['url'] }
         if (-not $resource -and $null -ne $aws) {
             $op = $aws['operation']
-            if ($op) {
-                $target = $aws['table_name']
-                if (-not $target -and $aws['table_names'] -is [array]) { $target = $aws['table_names'] -join ', ' }   # BatchGetItem / BatchWriteItem など
-                if (-not $target) { $target = $aws['queue_url'] }
-                if (-not $target) {
-                    $bucket = $aws['bucket_name']
-                    if ($bucket) {
-                        $objKey = $aws['key']
-                        $target = if ($objKey) { "$bucket/$objKey" } else { [string]$bucket }
-                    }
+            if ($op -isnot $IDict -and [string]$op -match '\S') {
+                $target = $null
+                if ($aws['table_name'] -isnot $IDict -and [string]$aws['table_name'] -match '\S') { $target = [string]$aws['table_name'] }
+                if (-not $target -and $aws['table_names'] -is $IList -and $aws['table_names'].Count -gt 0) {
+                    $joined = $aws['table_names'] -join ', '
+                    if ($joined -match '\S') { $target = $joined }
                 }
-                if (-not $target) { $target = $aws['function_name'] }
-                if (-not $target) { $target = $aws['topic_arn'] }
-                if (-not $target) { $target = $aws['stream_name'] }
-                if (-not $target) { $target = $aws['state_machine_arn'] }
+                if (-not $target -and $aws['queue_url'] -isnot $IDict -and [string]$aws['queue_url'] -match '\S') { $target = [string]$aws['queue_url'] }
+                if (-not $target -and $aws['bucket_name'] -isnot $IDict -and [string]$aws['bucket_name'] -match '\S') {
+                    $bucket = [string]$aws['bucket_name']
+                    $objKey = $aws['key']
+                    $target = if ($objKey -isnot $IDict -and [string]$objKey -match '\S') { "$bucket/$objKey" } else { $bucket }
+                }
+                foreach ($tk in 'function_name', 'topic_arn', 'stream_name', 'state_machine_arn') {
+                    if (-not $target -and $aws[$tk] -isnot $IDict -and [string]$aws[$tk] -match '\S') { $target = [string]$aws[$tk] }
+                }
                 $resource = [string]$op
                 if ($target) { $resource = "$op ($target)" }
             }
         }
-        if (-not $resource -and $null -ne $sql) { $resource = $sql['sanitized_query'] }
-        if (-not $resource -and $null -ne $sql) { $resource = $sql['url'] }
+        if (-not $resource -and $null -ne $sql -and $sql['sanitized_query'] -isnot $IDict -and [string]$sql['sanitized_query'] -match '\S') { $resource = [string]$sql['sanitized_query'] }
+        if (-not $resource -and $null -ne $sql -and $sql['url'] -isnot $IDict -and [string]$sql['url'] -match '\S') { $resource = [string]$sql['url'] }
         if (-not $resource) {
             # OpenTelemetry 形式の DB クエリ文字列 (metadata / annotations の db.query.text / db.statement) も表示する
             $meta = $src['metadata']
@@ -666,27 +672,27 @@ function New-XRayNode {
                     $md = $meta[$mns]
                     if ($md -isnot $IDict) { continue }
                     $q = $md['db.query.text']
-                    if (-not $q) { $q = $md['db.statement'] }
-                    if ($q -and $q -isnot $IDict) { $resource = [string]$q; break }
+                    if ($q -is $IDict -or [string]$q -notmatch '\S') { $q = $md['db.statement'] }
+                    if ($q -and $q -isnot $IDict -and [string]$q -match '\S') { $resource = [string]$q; break }
                 }
             }
             if (-not $resource) {
                 $ann = $src['annotations']
                 if ($ann -is $IDict) {
                     $q = $ann['db_query_text']
-                    if (-not $q) { $q = $ann['db_statement'] }
-                    if ($q -and $q -isnot $IDict) { $resource = [string]$q }
+                    if ($q -is $IDict -or [string]$q -notmatch '\S') { $q = $ann['db_statement'] }
+                    if ($q -and $q -isnot $IDict -and [string]$q -match '\S') { $resource = [string]$q }
                 }
             }
         }
-        if (-not $resource) { $resource = $src['resource_arn'] }
+        if (-not $resource -and $src['resource_arn'] -isnot $IDict -and [string]$src['resource_arn'] -match '\S') { $resource = [string]$src['resource_arn'] }
 
         $parentId = [string]$src['parent_id']
         # 埋め込みサブセグメントは parent_id を持たないので、親ノードの ID を表示用に補う
         $hierarchyNote = ''
         if ($null -ne $par) {
             if ($parentId -and $parentId -ne $par.Id) {
-                $hierarchyNote = "埋め込み先と parent_id が不一致 (入力値: $parentId)。埋め込み先を親として表示"
+                $hierarchyNote = "親ノードの ID と parent_id が不一致 (記載値: $parentId) のため、埋め込み先の親ノード配下に表示"
             }
             $parentId = $par.Id
         }
@@ -880,9 +886,9 @@ function New-XRayTraceModel {
                 $p.Children.Add($t)
                 continue
             }
-            $t.HierarchyNote = '親子関係が循環しているため、parent_id のつながりを切って最上位に表示'
+            $t.HierarchyNote = 'parent_id の参照が循環しているため、循環箇所を切り離して最上位に表示'
         } elseif ($t.ParentId) {
-            $t.HierarchyNote = '親セグメントが Raw data に存在しないため、最上位に表示'
+            $t.HierarchyNote = '親セグメント (parent_id) が Raw data 内に存在しないため、最上位に表示'
         }
         $roots.Add($t)
     }
@@ -966,8 +972,11 @@ function Expand-XRayDetailRows {
     $cmp = $script:XRayKeyComparer
     $skip = $script:XRayDetailSkipKeys
     $useNative = Initialize-XlsxSerializer
-    $result = [object[]]::new($Nodes.Count)
+    $result = $null
+    if ($useNative) { $result = [XRayTool.DetailFlattener]::FlattenAll($Nodes, $skip, $cmp) }
+    else { $result = [object[]]::new($Nodes.Count) }
     for ($ni = 0; $ni -lt $Nodes.Count; $ni++) {
+        if ($null -ne $result[$ni]) { continue }
         $dict = $Nodes[$ni].Doc
         if ($useNative -and $dict -is [System.Collections.Generic.Dictionary[string, object]]) {
             $result[$ni] = [XRayTool.DetailFlattener]::Flatten($dict, $skip, $cmp)
@@ -1041,9 +1050,12 @@ function Get-NodeErrorRows {
     $out = [System.Collections.Generic.List[object]]::new()
     $cause = $Node.Doc['cause']
     $referencedId = $null
-    if ($cause -is [string] -and $ExceptionIndex -is [System.Collections.IDictionary] -and $ExceptionIndex.ContainsKey($cause)) {
-        $referencedId = $cause
-        $cause = @{ exceptions = @($ExceptionIndex[$cause]) }
+    if ($cause -is [string]) {
+        $trimmedCause = $cause.Trim()
+        if ($trimmedCause -and $ExceptionIndex -is [System.Collections.IDictionary] -and $ExceptionIndex.ContainsKey($trimmedCause)) {
+            $referencedId = $trimmedCause
+            $cause = @{ exceptions = @($ExceptionIndex[$trimmedCause]) }
+        }
     }
     $hasExceptions = $false
     if ($cause -is [System.Collections.IDictionary]) {
@@ -1078,8 +1090,8 @@ function Get-NodeErrorRows {
                 if ($loc) { $frames.Add(('{0} ({1})' -f $label, $loc)) } else { $frames.Add($label) }
             }
             if ($stackItems.Count -gt 32) { $frames.Add(('… 他 {0} フレーム (詳細属性の cause を参照)' -f ($stackItems.Count - 32))) }
-            $type = [string]$ex['type']
-            if (-not $type) { $type = $Node.Status }
+            $type = ([string]$ex['type']).Trim()
+            if (-not $type) { $type = '(例外の種類記載なし)' }
             $message = [regex]::Replace([string]$ex['message'], '\s+', ' ').Trim()
             if ($referencedId) { $message = ('{0} (cause 参照: {1})' -f $message, $referencedId).Trim() }
             $out.Add([pscustomobject]@{
@@ -1236,11 +1248,14 @@ function ConvertTo-CellText {
     param($Value, [switch]$SingleLine)
     if ($null -eq $Value) { return '' }
     $s = [string]$Value
-    # 大半の値は整形不要。正規表現の置換を 2 回走らせずに返す
-    if ($s.Length -le 32000 -and -not $script:XRayAnyCtrlRegex.IsMatch($s)) { return $s }
+    # 大半の値は整形不要。正規表現の置換を 2 回走らせずに返す (既に 32000 文字で切り詰め済みの文字列も再切り詰めしない)
+    $alreadyTrunc = $s.Length -le 32014 -and $s.EndsWith('...(truncated)', [StringComparison]::Ordinal)
+    if (($s.Length -le 32000 -or $alreadyTrunc) -and -not $script:XRayAnyCtrlRegex.IsMatch($s)) { return $s }
     $s = $script:XRayCtrlRegex.Replace($s, '')
     if ($SingleLine) { $s = [regex]::Replace($s, '[\r\n\t]+', ' ') }
-    if ($s.Length -gt 32000) { $s = (Get-XRayTextPrefix $s 32000) + '...(truncated)' }
+    if ($s.Length -gt 32000 -and -not ($s.Length -le 32014 -and $s.EndsWith('...(truncated)', [StringComparison]::Ordinal))) {
+        $s = (Get-XRayTextPrefix $s 32000) + '...(truncated)'
+    }
     return $s
 }
 
@@ -1250,6 +1265,7 @@ function Get-XRayTextWidth {
     # 表示幅の目安 (Excel の列幅の単位 = 半角 1 文字)。全角・日本語は 2、太字は少し広めに見積もる
     param([string]$Text, [switch]$Bold)
     if (-not $Text) { return 0.0 }
+    if ($script:XlsxSerializerReady) { return [XRayTool.XlsxTextMetrics]::GetTextWidth($Text, [bool]$Bold) }
     $w = [double]$Text.Length
     if ($Text -match $script:XRayNonAsciiRegex) { $w += $Text.Length - ($Text -replace $script:XRayNonAsciiRegex, '').Length }
     if ($Bold) { $w *= 1.08 }
@@ -1265,6 +1281,9 @@ function Get-XRayHeaderWidth {
 function Get-XRayFitWidth {
     # 値の一覧から、切れずに読める列幅を決める (最小・最大でクランプ)
     param($Texts, [double]$Min, [double]$Max, [double]$Pad = 2.5, [switch]$Bold)
+    if ($script:XlsxSerializerReady -and $Texts -is [System.Collections.IList]) {
+        return [XRayTool.XlsxTextMetrics]::GetFitWidth($Texts, $Min, $Max, $Pad, [bool]$Bold)
+    }
     # 性能: 値ごとに Get-XRayTextWidth を呼ばず、同じ計算をここで行う (数千ノードで数秒かかっていた)
     $rx = $script:XRayNonAsciiRegex
     $boldFactor = 1.0; if ($Bold) { $boldFactor = 1.08 }

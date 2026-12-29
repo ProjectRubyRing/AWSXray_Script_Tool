@@ -39,7 +39,13 @@ function Get-XRayRoleDefs { return $script:XRayRoleDefs }
 function Get-XRayCategoryDefs { return $script:XRayCategoryDefs }
 
 $script:XRayCategoryByKey = @{}
-foreach ($d in $script:XRayCategoryDefs) { $script:XRayCategoryByKey[$d.Key] = $d }
+$script:XRayCategoryCodeByKey = @{}
+$script:XRayCategoryLabelByKey = @{}
+foreach ($d in $script:XRayCategoryDefs) {
+    $script:XRayCategoryByKey[$d.Key] = $d
+    $script:XRayCategoryCodeByKey[$d.Key] = $d.Code
+    $script:XRayCategoryLabelByKey[$d.Key] = $d.Label
+}
 
 function Get-XRayCategoryDef {
     param([string]$Key)
@@ -52,7 +58,7 @@ $script:XRayConnectRegex = $script:XRayNamePrefix + '(?:connect|reconnect|forceC
 $script:XRayBorrowRegex = $script:XRayNamePrefix + '(?:getConnection|borrowConnection|borrowObject|acquireConnection|getPooledConnection|reserveConnection|checkoutConnection|getManagedConnection|allocateConnection)(?:\([^)]*\))?\z'
 # pool / jca は英数字の区切りでのみ見る。ObjectPool、JCache、commons.pool2 の部分文字列では DB とみなさない。
 # ConnectionPool / JDBC pool のように接続プールと分かる語は対象に残す。
-$script:XRayDbContextRegex = '(?i)jdbc|sql|datasource|data\s*source|(?:^|[^a-z])db(?:[^a-z]|$)|database|(?:connection|jdbc|sql|db)\s*pool|(?:^|[^a-z0-9])pool(?:[^a-z0-9]|$)|hikari|c3p0|dbcp|ironjacamar|(?:^|[^a-z0-9])jca(?:[^a-z0-9]|$)|managedconnection(?:factory)?|connectionmanager|rds|aurora|postgres|pgjdbc|mysql|mariadb|oracle|driver'
+$script:XRayDbContextRegex = '(?i)jdbc|sql|datasource|data\s*source|(?:^|[^a-z])db(?:[^a-z]|$)|database|(?:connection|jdbc|sql|db)\s*pool|(?:^|[^a-z0-9])pool(?:[^a-z0-9]|$)|hikari|c3p0|dbcp|agroal|r2dbc|ironjacamar|(?:^|[^a-z0-9])jca(?:[^a-z0-9]|$)|managedconnection(?:factory)?|connectionmanager|rds|aurora|postgres|pgjdbc|mysql|mariadb|oracle|sqlserver|mssql|driver'
 $script:XRayNonDbContextRegex = '(?i)http|jetty|netty|grpc|webdriver|chromedriver|thread\s*pool'
 # 大文字小文字は区別する。Java の init / restore メソッドを Lambda の初期化と取り違えない。
 $script:XRayInitRegex = '^(?:Initialization|Init|Restore|Cold\s*Start)\z'
@@ -149,6 +155,7 @@ function Set-XRayNodeCategories {
     #   正規表現は -match で照合する (PowerShell 7 は IsMatch・ContainsKey・Add などのメソッド呼び出しが 1 回 数〜十数 µs かかる)
     param($Nodes, $Indexes)
     $IDict = [System.Collections.IDictionary]
+    $IList = [System.Collections.IList]
     $rxManaged = $script:XRayManagedOriginRx; $rxNonDb = $script:XRayNonDbContextRx; $rxDb = $script:XRayDbContextRx
     $rxConnect = $script:XRayConnectRx; $rxBorrow = $script:XRayBorrowRx; $rxInit = $script:XRayInitRx
     $rxDynamo = $script:XRayDynamoNameRx
@@ -168,17 +175,23 @@ function Set-XRayNodeCategories {
             $fn = [string]$attr['code.function']
             if (-not $fn) { $fn = [string]$attr['code.function.name'] }
             if ($fn) { $cands += $fn; if ($cns) { $cands += ($cns + '.' + $fn) } }
-            # 空文字や空白だけの db.statement 等で getConnection を DB クエリに誤分類しない
-            $hasQueryText = ([string]$attr['db.statement'] -match '\S') -or ([string]$attr['db.query.text'] -match '\S')
-            $hasDbAttr = $hasQueryText -or ([string]$attr['db.system'] -match '\S') -or ([string]$attr['db.system.name'] -match '\S') -or
-                ([string]$attr['db.operation'] -match '\S') -or ([string]$attr['db.operation.name'] -match '\S')
+            # 空文字や空白だけの db.statement 等で getConnection を DB クエリに誤分類しない ($null を先に弾いて不要な正規表現評価を避ける)
+            $hasQueryText = ($null -ne $attr['db.statement'] -and [string]$attr['db.statement'] -match '\S') -or
+                ($null -ne $attr['db.query.text'] -and [string]$attr['db.query.text'] -match '\S')
+            $hasDbAttr = $hasQueryText -or
+                ($null -ne $attr['db.system'] -and [string]$attr['db.system'] -match '\S') -or
+                ($null -ne $attr['db.system.name'] -and [string]$attr['db.system.name'] -match '\S') -or
+                ($null -ne $attr['db.operation'] -and [string]$attr['db.operation'] -match '\S') -or
+                ($null -ne $attr['db.operation.name'] -and [string]$attr['db.operation.name'] -match '\S') -or
+                ($null -ne $attr['db.name'] -and [string]$attr['db.name'] -match '\S') -or
+                ($null -ne $attr['db.namespace'] -and [string]$attr['db.namespace'] -match '\S')
         }
         # X-Ray の sql 属性 (本文または preparation) と、文そのもの (db.statement / db.query.text) はクエリ。
         # db.operation だけの getConnection は借り受けのままにする (操作名が SELECT とは限らない)。
         $sql = $doc['sql']
         if ($sql -is $IDict -and $sql.get_Count() -gt 0) {
             $hasDbAttr = $true
-            if ([string]$sql['sanitized_query'] -match '\S' -or $sql['preparation']) { $hasQueryText = $true }
+            if (($null -ne $sql['sanitized_query'] -and [string]$sql['sanitized_query'] -match '\S') -or $sql['preparation']) { $hasQueryText = $true }
         }
         $parent = $n.Parent
         $parentCat = $null
@@ -189,7 +202,7 @@ function Set-XRayNodeCategories {
         if ($aws -is $IDict) {
             $awsOperation = $aws['operation']
             $awsTable = $aws['table_name']
-            if (-not $awsTable -and $aws['table_names'] -is [array] -and $aws['table_names'].Count -gt 0) { $awsTable = $aws['table_names'][0] }
+            if (-not $awsTable -and $aws['table_names'] -is $IList -and $aws['table_names'].Count -gt 0) { $awsTable = $aws['table_names'][0] }
         }
 
         if ($n.Kind -eq 'Segment') {
@@ -292,7 +305,7 @@ function Get-XRayQuerySignatures {
             $op = [string]$aws['operation']
             if ($op) {
                 $tbl = [string]$aws['table_name']
-                if (-not $tbl -and $aws['table_names'] -is [array] -and $aws['table_names'].Count -gt 0) { $tbl = $aws['table_names'] -join ',' }
+                if (-not $tbl -and $aws['table_names'] -is [System.Collections.IList] -and $aws['table_names'].Count -gt 0) { $tbl = $aws['table_names'] -join ',' }
                 $sigs[$i] = 'aws:' + $op + ':' + $tbl
             }
         }
@@ -330,65 +343,71 @@ function Invoke-XRayTraceAnalysis {
     # 属性の索引は分類と SQL の照合で使うため 1 ノード 1 回だけ作る
     $attrs = Get-XRayAttributeIndexes $nodes
     Set-XRayNodeCategories $nodes $attrs
-    for ($i = 0; $i -lt $count; $i++) {
-        $n = $nodes[$i]
-        $n.Row = $i + 1
-        $n.CategoryCode = $byKey[$n.Category].Code
-        $n.DurationMs = $null
-        $n.SelfMs = $null
-        $n.SelfIntervals = $null
-        $n.SlowBorrow = $false
-        $n.SelfIncomplete = $false
-        if ($null -ne $n.Start -and $null -ne $n.End -and $n.End -ge $n.Start) { $n.DurationMs = ($n.End - $n.Start) * 1000.0 }
+    $selfDone = $false
+    if ($script:XlsxSerializerReady -and $count -gt 0) {
+        $selfDone = [XRayTool.TraceNode]::ComputeSelfTimes($nodes, $script:XRayCategoryCodeByKey)
     }
+    if (-not $selfDone) {
+        for ($i = 0; $i -lt $count; $i++) {
+            $n = $nodes[$i]
+            $n.Row = $i + 1
+            $n.CategoryCode = $byKey[$n.Category].Code
+            $n.DurationMs = $null
+            $n.SelfMs = $null
+            $n.SelfIntervals = $null
+            $n.SlowBorrow = $false
+            $n.SelfIncomplete = $false
+            if ($null -ne $n.Start -and $null -ne $n.End -and $n.End -ge $n.Start) { $n.DurationMs = ($n.End - $n.Start) * 1000.0 }
+        }
 
-    # 自己時間 = 親の区間から、親の区間に切り詰めた子の区間の和集合を除いた部分。
-    # 子の区間を開始時刻順に並べて先頭から重なりをたどる (和集合を作ってから差を取るのと同じ結果)。
-    for ($i = 0; $i -lt $count; $i++) {
-        $n = $nodes[$i]
-        if ($null -eq $n.DurationMs) { continue }
-        $kids = $n.Children
-        $kc = $kids.Count
-        if ($kc -eq 0) {
-            $n.SelfMs = $n.DurationMs
-            if ($n.DurationMs -gt 0) { $n.SelfIntervals = ,@($n.Start, $n.End) }
-            continue
+        # 自己時間 = 親の区間から、親の区間に切り詰めた子の区間の和集合を除いた部分。
+        # 子の区間を開始時刻順に並べて先頭から重なりをたどる (和集合を作ってから差を取るのと同じ結果)。
+        for ($i = 0; $i -lt $count; $i++) {
+            $n = $nodes[$i]
+            if ($null -eq $n.DurationMs) { continue }
+            $kids = $n.Children
+            $kc = $kids.Count
+            if ($kc -eq 0) {
+                $n.SelfMs = $n.DurationMs
+                if ($n.DurationMs -gt 0) { $n.SelfIntervals = ,@($n.Start, $n.End) }
+                continue
+            }
+            $ns = [double]$n.Start; $ne = [double]$n.End
+            $starts = [double[]]::new($kc); $ends = [double[]]::new($kc); $m = 0
+            $inOrder = $true
+            foreach ($c in $kids) {
+                $cs = $c.Start; $ce = $c.End
+                if ($null -ne $cs -and $null -ne $ce -and $ce -lt $cs) {
+                    # 子の開始・終了が逆転している場合、親と重なる範囲を確定できないため未集計とする。
+                    $n.SelfIncomplete = $true
+                    break
+                }
+                if (($null -ne $cs -and $cs -ge $ne) -or ($null -ne $ce -and $ce -le $ns)) { continue }
+                if ($null -eq $cs -or $null -eq $ce) {
+                    # 不明な区間をトレース末尾で補うと、親の自己時間を実測値のように誤表示する。
+                    $n.SelfIncomplete = $true
+                    break
+                }
+                $s = [double]$cs; if ($s -lt $ns) { $s = $ns }
+                $e = [double]$ce; if ($e -gt $ne) { $e = $ne }
+                if ($e -gt $s) {
+                    if ($m -gt 0 -and $s -lt $starts[$m - 1]) { $inOrder = $false }
+                    $starts[$m] = $s; $ends[$m] = $e; $m++
+                }
+            }
+            if ($n.SelfIncomplete) { continue }
+            if (-not $inOrder) { [Array]::Sort($starts, $ends, 0, $m) }
+            $cursor = $ns
+            $sum = 0.0
+            $n.SelfIntervals = @(
+                for ($k = 0; $k -lt $m; $k++) {
+                    if ($starts[$k] -gt $cursor) { , @($cursor, $starts[$k]); $sum += ($starts[$k] - $cursor) }
+                    if ($ends[$k] -gt $cursor) { $cursor = $ends[$k] }
+                }
+                if ($ne -gt $cursor) { , @($cursor, $ne); $sum += ($ne - $cursor) }
+            )
+            $n.SelfMs = $sum * 1000.0
         }
-        $ns = [double]$n.Start; $ne = [double]$n.End
-        $starts = [double[]]::new($kc); $ends = [double[]]::new($kc); $m = 0
-        $inOrder = $true
-        foreach ($c in $kids) {
-            $cs = $c.Start; $ce = $c.End
-            if ($null -ne $cs -and $null -ne $ce -and $ce -lt $cs) {
-                # 子の開始・終了が逆転している場合、親と重なる範囲を確定できないため未集計とする。
-                $n.SelfIncomplete = $true
-                break
-            }
-            if (($null -ne $cs -and $cs -ge $ne) -or ($null -ne $ce -and $ce -le $ns)) { continue }
-            if ($null -eq $cs -or $null -eq $ce) {
-                # 不明な区間をトレース末尾で補うと、親の自己時間を実測値のように誤表示する。
-                $n.SelfIncomplete = $true
-                break
-            }
-            $s = [double]$cs; if ($s -lt $ns) { $s = $ns }
-            $e = [double]$ce; if ($e -gt $ne) { $e = $ne }
-            if ($e -gt $s) {
-                if ($m -gt 0 -and $s -lt $starts[$m - 1]) { $inOrder = $false }
-                $starts[$m] = $s; $ends[$m] = $e; $m++
-            }
-        }
-        if ($n.SelfIncomplete) { continue }
-        if (-not $inOrder) { [Array]::Sort($starts, $ends, 0, $m) }
-        $cursor = $ns
-        $sum = 0.0
-        $n.SelfIntervals = @(
-            for ($k = 0; $k -lt $m; $k++) {
-                if ($starts[$k] -gt $cursor) { , @($cursor, $starts[$k]); $sum += ($starts[$k] - $cursor) }
-                if ($ends[$k] -gt $cursor) { $cursor = $ends[$k] }
-            }
-            if ($ne -gt $cursor) { , @($cursor, $ne); $sum += ($ne - $cursor) }
-        )
-        $n.SelfMs = $sum * 1000.0
     }
 
     # 同じ分類の入れ子は 1 回の操作とみなす (例: ラッパー DataSource.getConnection の内側の HikariDataSource.getConnection、
@@ -397,9 +416,12 @@ function Invoke-XRayTraceAnalysis {
     # outer[i]: ノード i が内側にあるときの一番外側のノード ($null なら外側)。sigs[i]: DB クエリの SQL / 操作
     $outer = [object[]]::new($count)
     $sigs = Get-XRayQuerySignatures $nodes $attrs
+    # 性能: 子サブセグメントのループ内で毎回 Test-XRayCallSegment 関数を呼ばないよう、Segment ノードだけ先に配列へ記録する
+    $isCallSeg = [bool[]]::new($count)
     for ($i = 0; $i -lt $count; $i++) {
         $n = $nodes[$i]
         if ($n.Kind -eq 'Segment') {
+            $isCallSeg[$i] = Test-XRayCallSegment $n
             # X-Ray が下流に補った推論セグメントは呼び出し元と同じ操作を表す。
             # 呼び出し元自体が入れ子の内側なら、その一番外側を指す (注記の No. が内側のノードを指さないように。件数は従来どおり)
             $inferred = $n.Doc['inferred']
@@ -418,7 +440,10 @@ function Invoke-XRayTraceAnalysis {
             continue
         }
         $p = $n.Parent
-        while ($null -ne $p -and $p.Kind -ne 'Segment') {
+        while ($null -ne $p) {
+            $isSeg = $p.Kind -eq 'Segment'
+            # 通常のサービスセグメントはサービス境界なので超えない。ただし呼び出し単独のセグメント (OTel CLIENT スパンなど) は外側の同一操作として検査する
+            if ($isSeg -and -not $isCallSeg[$p.Row - 1]) { break }
             if ($p.Category -eq $n.Category) {
                 $pi = $p.Row - 1
                 $o = $p
@@ -430,6 +455,7 @@ function Invoke-XRayTraceAnalysis {
                 $outer[$i] = $o
                 break
             }
+            if ($isSeg) { break }
             $p = $p.Parent
         }
     }
@@ -450,7 +476,7 @@ function Invoke-XRayTraceAnalysis {
         $cat = $n.Category
         $notes = @()
         if ($n.HierarchyNote) { $notes += $n.HierarchyNote }
-        if ($n.Kind -eq 'Segment' -and $null -eq $n.Parent -and -not $n.ParentId -and (Test-XRayCallSegment $n)) {
+        if ($n.Kind -eq 'Segment' -and $null -eq $n.Parent -and -not $n.ParentId -and $isCallSeg[$i]) {
             # トレースマップでは Client からの直接の呼び出しになる。どこから呼んだかの手がかりとして、記録したサービスの名前を添える
             $note = 'どのサービスの処理にも属さない呼び出し (親の記録がなく、呼び出し単独でセグメントとして記録)'
             $recorder = Get-XRayRecorderName $n
@@ -462,15 +488,15 @@ function Invoke-XRayTraceAnalysis {
             $notes += ('外側の{0} (No.{1}) に含まれる処理 (件数・所要合計は外側で 1 回として集計)' -f $byKey[$cat].Label, $outer[$i].Row)
         }
         if ($null -ne $n.Start) {
-            if ($null -eq $n.End) { $notes += '終了時刻なし (処理中): バーはトレースの終わりまで薄い色で表示' }
-            elseif ($n.End -lt $n.Start) { $notes += '時刻不整合: 終了が開始より前のため、時間を集計しません' }
+            if ($null -eq $n.End) { $notes += '終了時刻なし (処理中): バーはトレース終端まで薄いグレーで表示' }
+            elseif ($n.End -lt $n.Start) { $notes += '時刻不整合 (終了時刻が開始時刻より前): 所要時間・自己時間の集計対象外' }
         }
         if ($cat -eq 'DbConnect') {
-            $notes += 'DB への物理接続の作成と推定 (名前・属性による分類。接続成功や RDS Proxy〜DB 間の接続確立までは確認できません)'
+            $notes += 'DB への物理接続の新規作成と推定 (名前・属性による分類。接続成否や RDS Proxy〜DB 実体間の接続確立までは判別できません)'
             $events.Add($n)
         } elseif ($cat -eq 'DbBorrow') {
             if ($connectBelow[$i]) {
-                $notes += '借り受け中に初期接続が発生 (スパンからの推定)'
+                $notes += '借り受け中に初期接続が発生 (配下スパンからの推定)'
             } elseif (Test-XRaySlowBorrow $n $SlowBorrowMs) {
                 $notes += ('借り受けが {0} ms 以上 (推定: 物理接続の新規作成またはプールの空き待ち)' -f $SlowBorrowMs)
                 $n.SlowBorrow = $true
@@ -522,8 +548,12 @@ function Invoke-XRayTraceAnalysis {
 function Get-XRayCompositeCodes {
     # タイムライン各列で「最も長く自己時間を占めた分類」のコードを返す (0 = 何も記録されていない)
     param($Model, [int]$Buckets)
-    $codes = [int[]]::new($Buckets)
     $total = [double]$Model.TotalMs
+    if ($script:XlsxSerializerReady) {
+        $nativeCodes = [XRayTool.TimelineBuilder]::BuildCompositeCodes($Model.Nodes, $total, $Model.TraceStart, $Buckets)
+        if ($null -ne $nativeCodes) { return , $nativeCodes }
+    }
+    $codes = [int[]]::new($Buckets)
     if ($total -le 0 -or $null -eq $Model.TraceStart) { return , $codes }
     $cov = [double[,]]::new($Buckets, 10)
     $t0 = [double]$Model.TraceStart

@@ -100,6 +100,10 @@ function Get-XRayTimelineRows {
     # 各ノードのタイムラインの行 (左表 8 列 + バー + 右表 6 列) の配列
     # 性能: ノードごとに関数を呼ばず (Windows PowerShell 5.1 は 1 回 数十 µs)、ConvertTo-CellText / Get-XRayBucketRange と同じ処理をここで行う
     param($Nodes, $Model, [int]$Buckets)
+    if ($script:XlsxSerializerReady -and $Nodes -is [System.Collections.IList]) {
+        $nativeRows = [XRayTool.TimelineBuilder]::BuildTimelineRows($Nodes, [double]$Model.TotalMs, $Model.TraceStart, $Buckets, $script:XRayCategoryLabelByKey, $script:XRayCategoryCodeByKey, $script:XRayInProgressCode)
+        if ($null -ne $nativeRows) { return , $nativeRows }
+    }
     $total = [double]$Model.TotalMs
     $t0 = $Model.TraceStart
     $hasStart = $null -ne $t0
@@ -279,8 +283,8 @@ function Write-XRayTraceMapSection {
     # 縮小して印刷・PDF にすると、Excel は行の高さだけを丸める (図形はそのままの比で縮む)。縦に長い図でも下の表に重ならないよう、高さの 2.5 % の余裕を取る
     $mapRows = [int][math]::Ceiling([math]::Max($panelH * 1.025 + 6.0, $layout.Height * 1.025 + 2.0) / $rowPx)
     $height = $mapRows * $rowPx
-    $note = 'このトレースの Raw data から、X-Ray コンソールのトレースマップを再現した図です。図の数字は概数 (10 ms 以上は整数ミリ秒、1 秒以上は秒) なので、正確な値はタイムラインで確認してください。' +
-        'DB のプール借り受け・接続は矢印にせず、サービスの「自身の処理」(うち DB 接続) の時間に含めます。'
+    $note = 'このトレースの Raw data から、X-Ray コンソールのトレースマップを再現した呼び出し図です。図の数字は概数 (10 ms 以上は整数ミリ秒、1 秒以上は秒) のため、正確な値はタイムラインで確認してください。' +
+        'DB のプール借り受け・初期接続は矢印にせず、サービスの「自身の処理 (うち DB 接続)」の時間に含めています。'
     Write-XRaySectionTitle -Ws $Ws -Row $Row -Text 'トレースマップ' -Note $note -LastCol $LastCol -Theme $T
     if ($null -ne $timeSpec) {
         $timeGroup = Add-XlsxShapeGroup -Sheet $Ws -Col 1 -Row $first -OffsetX 6 -OffsetY 4 -Width $timeSpec.Width -Height $timeSpec.Height -Name 'Trace map time' -Description 'どこで時間がかかったか (場所ごとの自己時間)'
@@ -379,13 +383,17 @@ function Write-TraceSheet {
     $keyWidths = [System.Collections.Generic.Dictionary[string, double]]::new([StringComparer]::Ordinal)
     if (-not $NoDetails) {
         $detailByNode = Expand-XRayDetailRows $nodes
-        foreach ($kvs in $detailByNode) {
-            foreach ($kv in $kvs) {
-                $ks = $kv[0]
-                if ($null -ne $keyWidths[$ks]) { continue }
-                $w = Get-XRayTextWidth $ks
-                $keyWidths[$ks] = $w
-                if ($w -gt $keyMax) { $keyMax = $w }
+        if ($script:XlsxSerializerReady) {
+            $keyMax = [XRayTool.DetailFlattener]::MeasureKeyWidths($detailByNode, $keyWidths)
+        } else {
+            foreach ($kvs in $detailByNode) {
+                foreach ($kv in $kvs) {
+                    $ks = $kv[0]
+                    if ($null -ne $keyWidths[$ks]) { continue }
+                    $w = Get-XRayTextWidth $ks
+                    $keyWidths[$ks] = $w
+                    if ($w -gt $keyMax) { $keyMax = $w }
+                }
             }
         }
     }
@@ -456,7 +464,7 @@ function Write-TraceSheet {
         $rootStatusOffset = $summary.Count
         $summary.Add(@($null, '入口セグメントのステータス', $rootNode.Status))
     }
-    if ($an.SelfMissing -gt 0) { $summary.Add(@($null, '自己時間の集計範囲', ('開始・終了の時刻がそろわない {0} ノードを除く' -f $an.SelfMissing))) }
+    if ($an.SelfMissing -gt 0) { $summary.Add(@($null, '自己時間の集計範囲', ('開始・終了時刻がそろわない {0} ノードを集計から除外 (処理中または時刻不整合)' -f $an.SelfMissing))) }
     $summary.Add(@($null, 'セグメント / サブセグメント', "$segCount / $subCount"))
     $summary.Add(@($null, 'Fault / Error / Throttle / 処理中 (ノード数)', "$faults / $errors / $throttles / $pendings"))
     if ($null -ne $rootNode) {
@@ -584,8 +592,8 @@ function Write-TraceSheet {
     if ($evRows.Count -eq 0) {
         $none = [System.Collections.Generic.List[object]]::new()
         $none.Add(@($null, '記録なし'))
-        $none.Add(@($null, 'このトレースには DB プール借り受け (getConnection など) や物理接続 (connect など) のサブセグメントがありません。'))
-        $none.Add(@($null, 'X-Ray SDK for Java の SQL 計装はクエリだけを記録します。借り受け・初期接続の表示にはアプリ側の計装が必要です (README「DB 接続の表示」)。'))
+        $none.Add(@($null, 'このトレースには DB プール借り受け (getConnection など) や物理接続 (connect など) のサブセグメントが記録されていません。'))
+        $none.Add(@($null, '※ 標準の SQL 計装 (X-Ray SDK for Java の TracingDataSource など) はクエリのみを記録します。借り受け・初期接続を計測するにはデータソースや接続プールへの追加計装が必要です (詳細は README「DB 接続の表示」を参照)。'))
         [void](Write-XlsxRows -Sheet $Ws -Row $row -Col 1 -Rows $none -AsText)
         Set-XlsxStyle -Sheet $Ws -R1 $row -C1 2 -Bold $true
         Set-XlsxStyle -Sheet $Ws -R1 ($row + 1) -C1 2 -R2 ($row + 2) -C2 2 -FontColor $T.Sub
@@ -622,7 +630,7 @@ function Write-TraceSheet {
 
     # ---- エラー / 例外
     $errorSection = $row
-    Write-XRaySectionTitle -Ws $Ws -Row $row -Text 'エラー / 例外' -Note 'Fault・Error・Throttle のノードと、例外 (cause) が記録されたノードです。No はタイムラインの No と同じです。' -LastCol $lastCol -Theme $T
+    Write-XRaySectionTitle -Ws $Ws -Row $row -Text 'エラー / 例外' -Note 'Fault・Error・Throttle のノード、および例外 (cause) が記録されたノードの一覧です (ステータスが OK でも例外記録があれば表示します)。No はタイムラインと対応しています。' -LastCol $lastCol -Theme $T
     $row++
     $eh = [System.Collections.Generic.List[object]]::new()
     $eh.Add(@('No', '名前', '分類', '状態', '例外の種類 : メッセージ  (次行はスタック上位 32 フレーム。残りは詳細属性の cause を参照)'))
@@ -651,7 +659,7 @@ function Write-TraceSheet {
     }
     $eFirst = $row
     if ($errRows.Count -eq 0) {
-        $errRows.Add(@($null, 'エラー・例外はありません'))
+        $errRows.Add(@($null, '記録されたエラー・例外はありません'))
         [void](Write-XlsxRows -Sheet $Ws -Row $row -Col 1 -Rows $errRows -AsText)
         Set-XlsxStyle -Sheet $Ws -R1 $row -C1 2 -FontColor $T.Sub
     } else {
@@ -669,76 +677,109 @@ function Write-TraceSheet {
     # ---- 詳細属性
     $detailSection = $row
     if ($NoDetails) {
-        Write-XRaySectionTitle -Ws $Ws -Row $row -Text '詳細属性 (省略)' -Note '完全な属性は元の Raw data で確認してください。' -LastCol $lastCol -Theme $T
+        Write-XRaySectionTitle -Ws $Ws -Row $row -Text '詳細属性 (省略)' -Note '-NoDetails 指定により展開を省略しています。属性の確認には元の Raw data を参照するか、-NoDetails を外して再変換してください。' -LastCol $lastCol -Theme $T
     } else {
-        Write-XRaySectionTitle -Ws $Ws -Row $row -Text '詳細属性' -Note 'http / aws / sql / annotations / metadata などの全属性を「キー.パス」の形で展開しています。No はタイムラインの No と同じです。' -LastCol $lastCol -Theme $T
+        Write-XRaySectionTitle -Ws $Ws -Row $row -Text '詳細属性' -Note 'http / aws / sql / annotations / metadata / cause などの全属性を「キー.パス」形式で展開しています。No はタイムラインと対応しています。' -LastCol $lastCol -Theme $T
         $row++
         $dh = [System.Collections.Generic.List[object]]::new()
         $dh.Add(@('No', '名前', '分類', 'キー', $null, $null, $null, $null, '値'))
         [void](Write-XlsxRows -Sheet $Ws -Row $row -Col 1 -Rows $dh -AsText -HeaderRows 1)
         Set-XRayHeaderRow -Ws $Ws -Row $row -C1 1 -C2 $lastCol -Theme $T
         $row++
-        # 行はループの出力として集める (PowerShell 7 では List への Add が 1 回 十数 µs かかる)。detailCount は集めた行の数
-        $detailCount = 0
-        $groupRows = [System.Collections.Generic.List[int]]::new()
-        # D〜H に 1 行で入らないキーの行 (detailRows の位置) と折り返した行数。値 (I 列から右へ表示) の手前でキーが切れないよう、D〜H を結合して折り返す
-        $wrapRows = [System.Collections.Generic.List[int]]::new()
-        $wrapLines = [System.Collections.Generic.List[int]]::new()
         $needWrapCheck = $keyMax -gt $keyAvail
-        $detailRows = @(for ($ni = 0; $ni -lt $nodes.Count; $ni++) {
-                $n = $nodes[$ni]
-                $firstOfNode = $true
-                foreach ($kv in $detailByNode[$ni]) {
-                    $key = [string]$kv[0]; $val = [string]$kv[1]
-                    if ($key.Length -gt 32000 -or $key -match $rx) { $key = ConvertTo-CellText $key -SingleLine }
-                    if ($val.Length -gt 32000 -or $val -match $rx) { $val = ConvertTo-CellText $val -SingleLine }
-                    if ($needWrapCheck) {
-                        $kw = $keyWidths[$key]
-                        if ($null -eq $kw) { $kw = Get-XRayTextWidth $key }
-                        if ($kw -gt $keyAvail) {
-                            $wrapRows.Add($detailCount)
-                            $wrapLines.Add([int][math]::Min($script:XRayDetailKeyMaxLines, [math]::Ceiling($kw / $keyAvail)))
-                        }
-                    }
-                    if ($firstOfNode) {
-                        $nm = [string]$n.Name
-                        if ($nm.Length -gt 32000 -or $nm -match $rx) { $nm = ConvertTo-CellText $nm -SingleLine }
-                        $groupRows.Add($detailCount)
-                        , @($n.Row, $nm, $byKey[$n.Category].Label, $key, $null, $null, $null, $null, $val)
-                        $firstOfNode = $false
-                    } else {
-                        , @($null, $null, $null, $key, $null, $null, $null, $null, $val)
-                    }
-                    $detailCount++
+        $builtDetail = $null
+        if ($script:XlsxSerializerReady) {
+            $builtDetail = [XRayTool.DetailFlattener]::BuildDetailSection($nodes, $detailByNode, $script:XRayCategoryLabelByKey, $row, $keyAvail, $script:XRayDetailKeyMaxLines, $needWrapCheck, $keyWidths)
+        }
+        if ($null -ne $builtDetail) {
+            if ($null -ne $builtDetail.Block) {
+                $dFirst = $row
+                $dLast = $dFirst + $builtDetail.Block.RowCount - 1
+                Set-XlsxStyle -Sheet $Ws -R1 $dFirst -C1 1 -R2 $dLast -C2 1 -NumFmt 'General'
+                Set-XlsxStyle -Sheet $Ws -R1 $dFirst -C1 2 -R2 $dLast -C2 9 -NumFmt '@'
+                $Ws.RowBlocks.Add($builtDetail.Block)
+                if ($dLast -gt $Ws.MaxRow) { $Ws.MaxRow = $dLast }
+                if (9 -gt $Ws.MaxCol) { $Ws.MaxCol = 9 }
+                Set-XlsxStyle -Sheet $Ws -R1 $dFirst -C1 2 -R2 $dLast -C2 2 -Bold $true
+                Set-XlsxStyle -Sheet $Ws -R1 $dFirst -C1 4 -R2 $dLast -C2 4 -FontColor $T.Sub
+                Set-XlsxStyle -Sheet $Ws -R1 $dFirst -C1 3 -R2 $dLast -C2 3 -HAlign 'center'
+                Set-XlsxStyle -Sheet $Ws -R1 $dFirst -C1 1 -R2 $dLast -C2 1 -HAlign 'center'
+                $catAreas.Add([int[]]@($dFirst, 3, $dLast, 3))
+                if ($builtDetail.SepRows.Count -gt 0) {
+                    Set-XlsxBorder -Sheet $Ws -Rows $builtDetail.SepRows -C1 1 -C2 $lastCol -EdgeMask 4 -Style 'hair' -Color $T.Hair
                 }
-            })
-        if ($detailRows.Count -gt 0) {
-            $dFirst = $row
-            [void](Write-XlsxRows -Sheet $Ws -Row $dFirst -Col 1 -Rows $detailRows -AsText)
-            $dLast = $dFirst + $detailRows.Count - 1
-            Set-XlsxStyle -Sheet $Ws -R1 $dFirst -C1 2 -R2 $dLast -C2 2 -Bold $true
-            Set-XlsxStyle -Sheet $Ws -R1 $dFirst -C1 4 -R2 $dLast -C2 4 -FontColor $T.Sub
-            Set-XlsxStyle -Sheet $Ws -R1 $dFirst -C1 3 -R2 $dLast -C2 3 -HAlign 'center'
-            Set-XlsxStyle -Sheet $Ws -R1 $dFirst -C1 1 -R2 $dLast -C2 1 -HAlign 'center'
-            $catAreas.Add([int[]]@($dFirst, 3, $dLast, 3))
-            # ノード間の区切り線 (OpenXML 直接生成では件数上限なく高速に適用できる)
-            $sepRows = [System.Collections.Generic.List[int]]::new()
-            foreach ($g in $groupRows) { if ($g -gt 0) { $sepRows.Add($dFirst + $g) } }
-            if ($sepRows.Count -gt 0) {
-                Set-XlsxBorder -Sheet $Ws -Rows $sepRows.ToArray() -C1 1 -C2 $lastCol -EdgeMask 4 -Style 'hair' -Color $T.Hair
+                if ($builtDetail.WrapAbsRows.Count -gt 0) {
+                    for ($wi = 0; $wi -lt $builtDetail.WrapAbsRows.Count; $wi++) {
+                        $wr = $builtDetail.WrapAbsRows[$wi]
+                        Add-XlsxMergeCell -Sheet $Ws -R1 $wr -C1 $script:ColStatus -C2 $script:ColSelf
+                        Set-XlsxRowHeight -Sheet $Ws -Row $wr -Height ([math]::Max(15.0, $builtDetail.WrapLines[$wi] * $script:XRayWrapLinePt))
+                    }
+                    Set-XlsxStyle -Sheet $Ws -Rows $builtDetail.WrapAbsRows -C1 1 -C2 $script:ColTimeline -VAlign 'top'
+                    Set-XlsxStyle -Sheet $Ws -Rows $builtDetail.WrapAbsRows -C1 $script:ColStatus -C2 $script:ColStatus -WrapText $true
+                }
             }
-            # 長いキー: D〜H を結合して折り返し、行の高さを折り返した行数に合わせる (結合したセルは Excel が高さを自動で合わせない)。
-            # 行数は XRayDetailKeyMaxLines までにし、それを超える分はセルの中に残す (セルの値は常に全文)
-            if ($wrapRows.Count -gt 0) {
-                $wrapAbs = [int[]]::new($wrapRows.Count)
-                for ($wi = 0; $wi -lt $wrapRows.Count; $wi++) {
-                    $wr = $dFirst + $wrapRows[$wi]
-                    $wrapAbs[$wi] = $wr
-                    Add-XlsxMergeCell -Sheet $Ws -R1 $wr -C1 $script:ColStatus -C2 $script:ColSelf
-                    Set-XlsxRowHeight -Sheet $Ws -Row $wr -Height ([math]::Max(15.0, $wrapLines[$wi] * $script:XRayWrapLinePt))
+        } else {
+            # 行はループの出力として集める (PowerShell 7 では List への Add が 1 回 十数 µs かかる)。detailCount は集めた行の数
+            $detailCount = 0
+            $groupRows = [System.Collections.Generic.List[int]]::new()
+            # D〜H に 1 行で入らないキーの行 (detailRows の位置) と折り返した行数。値 (I 列から右へ表示) の手前でキーが切れないよう、D〜H を結合して折り返す
+            $wrapRows = [System.Collections.Generic.List[int]]::new()
+            $wrapLines = [System.Collections.Generic.List[int]]::new()
+            $detailRows = @(for ($ni = 0; $ni -lt $nodes.Count; $ni++) {
+                    $n = $nodes[$ni]
+                    $firstOfNode = $true
+                    foreach ($kv in $detailByNode[$ni]) {
+                        $key = [string]$kv[0]; $val = [string]$kv[1]
+                        if ($key.Length -gt 32000 -or $key -match $rx) { $key = ConvertTo-CellText $key -SingleLine }
+                        if ($val.Length -gt 32000 -or $val -match $rx) { $val = ConvertTo-CellText $val -SingleLine }
+                        if ($needWrapCheck) {
+                            $kw = $keyWidths[$key]
+                            if ($null -eq $kw) { $kw = Get-XRayTextWidth $key }
+                            if ($kw -gt $keyAvail) {
+                                $wrapRows.Add($detailCount)
+                                $wrapLines.Add([int][math]::Min($script:XRayDetailKeyMaxLines, [math]::Ceiling($kw / $keyAvail)))
+                            }
+                        }
+                        if ($firstOfNode) {
+                            $nm = [string]$n.Name
+                            if ($nm.Length -gt 32000 -or $nm -match $rx) { $nm = ConvertTo-CellText $nm -SingleLine }
+                            $groupRows.Add($detailCount)
+                            , @($n.Row, $nm, $byKey[$n.Category].Label, $key, $null, $null, $null, $null, $val)
+                            $firstOfNode = $false
+                        } else {
+                            , @($null, $null, $null, $key, $null, $null, $null, $null, $val)
+                        }
+                        $detailCount++
+                    }
+                })
+            if ($detailRows.Count -gt 0) {
+                $dFirst = $row
+                [void](Write-XlsxRows -Sheet $Ws -Row $dFirst -Col 1 -Rows $detailRows -AsText)
+                $dLast = $dFirst + $detailRows.Count - 1
+                Set-XlsxStyle -Sheet $Ws -R1 $dFirst -C1 2 -R2 $dLast -C2 2 -Bold $true
+                Set-XlsxStyle -Sheet $Ws -R1 $dFirst -C1 4 -R2 $dLast -C2 4 -FontColor $T.Sub
+                Set-XlsxStyle -Sheet $Ws -R1 $dFirst -C1 3 -R2 $dLast -C2 3 -HAlign 'center'
+                Set-XlsxStyle -Sheet $Ws -R1 $dFirst -C1 1 -R2 $dLast -C2 1 -HAlign 'center'
+                $catAreas.Add([int[]]@($dFirst, 3, $dLast, 3))
+                # ノード間の区切り線 (OpenXML 直接生成では件数上限なく高速に適用できる)
+                $sepRows = [System.Collections.Generic.List[int]]::new()
+                foreach ($g in $groupRows) { if ($g -gt 0) { $sepRows.Add($dFirst + $g) } }
+                if ($sepRows.Count -gt 0) {
+                    Set-XlsxBorder -Sheet $Ws -Rows $sepRows.ToArray() -C1 1 -C2 $lastCol -EdgeMask 4 -Style 'hair' -Color $T.Hair
                 }
-                Set-XlsxStyle -Sheet $Ws -Rows $wrapAbs -C1 1 -C2 $script:ColTimeline -VAlign 'top'
-                Set-XlsxStyle -Sheet $Ws -Rows $wrapAbs -C1 $script:ColStatus -C2 $script:ColStatus -WrapText $true
+                # 長いキー: D〜H を結合して折り返し、行の高さを折り返した行数に合わせる (結合したセルは Excel が高さを自動で合わせない)。
+                # 行数は XRayDetailKeyMaxLines までにし、それを超える分はセルの中に残す (セルの値は常に全文)
+                if ($wrapRows.Count -gt 0) {
+                    $wrapAbs = [int[]]::new($wrapRows.Count)
+                    for ($wi = 0; $wi -lt $wrapRows.Count; $wi++) {
+                        $wr = $dFirst + $wrapRows[$wi]
+                        $wrapAbs[$wi] = $wr
+                        Add-XlsxMergeCell -Sheet $Ws -R1 $wr -C1 $script:ColStatus -C2 $script:ColSelf
+                        Set-XlsxRowHeight -Sheet $Ws -Row $wr -Height ([math]::Max(15.0, $wrapLines[$wi] * $script:XRayWrapLinePt))
+                    }
+                    Set-XlsxStyle -Sheet $Ws -Rows $wrapAbs -C1 1 -C2 $script:ColTimeline -VAlign 'top'
+                    Set-XlsxStyle -Sheet $Ws -Rows $wrapAbs -C1 $script:ColStatus -C2 $script:ColStatus -WrapText $true
+                }
             }
         }
     }
@@ -794,7 +835,7 @@ function Write-IndexSheet {
     Set-XlsxCell -Sheet $Ws -Row 2 -Col 1 -Value ('{0} トレース' -f $IndexRows.Count) -AsText
     Set-XlsxStyle -Sheet $Ws -R1 2 -C1 1 -FontSize 18 -Bold $true
     Set-XlsxRowHeight -Sheet $Ws -Row 2 -Height 30
-    Set-XlsxCell -Sheet $Ws -Row 3 -Col 1 -Value ('作成 {0:yyyy-MM-dd HH:mm}   ·   シート名をクリックすると各トレースへ移動します   ·   所要[ms] は経過時間、分類ごとの [ms] は自己時間の合計です。空欄は、その分類の処理はあるものの自己時間を算出できなかったことを示します。DB初期接続[件] は物理接続の新規作成と判定された件数です。' -f (Get-Date)) -AsText
+    Set-XlsxCell -Sheet $Ws -Row 3 -Col 1 -Value ('作成 {0:yyyy-MM-dd HH:mm}   ·   シート名をクリックすると各トレース詳細へ移動します (トレースIDはコンソールを開きます)   ·   所要[ms] は経過時間、分類ごとの [ms] は自己時間の合計です。空欄は、その分類の処理はあるものの自己時間を算出できなかったことを示します。DB初期接続[件] は物理接続の新規作成と判定された件数です。' -f (Get-Date)) -AsText
     Set-XlsxStyle -Sheet $Ws -R1 3 -C1 1 -FontColor $T.Sub
 
     # 列: トレースの情報 → 分類ごとの自己時間 (分類の定義 XRayCategoryDefs の順。見出しは IndexTitle) → DB 初期接続の件数 → ノード数 → URL・ファイル

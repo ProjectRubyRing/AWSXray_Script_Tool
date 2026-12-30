@@ -628,7 +628,7 @@ function Get-XRayAttributeIndexes {
                 $ks = [string]$k
                 if ($ks -notmatch $rx) { continue }
                 $v = $src[$k]
-                if ($null -eq $v -or $v -is $IDict) { continue }
+                if ($null -eq $v -or $v -is $IDict -or ($v -is [string] -and [string]::IsNullOrWhiteSpace($v))) { continue }
                 if ($idx -eq $empty) { $idx = @{} }
                 $nk = $ks.ToLowerInvariant().Replace('_', '.')
                 if ($null -eq $idx[$nk]) { $idx[$nk] = $v }
@@ -786,13 +786,12 @@ function Get-XRayQuerySignatures {
         if ($n.Category -ne 'DbQuery') { continue }
         $sql = ''
         $sqlDoc = $n.Doc['sql']
-        if ($sqlDoc -is $IDict) { $sql = [string]$sqlDoc['sanitized_query'] }
+        if ($sqlDoc -is $IDict) { $sql = ([string]$sqlDoc['sanitized_query']).Trim() }
         if (-not $sql) {
             $attr = $Indexes[$i]
-            $sql = [string]$attr['db.query.text']
-            if (-not $sql) { $sql = [string]$attr['db.statement'] }
+            $sql = ([string]$attr['db.query.text']).Trim()
+            if (-not $sql) { $sql = ([string]$attr['db.statement']).Trim() }
         }
-        $sql = $sql.Trim()
         if ($sql) { $sigs[$i] = 'sql:' + $sql; continue }
         $aws = $n.Doc['aws']
         if ($aws -is $IDict) {
@@ -977,13 +976,17 @@ function Invoke-XRayTraceAnalysis {
             if ($recorder) { $note += '。記録したサービス: ' + $recorder }
             $notes += $note
         }
-        if ($n.SelfIncomplete) { $notes += '子の開始・終了の時刻がそろわないため、自己時間を計算できません' }
+        if ($n.SelfIncomplete) { $notes += '子ノードの時刻に欠落または矛盾があるため、自己時間を計算できません' }
         if ($null -ne $outer[$i] -and ($cat -eq 'DbQuery' -or $cat -eq 'DbBorrow' -or $cat -eq 'DbConnect')) {
             $notes += ('外側の{0} (No.{1}) に含まれる処理 (件数・所要合計は外側で 1 回として集計)' -f $byKey[$cat].Label, $outer[$i].Row)
         }
-        if ($null -ne $n.Start) {
-            if ($null -eq $n.End) { $notes += '終了時刻なし (処理中): バーはトレース終端まで薄いグレーで表示' }
-            elseif ($n.End -lt $n.Start) { $notes += '時刻不整合 (終了時刻が開始時刻より前): 所要時間・自己時間の集計対象外' }
+        if ($null -eq $n.Start) {
+            $notes += '開始時刻を確認できないため、所要時間と自己時間を計算できません'
+        } elseif ($null -eq $n.End) {
+            if ($n.InProgress) { $notes += '処理中のため終了時刻は未確定です。薄いグレーの区間は集計に含めません' }
+            else { $notes += '終了時刻を確認できません。薄いグレーの区間は集計に含めません' }
+        } elseif ($n.End -lt $n.Start) {
+            $notes += '終了時刻が開始時刻より前のため、所要時間と自己時間を計算できません'
         }
         if ($cat -eq 'DbConnect') {
             $notes += 'DB への物理接続の新規作成と推定 (名前・属性による分類。接続成否や RDS Proxy〜DB 実体間の接続確立までは判別できません)'
@@ -1005,7 +1008,7 @@ function Invoke-XRayTraceAnalysis {
         # Count/SelfMs: 全ノード (処理時間の内訳用)。Events/DurationMs/MaxMs: 同じ分類の入れ子を除いた外側のノードだけ (操作の回数と所要)
         $stats[$d.Key] = [pscustomobject]@{ Key = $d.Key; Count = 0; Events = 0; TimedEvents = 0; SelfCount = 0; SelfMs = 0.0; DurationMs = 0.0; MaxMs = $null }
     }
-    $slow = 0; $selfMissing = 0
+    $slow = 0; $selfMissing = 0; $missingChildTimes = 0
     $queries = [System.Collections.Generic.List[object]]::new()   # DB クエリ (同じ分類の入れ子は外側だけ)
     for ($i = 0; $i -lt $count; $i++) {
         $n = $nodes[$i]
@@ -1014,7 +1017,10 @@ function Invoke-XRayTraceAnalysis {
         if ($null -ne $n.SelfMs) {
             $st.SelfCount++
             $st.SelfMs += $n.SelfMs
-        } else { $selfMissing++ }
+        } else {
+            $selfMissing++
+            if ($n.SelfIncomplete) { $missingChildTimes++ }
+        }
         if ($null -ne $outer[$i]) { continue }
         if ($n.SlowBorrow) { $slow++ }
         if ($n.Category -eq 'DbQuery') { $queries.Add($n) }
@@ -1031,6 +1037,7 @@ function Invoke-XRayTraceAnalysis {
             Stats        = $stats
             SelfTotalMs  = $selfTotal
             SelfMissing  = $selfMissing
+            MissingChildTimes = $missingChildTimes
             DbEvents     = $events
             DbQueries    = $queries
             SlowBorrows  = $slow
@@ -2844,7 +2851,7 @@ function New-XRayNode {
         if ($null -ne $rawStatus -and $rawStatus -isnot [bool]) {
             if ($rawStatus -is [string]) {
                 $rs = $rawStatus.Trim()
-                if ($rs -match '^[1-5]\d{2}\z') { $httpStatus = [int]$rs }
+                if ($rs -match '^[1-5][0-9]{2}\z') { $httpStatus = [int]$rs }
             } elseif (($rawStatus -is [int]) -or ($rawStatus -is [long])) {
                 if ($rawStatus -ge 100 -and $rawStatus -le 599) { $httpStatus = [int]$rawStatus }
             } elseif (($rawStatus -is [decimal]) -or ($rawStatus -is [double]) -or ($rawStatus -is [single])) {
@@ -3280,7 +3287,7 @@ function Get-NodeErrorRows {
     # Recorded: 例外の内容が記録されているか。$false の行は Type が状態、Message が HTTP ステータス (無ければ空) になる
     # CauseId: 参照先の例外 ID だけが記録されていて、その内容が同じトレースに無いときの ID (それ以外は空)
     # ExceptionIndex: Get-XRayExceptionIndex の結果。cause が例外 ID の文字列なら、その例外の内容を出す。
-    param($Node, $ExceptionIndex)
+    param($Node, $ExceptionIndex, [switch]$NoDetails)
     $out = [System.Collections.Generic.List[object]]::new()
     $cause = $Node.Doc['cause']
     $referencedId = $null
@@ -3323,7 +3330,10 @@ function Get-NodeErrorRows {
                 $label = [string]$f['label']
                 if ($loc) { $frames.Add(('{0} ({1})' -f $label, $loc)) } else { $frames.Add($label) }
             }
-            if ($stackItems.Count -gt 32) { $frames.Add(('… 他 {0} フレーム (詳細属性の cause を参照)' -f ($stackItems.Count - 32))) }
+            if ($stackItems.Count -gt 32) {
+                $where = if ($NoDetails) { '元の Raw data' } else { '詳細属性' }
+                $frames.Add(('… 他 {0} フレーム ({1} の cause を参照)' -f ($stackItems.Count - 32), $where))
+            }
             $type = ([string]$ex['type']).Trim()
             if (-not $type) { $type = '(例外の種類記載なし)' }
             $message = [regex]::Replace([string]$ex['message'], '\s+', ' ').Trim()
@@ -3814,6 +3824,9 @@ function New-XRayTraceMapGraph {
     $isCall = [bool[]]::new($size)           # 下流への呼び出しを表すサブセグメントか (コンソールが推論ノードを作る対象)
     $outerCall = [object[]]::new($size)      # 同じセグメントの中で一番外側の下流呼び出し (自分が一番外側なら自分、呼び出しの外なら $null)
     $hasSegChild = [bool[]]::new($size)      # 下流のセグメントが記録されている呼び出し
+    # DB は解析済みの件数と同じ単位で描く。接続の借り受けや初期接続にも sql や namespace が付く場合がある。
+    $isQueryEvent = [bool[]]::new($size)
+    foreach ($query in $Model.Analysis.DbQueries) { $isQueryEvent[$query.Order] = $true }
     # フラットな一覧は親が子より先に並ぶ (前順)
     foreach ($x in $flat) {
         $o = $x.Order
@@ -3821,7 +3834,14 @@ function New-XRayTraceMapGraph {
         if ($x.Kind -eq 'Segment') {
             if ($null -ne $p -and $x.Doc['inferred'] -is [bool] -and $x.Doc['inferred']) {
                 $pOwn = $owner[$p.Order]
-                if ($null -ne $pOwn -and (Test-XRayCallSegment $pOwn)) {
+                if ($isQueryEvent[$o] -and $p.Category -eq 'DbQuery') {
+                    # 推論セグメントに別の SQL / 操作が明記された場合は親の呼び出しを置き換えない。
+                    $owner[$o] = $pOwn
+                    $isCall[$o] = $true
+                    $outerCall[$o] = $x
+                    continue
+                }
+                if ($null -ne $pOwn -and $pOwn.Kind -eq 'Segment' -and $outerCall[$pOwn.Order] -eq $pOwn) {
                     # 親の無い呼び出しセグメント (OTel CLIENT スパン等) の配下に推論セグメントが付いた場合も、同じ 1 回の呼び出しとしてまとめる
                     $owner[$o] = $pOwn
                     $outerCall[$o] = $outerCall[$p.Order]
@@ -3841,8 +3861,15 @@ function New-XRayTraceMapGraph {
             }
             continue
         }
-        $ns = [string]$x.Doc['namespace']
-        $isCall[$o] = $ns -eq 'aws' -or $ns -eq 'remote' -or $x.Category -eq 'DbQuery' -or $x.Doc['sql'] -is $IDict
+        $isCall[$o] = $isQueryEvent[$o]
+        if ($x.Category -eq 'Remote') {
+            # 親から分類を引き継いだだけのローカル処理には新しい矢印を作らない。
+            $ns = [string]$x.Doc['namespace']
+            $http = $x.Doc['http']; $aws = $x.Doc['aws']
+            $isCall[$o] = $ns -eq 'aws' -or $ns -eq 'remote' -or
+                ($http -is $IDict -and $http['request'] -is $IDict -and ($http['request']['url'] -or $http['request']['method'])) -or
+                ($aws -is $IDict -and $aws['operation'])
+        }
         if ($null -eq $p) {
             $owner[$o] = $x
             if ($isCall[$o]) { $outerCall[$o] = $x }
@@ -3853,7 +3880,7 @@ function New-XRayTraceMapGraph {
         if ($null -eq $own) { $own = $p; while ($own.Kind -ne 'Segment' -and $null -ne $own.Parent) { $own = $own.Parent } }   # 念のため (親が後にあるとき)
         $owner[$o] = $own
         if ($p.Kind -ne 'Segment' -or $null -ne $outerCall[$po]) { $outerCall[$o] = $outerCall[$po] }
-        if ($isCall[$o] -and $null -eq $outerCall[$o]) { $outerCall[$o] = $x }
+        if ($isQueryEvent[$o] -or ($isCall[$o] -and $null -eq $outerCall[$o])) { $outerCall[$o] = $x }
     }
 
     $nodes = [System.Collections.Generic.List[object]]::new()
@@ -3900,7 +3927,7 @@ function New-XRayTraceMapGraph {
         if ($x.Kind -ne 'Segment') {
             # 所属するセグメントの記録がないサブセグメント: 呼び出しなら呼び出し先、そうでなければどこかのサービスの処理の一部
             if ($isCall[$x.Order]) { $kind = 'Inferred' } else { $partial = $true }
-        } elseif (Test-XRayCallSegment $x) { $kind = 'Inferred' }
+        } elseif ($outerCall[$x.Order] -eq $x) { $kind = 'Inferred' }
         # 種類: 推論セグメントは origin が呼び出し先の種類。それ以外の呼び出しの origin は記録した側の種類なので使わない
         if ($kind -eq 'Inferred' -and (-not $type -or $doc['inferred'] -isnot [bool] -or -not $doc['inferred'])) { $type = Get-XRayMapInferredType $x }
         $isDb = $kind -eq 'Inferred' -and $x.Category -eq 'DbQuery'
@@ -3949,7 +3976,12 @@ function New-XRayTraceMapGraph {
             if (-not $isCall[$o] -or $outerCall[$o] -ne $x -or $hasSegChild[$o]) { continue }
             $src = $svcOf[$owner[$o].Order]
             if ($null -eq $src) { continue }
-            $isDb = $x.Category -eq 'DbQuery' -or $x.Doc['sql'] -is $IDict
+            $isDb = $isQueryEvent[$o]
+            if ($isDb -and $src.Kind -eq 'Inferred') {
+                # 親のない DB 呼び出しの中に別のクエリがあっても、DB 自身を呼び出し元にしない。
+                $incoming = $edgeOf[$owner[$o].Order]
+                if ($null -ne $incoming) { $src = $nodes[$incoming.From] }
+            }
             $callKey = '|'; if ($isDb) { $callKey = 'db|' }
             $callKey += [string]$x.Doc['namespace'] + '|' + $x.Name
             $target = $calleeOf[$callKey]
@@ -3983,7 +4015,7 @@ function New-XRayTraceMapGraph {
     }
     foreach ($g in $nodes) { $g.Status = Get-XRayMapWorstOf $g }
     foreach ($e in $edges) { $e.Status = Get-XRayMapWorstOf $e }
-    $graph = [pscustomobject]@{ Nodes = $nodes; Edges = $edges; TotalMs = [double]$Model.TotalMs; TraceStart = $Model.TraceStart; Parts = $null; RoleOf = $null }
+    $graph = [pscustomobject]@{ Nodes = $nodes; Edges = $edges; TotalMs = [double]$Model.TotalMs; HasDuration = $Model.HasDuration; TraceStart = $Model.TraceStart; Parts = $null; RoleOf = $null }
     Set-XRayTraceMapRoles $graph $RoleNames
 
     # 自己時間を場所に分ける: サービスの中の処理はそのサービスへ、呼び出し (とその中の処理) は呼び出し先へ。
@@ -4092,7 +4124,7 @@ function Copy-XRayTraceMapGraph {
     foreach ($x in $Graph.Nodes) { $nodes.Add($x.PSObject.Copy()) }
     $edges = [System.Collections.Generic.List[object]]::new()
     foreach ($e in $Graph.Edges) { $edges.Add($e.PSObject.Copy()) }
-    return [pscustomobject]@{ Nodes = $nodes; Edges = $edges; TotalMs = $Graph.TotalMs; TraceStart = $Graph.TraceStart; Parts = $Graph.Parts; Layers = @() }
+    return [pscustomobject]@{ Nodes = $nodes; Edges = $edges; TotalMs = $Graph.TotalMs; HasDuration = $Graph.HasDuration; TraceStart = $Graph.TraceStart; Parts = $Graph.Parts; Layers = @() }
 }
 
 function Set-XRayTraceMapLayers {
@@ -4485,8 +4517,11 @@ function New-XRayMapNodeVisual {
             # 中に書ける幅: 枠の内側の直径の 9 割 (文字の行は円の中心より上下にずれるので、楕円の左右が欠ける分を見込む)
             $innerW = 0.9 * 2.0 * ($halfW - $P.Ring)
             $head = $avgText.Replace(' ', '')
-            if ($null -eq $avg) { $head = '不明'; if ($Node.Pendings -gt 0) { $head = '処理中' } }
-            elseif ($Node.Count -gt 1) { $head = '計' + $sumText.Replace(' ', '') }
+            if ($null -eq $avg) { $head = '不明'; if ($Node.Pendings -eq $Node.Count) { $head = '処理中' } }
+            elseif ($Node.Count -gt 1) {
+                $head = '計' + $sumText.Replace(' ', '')
+                if ($Node.TimedCount -lt $Node.Count) { $head += '以上' }
+            }
             $inner.Add((New-XRayMapInnerRun $head $P.InnerSize $true 'Ink' $innerW))
             $inner.Add((New-XRayMapInnerRun ('{0} 回' -f $Node.Count) $P.CountSize $false 'Sub' $innerW))
             if ($type) { foreach ($part in (Split-XRayMapText $type $P.SubSize $P.SubMaxW)) { $lines.Add(@(New-XRayMapRun $part $P.SubSize $false 'Sub')) } }
@@ -4501,7 +4536,7 @@ function New-XRayMapNodeVisual {
         } else {
             # 所要を太字で先に書き、回数・平均・種類・異常の内訳を続ける。1 行に入らない種類は独立した行に折り返す
             $time = '所要不明'; $rest = ''
-            if ($null -ne $avg) { $time = $avgText } elseif ($Node.Pendings -gt 0) { $time = '処理中' }
+            if ($null -ne $avg) { $time = $avgText } elseif ($Node.Pendings -eq $Node.Count) { $time = '処理中' }
             if ($Node.Count -gt 1) {
                 $rest = ' · {0} 回' -f $Node.Count
                 if ($null -ne $avg) {
@@ -5542,7 +5577,8 @@ function Get-XRayTraceMapTimeLayout {
     # 図の矢印の色の説明も兼ねる (行の左に、図と同じ色・線の見本を置く)。幅は MaxWidth に収め、余った幅をバーに使う。
     # 戻り値: @{ Width; Height; Items } / $null (時間を求められないトレース)
     param($Graph, $Theme, [double]$MaxWidth = 460.0)
-    if ($Graph.TotalMs -le 0 -or $null -eq $Graph.Parts -or $Graph.Parts.Count -eq 0) { return $null }
+    # 開始時刻だけが複数あれば、帯の描画範囲 (TotalMs) が正でも所要時間は不明。
+    if (-not $Graph.HasDuration -or $Graph.TotalMs -le 0 -or $null -eq $Graph.Parts -or $Graph.Parts.Count -eq 0) { return $null }
     $T = $Theme
     $size = 7.5; $lineH = 20.0
     $items = [System.Collections.Generic.List[object]]::new()
@@ -5602,7 +5638,7 @@ function Get-XRayTraceMapTimeLayout {
     }
     $notes = @()
     if ($sum -gt $Graph.TotalMs * 1.01) { $notes += '並行して動く処理があるため、合計は全体の時間を超えます。' }
-    if ($missing -gt 0) { $notes += '開始・終了の時刻がそろわない処理 ({0} 件) は含みません。' -f $missing }
+    if ($missing -gt 0) { $notes += '自己時間を計算できない処理 {0} 件は除いています。' -f $missing }
     foreach ($note in $notes) {
         $tb = New-XRayMapTextItem 0.0 ($y + 1.0) $note 7.0 $false $T.Sub 'Time note' $MaxWidth
         $items.Add($tb); $y += $tb.Height + 1.0
@@ -6132,8 +6168,16 @@ function Write-TraceSheet {
     Set-XlsxCell -Sheet $Ws -Row 2 -Col 1 -Value ([string](ConvertTo-CellText $Model.TraceId -SingleLine)) -AsText
     Set-XlsxStyle -Sheet $Ws -R1 2 -C1 1 -FontSize 18 -Bold $true -FontColor $T.Ink
     Set-XlsxRowHeight -Sheet $Ws -Row 2 -Height 30
-    $rootText = ''
-    if ($null -ne $rootNode) { $rootText = ('{0} {1}' -f $rootNode.Method, (ConvertTo-CellText $rootNode.Resource -SingleLine)).Trim() }
+    $rootText = ''; $rootUrl = ''
+    if ($null -ne $rootNode) {
+        $rootText = ('{0} {1}' -f $rootNode.Method, (ConvertTo-CellText $rootNode.Resource -SingleLine)).Trim()
+        # Resource には SQL や AWS の操作名も入る。Index の URL 欄には実際のリクエスト URL だけを載せる。
+        $http = $rootNode.Doc['http']
+        if ($http -is [System.Collections.IDictionary] -and $http['request'] -is [System.Collections.IDictionary]) {
+            $url = $http['request']['url']
+            if ($url -is [string] -and $url.Trim()) { $rootUrl = ConvertTo-CellText $url -SingleLine }
+        }
+    }
     $subtitle = @((ConvertTo-LocalTimeText $Model.TraceStart), $durationText, $overall, $rootText) | Where-Object { $_ }
     Set-XlsxCell -Sheet $Ws -Row 3 -Col 1 -Value ([string](ConvertTo-CellText ($subtitle -join '   ·   ') -SingleLine)) -AsText
     Set-XlsxStyle -Sheet $Ws -R1 3 -C1 1 -FontColor $T.Sub
@@ -6181,7 +6225,10 @@ function Write-TraceSheet {
         $rootStatusOffset = $summary.Count
         $summary.Add(@($null, '入口セグメントのステータス', $rootNode.Status))
     }
-    if ($an.SelfMissing -gt 0) { $summary.Add(@($null, '自己時間の集計範囲', ('開始・終了時刻がそろわない {0} ノードを集計から除外 (処理中または時刻不整合)' -f $an.SelfMissing))) }
+    if ($an.SelfMissing -gt 0) {
+        $excluded = '時刻の欠落や矛盾により {0} 件を集計から除外しました (自身の時刻が原因 {1} 件、子ノードの時刻が原因 {2} 件)' -f $an.SelfMissing, ($an.SelfMissing - $an.MissingChildTimes), $an.MissingChildTimes
+        $summary.Add(@($null, '自己時間の集計範囲', $excluded))
+    }
     $summary.Add(@($null, 'セグメント / サブセグメント', "$segCount / $subCount"))
     $summary.Add(@($null, 'Fault / Error / Throttle / 処理中 (ノード数)', "$faults / $errors / $throttles / $pendings"))
     if ($null -ne $rootNode) {
@@ -6244,7 +6291,7 @@ function Write-TraceSheet {
     $row = $sLast + 2
 
     # ---- 処理時間の内訳 (自己時間)
-    Write-XRaySectionTitle -Ws $Ws -Row $row -Text '処理時間の内訳 (自己時間)' -Note '自己時間 = 所要時間から子ノードの区間を除いた時間 (並行処理があると、合計が全体の所要時間を超えることがあります)。件数 = ノード数。最大所要 = 1 回の所要時間の最大 (自己時間ではありません)。バーの長さは割合です。' -LastCol $lastCol -Theme $T
+    Write-XRaySectionTitle -Ws $Ws -Row $row -Text '処理時間の内訳 (自己時間)' -Note '自己時間は、各ノードの所要時間から子ノードが動いていた時間を除いた値です。並行処理があると合計がトレースの所要時間を超えることがあります。割合は自己時間の合計に対する比率です。件数はノード数、最大所要は 1 回の所要時間の最大値です。' -LastCol $lastCol -Theme $T
     $row++
     $bh = [System.Collections.Generic.List[object]]::new()
     $bh.Add(@($null, '内容', '分類', $null, '件数', '自己[ms]', '割合', '最大所要[ms]', '自己時間の割合'))
@@ -6326,7 +6373,7 @@ function Write-TraceSheet {
     # ---- タイムライン
     $timelineSection = $row
     $catNames = (@(Get-XRayCategoryDefs) | ForEach-Object { $_.Label }) -join '・'
-    Write-XRaySectionTitle -Ws $Ws -Row $row -Text 'セグメント タイムライン' -Note ('バーの色 = 分類 ({0})、薄いグレー = 処理中 (終了時刻なし)。サービスと DB の行の名前の色 = 呼び出し元 (フロント・バック・クライアント。トレースマップと同じ色)。' -f $catNames) -LastCol $lastCol -Theme $T
+    Write-XRaySectionTitle -Ws $Ws -Row $row -Text 'セグメント タイムライン' -Note ('バーの色は処理の分類 ({0})、薄いグレーは終了時刻が不明な区間です。サービス名と DB 名の色は、トレースマップと同じく呼び出し元を示します。' -f $catNames) -LastCol $lastCol -Theme $T
     $row++
     $tlRows = [System.Collections.Generic.List[object]]::new()
     $comp = Get-XRayCompositeCodes $Model $NB
@@ -6350,7 +6397,7 @@ function Write-TraceSheet {
     Write-XRaySectionTitle -Ws $Ws -Row $row -Text 'エラー / 例外' -Note 'Fault・Error・Throttle のノード、および例外 (cause) が記録されたノードの一覧です (ステータスが OK でも例外記録があれば表示します)。No はタイムラインと対応しています。' -LastCol $lastCol -Theme $T
     $row++
     $eh = [System.Collections.Generic.List[object]]::new()
-    $eh.Add(@('No', '名前', '分類', '状態', '例外の種類 : メッセージ  (次行はスタック上位 32 フレーム。残りは詳細属性の cause を参照)'))
+    $eh.Add(@('No', '名前', '分類', '状態', '例外の種類とメッセージ (次の行にスタックを先頭から最大 32 フレーム表示)'))
     [void](Write-XlsxRows -Sheet $Ws -Row $row -Col 1 -Rows $eh -AsText -HeaderRows 1)
     Set-XRayHeaderRow -Ws $Ws -Row $row -C1 1 -C2 $lastCol -Theme $T
     $row++
@@ -6360,7 +6407,7 @@ function Write-TraceSheet {
     foreach ($n in $nodes) {
         $nodeCause = $n.Doc['cause']
         if (($n.Status -eq 'OK' -or $n.Status -eq 'Pending') -and $nodeCause -isnot $IDict -and $nodeCause -isnot [string]) { continue }
-        foreach ($e in @(Get-NodeErrorRows $n $exIndex)) {
+        foreach ($e in @(Get-NodeErrorRows $n $exIndex -NoDetails:$NoDetails)) {
             if ($e.Recorded) {
                 $msg = $e.Type
                 if ($e.Message) { $msg = '{0} : {1}' -f $e.Type, $e.Message }
@@ -6538,7 +6585,7 @@ function Write-TraceSheet {
     return [pscustomobject]@{
         TraceId = $Model.TraceId; Start = (ConvertTo-LocalTimeText $Model.TraceStart); TotalMs = $measuredMs
         Segments = $segCount; Subsegments = $subCount; Faults = $faults; Errors = $errors; Throttles = $throttles; Pendings = $pendings
-        Status = $overall; RootUrl = $(if ($null -ne $rootNode) { ConvertTo-CellText $rootNode.Resource -SingleLine } else { '' })
+        Status = $overall; RootUrl = $rootUrl
         SelfMs = $indexSelfMs; DbConnects = $st['DbConnect'].Events
         TimelineRow = $tlHeaderRow
     }

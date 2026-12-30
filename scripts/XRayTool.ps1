@@ -90,20 +90,23 @@ function Start-XRayNativeCompile {
     Clear-XRayWarmUpJobs
     if ($null -ne $script:XRayNativeJob) { return }
     foreach ($asm in [AppDomain]::CurrentDomain.GetAssemblies()) { if ($null -ne $asm.GetType('XRayTool.XlsxSheetWriter', $false)) { return } }
+    $shell = $null
     try {
+        # 空の InitialSessionState は Windows PowerShell 5.1 でスクリプトを実行できない。
+        # WarmUp と同じ最小構成の標準セッションを使う。
+        if ($null -eq $script:XRayInitialState) {
+            $script:XRayInitialState = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()
+        }
+        $shell = [powershell]::Create($script:XRayInitialState)
         if ($PSVersionTable.PSEdition -eq 'Desktop') {
-            # Windows PowerShell 5.1: 空の InitialSessionState (数 ms で起動) から CSharpCodeProvider を直接呼び、
-            # CreateDefault() のスナップイン読込 (約 0.4 秒のメインスレッド停止) を避ける
-            $emptyState = [Management.Automation.Runspaces.InitialSessionState]::Create()
-            $shell = [powershell]::Create($emptyState)
             [void]$shell.AddScript(@'
 param([string]$Source)
-$cp = New-Object System.CodeDom.Compiler.CompilerParameters -ArgumentList @(,[string[]]@('System.dll', 'System.Core.dll'))
+$cp = [System.CodeDom.Compiler.CompilerParameters]::new([string[]]@('System.dll', 'System.Core.dll'))
 $cp.GenerateInMemory = $true
 $cp.GenerateExecutable = $false
 $cp.TreatWarningsAsErrors = $false
 $cp.CompilerOptions = '/optimize+'
-$prov = New-Object Microsoft.CSharp.CSharpCodeProvider
+$prov = [Microsoft.CSharp.CSharpCodeProvider]::new()
 try {
     $res = $prov.CompileAssemblyFromSource($cp, $Source)
     if ($res.Errors.HasErrors) { throw $res.Errors[0].ErrorText }
@@ -117,13 +120,12 @@ try {
         }
         # PowerShell 7 では JSON の読み取り部も同時にコンパイルする (CreateDefault2 を WarmUp と共有して起動負荷を抑える)
         $source = $script:XRayJsonReaderSource + "`n" + $script:XlsxSerializerSource
-        if ($null -eq $script:XRayInitialState) {
-            $script:XRayInitialState = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()
-        }
-        $shell = [powershell]::Create($script:XRayInitialState)
         [void]$shell.AddScript('param($Source) Add-Type -TypeDefinition $Source -ErrorAction Stop').AddArgument($source)
         $script:XRayNativeJob = [pscustomobject]@{ Shell = $shell; Handle = $shell.BeginInvoke() }
-    } catch { Write-Verbose ('C# のコンパイルを裏で始められません (使うときにコンパイルします): {0}' -f $_.Exception.Message) }
+    } catch {
+        if ($null -ne $shell) { $shell.Dispose() }
+        Write-Verbose ('C# のコンパイルを裏で始められません (使うときにコンパイルします): {0}' -f $_.Exception.Message)
+    }
 }
 
 function Wait-XRayNativeCompile {
@@ -135,7 +137,7 @@ function Wait-XRayNativeCompile {
 }
 
 function Start-XRayWarmUp {
-    # 後の工程で使う関数を、裏で小さなデータを使って 1 回動かしておく (XRayWarmUp.ps1)。Parts: 'Map' / 'Book' / 'List'
+    # 後の工程で使う関数を、小さなデータで 1 回動かしておく。Parts: 'Map' / 'Book' / 'List'
     # Start-XRayNativeCompile の後、残りのスクリプトを読み込む前に呼び、読み終えたら Open-XRayWarmUpGate で合図する
     param([string[]]$Parts)
     # C# のコンパイルを始めていないときは、このプロセスで一度変換している。論理プロセッサが少ない PC では、表側と取り合いになるので始めない
@@ -2212,8 +2214,9 @@ function Invoke-XRayReplaceFile {
         [Parameter(Mandatory)][string]$OutputPath,
         [string]$BackupPath
     )
-    $TempPath = [IO.Path]::GetFullPath($TempPath)
-    $OutputPath = [IO.Path]::GetFullPath($OutputPath)
+    $TempPath = Resolve-XRayLocalPath $TempPath
+    $OutputPath = Resolve-XRayLocalPath $OutputPath
+    if ($BackupPath) { $BackupPath = Resolve-XRayLocalPath $BackupPath }
     if (-not $BackupPath -and (Test-XRayMatchingWindowsFiles $TempPath $OutputPath)) {
         if (-not ('XRay.WindowsFileRename' -as [type])) {
             Add-Type -ErrorAction Stop -TypeDefinition $script:XRayWindowsFileRenameSource
@@ -2283,9 +2286,9 @@ function Invoke-XRayEncodeBase64 {
 
     $bytes = [System.IO.File]::ReadAllBytes($InputPath)
     $b64 = [System.Convert]::ToBase64String($bytes)
-    $sb = New-Object System.Text.StringBuilder
+    $sb = [Text.StringBuilder]::new($b64.Length)
     for ($i = 0; $i -lt $b64.Length; $i += $LineLength) {
-        [void]$sb.Append($b64.Substring($i, [Math]::Min($LineLength, $b64.Length - $i))).Append("`r`n")
+        [void]$sb.Append($b64, $i, [Math]::Min($LineLength, $b64.Length - $i)).Append("`r`n")
     }
     $tmp = Join-Path $outDir ('.xray-' + [guid]::NewGuid().ToString('N') + '.tmp')
     try {
@@ -2466,9 +2469,9 @@ function Save-XRayRawJsonText {
 function Save-XRayTraceListText {
     param([string]$Text)
     $listDir = $script:XRaySaveTraceListDir
-    $body = ($Text.Trim([char[]]@("`r", "`n", [char]0xFEFF)) -split "\r?\n") -join "`r`n"
-    $enc = [Text.UTF8Encoding]::new($true)
-    $bytes = [byte[]]($enc.GetPreamble() + $enc.GetBytes($body + "`r`n"))
+    $body = $Text.Trim([char[]]@("`r", "`n", [char]0xFEFF)) -replace '\r\n?|\n', "`r`n"
+    # バイト配列の + は各バイトを object に変換する。BOM も本文と一緒にエンコードする。
+    $bytes = [Text.Encoding]::UTF8.GetBytes([string][char]0xFEFF + $body + "`r`n")
     if (-not (Test-Path -LiteralPath $listDir)) { New-Item -ItemType Directory -Path $listDir -Force | Out-Null }
     $same = Find-XRaySameContentFile -Dir $listDir -Bytes $bytes -Filter '*.txt'
     if ($same) {
@@ -2670,6 +2673,7 @@ function Invoke-XRayConvertExcel {
         [string[]]$Path,
         [switch]$PathExplicit,
         [string]$OutputPath,
+        [string]$Region,
         [int]$Buckets = 0,
         [double]$SlowBorrowMs = -1,
         [switch]$NoIndex,
@@ -2685,7 +2689,9 @@ function Invoke-XRayConvertExcel {
     }
     $root = Get-ToolRoot
     $cfg = Get-ToolConfig
-    if (-not $script:RegionRx.IsMatch(([string]$cfg.Region).Trim())) { throw 'config.psd1 の Region に正しい AWS リージョン名を指定してください。' }
+    if (-not $Region) { $Region = [string]$cfg.Region }
+    $Region = $Region.Trim()
+    if (-not $script:RegionRx.IsMatch($Region)) { throw 'config.psd1 の Region または -Region に正しい AWS リージョン名を指定してください。' }
     if (-not $InputDir) { $InputDir = Join-Path (Join-Path $root 'input') 'json' }
     if (-not $OutputPath) { $OutputPath = Join-Path (Join-Path $root 'output') ('XRay_Trace_{0:yyyyMMdd_HHmmss_fff}.xlsx' -f (Get-Date)) }
     $OutputPath = Resolve-ToolPath $OutputPath
@@ -2816,7 +2822,7 @@ function Invoke-XRayConvertExcel {
 
     $OutputPath = Write-XRayReportFile -OutputPath $OutputPath -Force:$Force -WriteWorkbook {
         param($savePath)
-        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $savePath -Buckets $Buckets -NoIndex:$NoIndex -NoDetails:$NoDetails -NoTraceMap:($NoTraceMap -or -not [bool]$cfg.TraceMap) -Region ([string]$cfg.Region) `
+        [void](Export-XRayTraceWorkbook -Models $models -OutputPath $savePath -Buckets $Buckets -NoIndex:$NoIndex -NoDetails:$NoDetails -NoTraceMap:($NoTraceMap -or -not [bool]$cfg.TraceMap) -Region $Region `
                 -RoleNames @{ Front = $cfg.FrontServices; Back = $cfg.BackServices; Client = $cfg.ClientServices })
     }
     Write-Host ("完了: {0}" -f $OutputPath) -ForegroundColor Green
@@ -2860,17 +2866,21 @@ function ConvertTo-Ms {
 
 function Read-TraceListRecords {
     param([string[]]$Lines, [string]$Source)
-    $records = [System.Collections.Generic.List[object]]::new()
+    $fullId = $script:IdFullRx
+    $shortId = $script:AbbrevIdRx
     $cur = $null
     foreach ($line in $Lines) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
-        $cells = @(Split-LineCells $line)
-        # 性能: 行ごとのパイプライン (Where-Object) は起動コストが大きいため foreach で最初の一致だけを探す
-        $hasId = $false
-        foreach ($cellText in $cells) { if ($null -ne (Get-TraceIdKind $cellText)) { $hasId = $true; break } }
-        if ($hasId) {
-            $cur = [pscustomobject]@{ Cells = ([System.Collections.Generic.List[string]]::new()); Source = $Source }
-            $records.Add($cur)
+        $cells = $line.Split([char]"`t")
+        if ($cells.Length -eq 1 -and $line -match '\S\s{2,}\S') { $cells = $line -split '\s{2,}' }
+        # 1 セル 1 行のコピーでも、ID らしくない全項目で関数を呼ばない。
+        foreach ($cellText in $cells) {
+            $id = $cellText.Trim()
+            if ($fullId.IsMatch($id) -or ($shortId.IsMatch($id) -and (Get-TraceIdKind $id) -eq 'abbreviated')) {
+                if ($null -ne $cur) { $cur }
+                $cur = [pscustomobject]@{ Cells = [System.Collections.Generic.List[string]]::new(); Source = $Source; Id = $id }
+                break
+            }
         }
         if ($null -eq $cur) { continue }   # ヘッダ行などID出現前は読み飛ばす
         foreach ($c in $cells) {
@@ -2878,7 +2888,7 @@ function Read-TraceListRecords {
             if ($t) { $cur.Cells.Add($t) }
         }
     }
-    return $records
+    if ($null -ne $cur) { $cur }
 }
 
 function New-TraceEntry {
@@ -2898,74 +2908,73 @@ function New-TraceEntry {
 
 function ConvertTo-TraceEntry {
     param($Record)
-    $e = [ordered]@{
-        TraceId = ''; Status = ''; Timestamp = ''; Age = ''; Method = ''; Url = ''; Code = $null
-        ResponseMs = $null; DurationMs = $null; ClientIp = ''; Other = ''; Source = $Record.Source
-        IdAbbreviated = $false; IdNote = ''; ResolvedId = ''
-    }
+    $e = New-TraceEntry $Record.Source
+    $e.IdAbbreviated = -not $script:IdFullRx.IsMatch($Record.Id)
+    $e.TraceId = $Record.Id
+    if (-not $e.IdAbbreviated) { $e.TraceId = $Record.Id.ToLowerInvariant() }
+    $skippedId = $false
     $others = [System.Collections.Generic.List[string]]::new()
     $times = [System.Collections.Generic.List[double]]::new()
     # 単位が Age と時間の両方に該当する値は、コードより前にあり後続の時間値が2個以上ある場合だけ Age と推定する。
     $remainingTimes = 0
     $cellTimes = [object[]]::new($Record.Cells.Count)
     for ($i = 0; $i -lt $Record.Cells.Count; $i++) {
-        $cellTimes[$i] = ConvertTo-Ms $Record.Cells[$i]
-        if ($null -ne $cellTimes[$i]) { $remainingTimes++ }
+        $v = $Record.Cells[$i]
+        if (-not $script:XRayListTimeRx.IsMatch($v)) { continue }
+        $ms = $script:XRayListMsCache[$v]
+        if ($null -eq $ms) {
+            $ms = ConvertTo-Ms $v
+            if ($null -eq $ms) { continue }
+            $script:XRayListMsCache[$v] = $ms
+        }
+        $cellTimes[$i] = $ms
+        $remainingTimes++
     }
     for ($i = 0; $i -lt $Record.Cells.Count; $i++) {
         $c = $Record.Cells[$i]
-        if (-not $e.TraceId) {
-            $kind = Get-TraceIdKind $c
-            if ($kind -eq 'full') {
-                $e.TraceId = $c.Trim().ToLowerInvariant()
-                continue
-            }
-            if ($kind -eq 'abbreviated') {
-                # 表示された省略表記をそのまま残す (完全な ID は分からないので作り出さない)
-                $e.TraceId = $c.Trim()
-                $e.IdAbbreviated = $true
-                continue
-            }
-        }
+        if (-not $skippedId -and $c -ceq $Record.Id) { $skippedId = $true; continue }
         if ($script:XRayListDashPlaceholderRx.IsMatch($c)) { continue }
-        $mAge = $script:XRayListTimestampInCellRx.Match($c)
-        if ($mAge.Success -and -not $e.Timestamp) {
-            $agePart = $mAge.Groups[1].Value.Trim()
-            if (-not $e.Age -and $agePart) { $e.Age = $agePart }
-            $e.Timestamp = $mAge.Groups[2].Value.Trim()
-            continue
-        }
-        $mTsFirst = $script:XRayListTimestampFirstInCellRx.Match($c)
-        if ($mTsFirst.Success -and -not $e.Timestamp) {
-            $parenVal = $mTsFirst.Groups[2].Value.Trim()
-            if ($script:XRayListParenAgeRx.IsMatch($parenVal)) {
-                $e.Timestamp = $mTsFirst.Groups[1].Value.Trim()
-                if (-not $e.Age) { $e.Age = $parenVal }
-            } else {
-                $e.Timestamp = $c
+        if (-not $e.Url -and $c -match '^(https?://|/)') { $e.Url = $c; continue }
+        if (-not $e.Timestamp -and $c.Contains('(')) {
+            $mAge = $script:XRayListTimestampInCellRx.Match($c)
+            if ($mAge.Success) {
+                $agePart = $mAge.Groups[1].Value.Trim()
+                if (-not $e.Age -and $agePart) { $e.Age = $agePart }
+                $e.Timestamp = $mAge.Groups[2].Value.Trim()
+                continue
             }
-            continue
+            $mTsFirst = $script:XRayListTimestampFirstInCellRx.Match($c)
+            if ($mTsFirst.Success) {
+                $parenVal = $mTsFirst.Groups[2].Value.Trim()
+                if ($script:XRayListParenAgeRx.IsMatch($parenVal)) {
+                    $e.Timestamp = $mTsFirst.Groups[1].Value.Trim()
+                    if (-not $e.Age) { $e.Age = $parenVal }
+                } else { $e.Timestamp = $c }
+                continue
+            }
         }
-        if ($c -match $script:XRayListStatusRegex -and -not $e.Status) { $e.Status = $c; continue }
+        if (-not $e.Status -and $c -match $script:XRayListStatusRegex) { $e.Status = $c; continue }
         if (-not $e.Timestamp -and $script:XRayListTimestampStartRx.IsMatch($c)) { $e.Timestamp = $c; continue }
         $ms = $cellTimes[$i]
         if ($null -ne $ms) { $remainingTimes-- }
-        if ($c -match $script:XRayListAgeRegex -and -not $e.Age -and ($null -eq $ms -or ($null -eq $e.Code -and $remainingTimes -ge 2))) { $e.Age = $c; continue }
+        if (-not $e.Age -and ($null -eq $ms -or ($null -eq $e.Code -and $remainingTimes -ge 2)) -and $script:XRayListParenAgeRx.IsMatch($c)) { $e.Age = $c; continue }
         if ($null -ne $ms -and $times.Count -lt 2) {
             $times.Add($ms)
-            if ($c -match '^<') { $others.Add(('時間{0}: {1} (上限値で集計)' -f $times.Count, $c)) }
+            if ($c[0] -eq '<') {
+                $label = if ($times.Count -eq 1) { '応答時間' } else { '所要時間' }
+                $others.Add(('{0} {1} (上限値で集計)' -f $label, $c))
+            }
             continue
         }
-        if ($c -match '^[1-5]\d{2}\z' -and $null -eq $e.Code) { $e.Code = [int]$c; continue }
-        if ($c -match $script:XRayListMethodRegex -and -not $e.Method) { $e.Method = $c.ToUpperInvariant(); continue }
-        if ((Test-IpAddress $c) -and -not $e.ClientIp) { $e.ClientIp = $c; continue }
-        if ($c -match '^(https?://|/)' -and -not $e.Url) { $e.Url = $c; continue }
+        if ($null -eq $e.Code -and $script:XRayListCodeRx.IsMatch($c)) { $e.Code = [int]$c; continue }
+        if (-not $e.Method -and $c -match $script:XRayListMethodRegex) { $e.Method = $c.ToUpperInvariant(); continue }
+        if (-not $e.ClientIp -and ($c.Contains('.') -or $c.Contains(':')) -and (Test-IpAddress $c)) { $e.ClientIp = $c; continue }
         $others.Add($c)
     }
     if ($times.Count -ge 1) { $e.ResponseMs = $times[0] }
     if ($times.Count -ge 2) { $e.DurationMs = $times[1] }
     $e.Other = ($others -join ' ; ')
-    return [pscustomobject]$e
+    return $e
 }
 
 # CSV / 見出し付き TSV は列名でマッピングする。位置や値の見た目では推測しない。
@@ -2974,10 +2983,14 @@ function ConvertTo-TraceListHeaderKey { param([string]$Label) return ($Label.Tri
 
 function Initialize-XRayTraceListDefs {
     $script:TraceListInvalidRows = 0
-    if ($null -ne $script:XRayTraceListHeaders) { return }
+    if ($null -ne $script:XRayTraceListHeaders) {
+        $script:XRayListMsCache.Clear()
+        return
+    }
     $script:XRayListStatusRegex = '^(OK|Error|Fault|Throttle|Throttled|Pending|Partial|正常|エラー|障害|スロットル|スロットリング|保留中|部分的)\z'
     $script:XRayListTimestampRegex = '\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?'
-    $script:XRayListAgeRegex = '^\d+(\.\d+)?\s*(sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days|秒|分|時間|日)(\s*ago|前)?\z'
+    $script:XRayListCodeRx = [regex]::new('^[1-5][0-9]{2}\z')
+    $script:XRayListMsNumberRx = [regex]::new('^(?:<\s*)?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?\z')
     $script:XRayListTimeRegex = '^(?:<\s*)?(\d{1,3}(?:,\d{3})*|\d+)(\.\d+)?\s*(ms|ミリ秒|µs|μs|us|マイクロ秒|s|sec|secs|second|seconds|秒|min|mins|minute|minutes|分)\z'
     $script:XRayListMethodRegex = '^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|TRACE|CONNECT)\z'
     $script:XRayListDashPlaceholderRx = [regex]::new('^(?:-|–|—|--)\z')
@@ -3005,15 +3018,6 @@ function Initialize-XRayTraceListDefs {
         for ($i = 1; $i -lt $names.Count; $i++) { $headers[(ConvertTo-TraceListHeaderKey $names[$i])] = $names[0] }
     }
     $script:XRayTraceListHeaders = $headers
-}
-
-function ConvertTo-TraceListMsNumber {
-    param([string]$Text)
-    if ($Text -match '^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?\z') {
-        $num = ConvertTo-Double ($Text -replace ',', '')
-        if ($null -ne $num -and $num -ge 0) { return $num }
-    }
-    return ConvertTo-Ms $Text
 }
 
 function Split-TsvLineFields {
@@ -3103,6 +3107,9 @@ function Read-TabularTraceEntries {
         $idColumn = [array]::IndexOf($fields, 'TraceId')
         $idHeader = $header[$idColumn].Trim()
         $useEntryClass = Initialize-XlsxSerializer
+        $numberStyle = [Globalization.NumberStyles]::AllowDecimalPoint -bor [Globalization.NumberStyles]::AllowThousands
+        $inv = [Globalization.CultureInfo]::InvariantCulture
+        $msCache = $script:XRayListMsCache
         while ($true) {
             if ($isTsv) {
                 if ($tsvPos -ge $tsvLines.Count) { break }
@@ -3153,31 +3160,28 @@ function Read-TabularTraceEntries {
                 # AWS コンソールで値が無いセルのハイフン表記 ("-" / "—" 等) は欠測として扱う (未知列はそのまま保持)
                 $field = $fields[$i]
                 if ($field -and $v.Length -le 2 -and ($v -ceq '-' -or $v -ceq '--' -or $v -ceq '–' -or $v -ceq '—')) { continue }
-                if ($field -eq 'ResponseMs') {
-                    $ms = $script:XRayListMsCache[$v]
-                    if ($null -eq $ms) { $ms = ConvertTo-Ms $v; if ($null -ne $ms) { $script:XRayListMsCache[$v] = $ms } }
+                if ($field -eq 'ResponseMs' -or $field -eq 'DurationMs' -or $field -eq 'ResponseMsNumber' -or $field -eq 'DurationMsNumber') {
+                    # 単位のない値を認めるのは [ms] を明記した列だけ。単位付きのキャッシュには混ぜない。
+                    $ms = $msCache[$v]
                     if ($null -eq $ms) {
-                        if ($null -eq $other) { $other = [System.Collections.Generic.List[string]]::new() }
-                        $other.Add(('{0} を読み取れません: {1}' -f $header[$i], $v))
-                        $script:TraceListInvalidRows++
-                        Write-Warning ('{0}: 「{1}」の値を読み取れないため、空欄として扱います: {2}' -f $Source, $header[$i], $v)
-                    } else {
-                        $e.ResponseMs = $ms
-                        if ($v[0] -eq '<') {
-                            if ($null -eq $other) { $other = [System.Collections.Generic.List[string]]::new() }
-                            $other.Add(('{0}: {1} (上限値で集計)' -f $header[$i], $v))
+                        if (($field -eq 'ResponseMsNumber' -or $field -eq 'DurationMsNumber') -and $script:XRayListMsNumberRx.IsMatch($v)) {
+                            $number = $v
+                            if ($v[0] -eq '<') { $number = $v.Substring(1).TrimStart() }
+                            $parsed = 0.0
+                            if ([double]::TryParse($number, $numberStyle, $inv, [ref]$parsed) -and -not [double]::IsInfinity($parsed)) { $ms = $parsed }
+                        } else {
+                            $ms = ConvertTo-Ms $v
+                            if ($null -ne $ms) { $msCache[$v] = $ms }
                         }
                     }
-                } elseif ($field -eq 'DurationMs') {
-                    $ms = $script:XRayListMsCache[$v]
-                    if ($null -eq $ms) { $ms = ConvertTo-Ms $v; if ($null -ne $ms) { $script:XRayListMsCache[$v] = $ms } }
                     if ($null -eq $ms) {
                         if ($null -eq $other) { $other = [System.Collections.Generic.List[string]]::new() }
                         $other.Add(('{0} を読み取れません: {1}' -f $header[$i], $v))
                         $script:TraceListInvalidRows++
                         Write-Warning ('{0}: 「{1}」の値を読み取れないため、空欄として扱います: {2}' -f $Source, $header[$i], $v)
                     } else {
-                        $e.DurationMs = $ms
+                        if ($field -eq 'ResponseMs' -or $field -eq 'ResponseMsNumber') { $e.ResponseMs = $ms }
+                        else { $e.DurationMs = $ms }
                         if ($v[0] -eq '<') {
                             if ($null -eq $other) { $other = [System.Collections.Generic.List[string]]::new() }
                             $other.Add(('{0}: {1} (上限値で集計)' -f $header[$i], $v))
@@ -3191,42 +3195,12 @@ function Read-TabularTraceEntries {
                         'Url' { $e.Url = $v }
                         'ClientIp' { $e.ClientIp = $v }
                         'Code' {
-                            if ($v -match '^[1-5]\d{2}\z') { $e.Code = [int]$v }
+                            if ($script:XRayListCodeRx.IsMatch($v)) { $e.Code = [int]$v }
                             else {
                                 if ($null -eq $other) { $other = [System.Collections.Generic.List[string]]::new() }
                                 $other.Add(('{0} を読み取れません: {1}' -f $header[$i], $v))
                                 $script:TraceListInvalidRows++
                                 Write-Warning ('{0}: 「{1}」の値を読み取れないため、空欄として扱います: {2}' -f $Source, $header[$i], $v)
-                            }
-                        }
-                        'ResponseMsNumber' {
-                            $ms = ConvertTo-TraceListMsNumber $v
-                            if ($null -eq $ms) {
-                                if ($null -eq $other) { $other = [System.Collections.Generic.List[string]]::new() }
-                                $other.Add(('{0} を読み取れません: {1}' -f $header[$i], $v))
-                                $script:TraceListInvalidRows++
-                                Write-Warning ('{0}: 「{1}」の値を読み取れないため、空欄として扱います: {2}' -f $Source, $header[$i], $v)
-                            } else {
-                                $e.ResponseMs = $ms
-                                if ($v[0] -eq '<') {
-                                    if ($null -eq $other) { $other = [System.Collections.Generic.List[string]]::new() }
-                                    $other.Add(('{0}: {1} (上限値で集計)' -f $header[$i], $v))
-                                }
-                            }
-                        }
-                        'DurationMsNumber' {
-                            $ms = ConvertTo-TraceListMsNumber $v
-                            if ($null -eq $ms) {
-                                if ($null -eq $other) { $other = [System.Collections.Generic.List[string]]::new() }
-                                $other.Add(('{0} を読み取れません: {1}' -f $header[$i], $v))
-                                $script:TraceListInvalidRows++
-                                Write-Warning ('{0}: 「{1}」の値を読み取れないため、空欄として扱います: {2}' -f $Source, $header[$i], $v)
-                            } else {
-                                $e.DurationMs = $ms
-                                if ($v[0] -eq '<') {
-                                    if ($null -eq $other) { $other = [System.Collections.Generic.List[string]]::new() }
-                                    $other.Add(('{0}: {1} (上限値で集計)' -f $header[$i], $v))
-                                }
                             }
                         }
                         'Timestamp' {
@@ -3303,7 +3277,8 @@ function Read-TraceListEntries {
     }
     # .csv は見出し必須 (見出しが無い場合は Read-TabularTraceEntries が理由を示して失敗する)
     if ($Csv) { Read-TabularTraceEntries -Text $Text -Source $Source -Delimiter ','; return }
-    foreach ($r in (Read-TraceListRecords -Lines $lines -Source $Source)) { ConvertTo-TraceEntry $r }
+    [void](Initialize-XlsxSerializer)
+    Read-TraceListRecords -Lines $lines -Source $Source | ForEach-Object { ConvertTo-TraceEntry $_ }
 }
 
 
@@ -3424,7 +3399,7 @@ function Invoke-XRayFormatTraceList {
     # ================================================================ 省略表記のトレース ID
     # 表示された省略表記はそのまま残し、「ID表記」列に省略であることと、一意に対応する完全な ID が見つかったかを書く。
     # 候補は同じ一覧と、保存済み Raw data が表すトレース。任意のファイル名や metadata の参照先 ID は根拠にならない。
-    $abbrevCount = @($entries | Where-Object { $_.IdAbbreviated }).Count
+    $abbrevCount = $entries.Count - $seen.Count
     if ($abbrevCount -gt 0) {
         $known = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
         foreach ($e in $entries) {
@@ -3511,7 +3486,7 @@ function Invoke-XRayFormatTraceList {
         }
     }
     $summaryRows = [System.Collections.Generic.List[object]]::new()
-    $summaryRows.Add(@('メソッド + URL (クエリ文字列を除く)', '件数', 'Fault', 'Error', 'Throttle', '平均応答[ms]', '最小[ms]', 'P95[ms]', '最大[ms]', '応答時間の集計件数'))
+    $summaryRows.Add(@('メソッド + URL (クエリ文字列を除く)', '件数', 'Fault', 'Error', 'Throttle', '平均応答時間[ms]', '最短応答時間[ms]', '応答時間のP95[ms]', '最長応答時間[ms]', '応答時間の集計件数'))
     foreach ($k in ($groups.get_Keys() | Sort-Object { - $groups[$_].Count }, { $_ })) {
         $g = $groups[$k]
         $rt = $g.Times
@@ -3670,7 +3645,7 @@ function Invoke-XRayFormatTraceList {
                 [pscustomobject]@{ Operator = 5; Value = 0; Fill = $null; FontColor = $T.StatusFill['Fault']; Bold = $true }
             )
         }
-        $keyW = Get-XRayFitWidth (@($summaryRows | ForEach-Object { $_[0] })) 36 110 3
+        $keyW = Get-XRayFitWidth @(foreach ($r in $summaryRows) { $r[0] }) 36 110 3
         $w2 = @($keyW, 10, 10, 10, 12, 16, 12, 12, 12, 24)
         for ($c = 0; $c -lt $w2.Count; $c++) { $w2[$c] = [math]::Max([double]$w2[$c], (Get-XRayHeaderWidth ([string]$summaryRows[0][$c]))) }
         for ($c = 0; $c -lt $w2.Count; $c++) { Set-XlsxColumnWidth -Sheet $ws2 -Col ($c + 1) -Width ([double]$w2[$c]) }
@@ -3703,12 +3678,12 @@ function Invoke-XRayBuildGuide {
     $usage.Add(@('準備', '自動取り込みを起動', '1_SaveRawJsonFromClipboard.bat を起動し、ウィンドウを開いたままにする。以降はブラウザで Ctrl+C するだけで、Raw data は input\json、トレース一覧は input\tracelist に保存される (同じ内容は二重に保存せず、X-Ray と関係のないコピーは無視する。q で終了)。保存すると通知音、保存済みの内容は別の音、取り込めなかったとき (コピーが途中で切れているなど) は警告音が鳴り、ウィンドウのタイトルに件数が出る。'))
     $usage.Add(@('1', 'トレースを検索', 'CloudWatch コンソール > X-Ray トレース > トレースで期間とフィルタ式を指定。完全なトレース ID が分かっていれば検索欄に入力し、該当する詳細を開いて手順 4 へ。'))
     $usage.Add(@('2', 'トレース一覧をコピー', '検索結果の一覧表をマウスで範囲選択して Ctrl+C (ページごとに保存される)。1_ を使わない場合は、メモ帳に貼り付けて input\tracelist\ に .txt で保存するか、コピーした状態で 3_FormatTraceList_Clipboard.bat を実行する。'))
-    $usage.Add(@('3', '一覧を整形', '3_FormatTraceList.bat をダブルクリック (ファイルのドラッグ＆ドロップも可)。output\XRay_TraceList_*.xlsx が作られて Excel で開く (「トレース一覧」シートに経過時間(Age)・レスポンスタイム[ms]・所要時間(Duration)[ms] など、「集計」シートに URL 別の件数・平均・P95・最大)。'))
-    $usage.Add(@('4', 'Raw data をコピー', '整形した Excel のトレース ID のリンクからトレース詳細画面を開き (リージョンは config.psd1)、「Raw data」(未加工データ) の表示欄で Ctrl+A → Ctrl+C。続けて別のトレースを開いてコピーするだけで連続保存できる。'))
+    $usage.Add(@('3', '一覧を整形', '3_FormatTraceList.bat をダブルクリック (ファイルのドラッグ＆ドロップも可)。output\XRay_TraceList_*.xlsx が作られて Excel で開く (「トレース一覧」シートに経過時間(Age)・レスポンスタイム[ms]・所要時間(Duration)[ms] など、「集計」シートにメソッド・URL 別の件数と応答時間の平均・最短・P95・最長)。'))
+    $usage.Add(@('4', 'Raw data をコピー', '整形した Excel のトレース ID のリンクからトレース詳細画面を開き (リージョンは -Region または config.psd1 で指定)、「Raw data」(未加工データ) の表示欄で Ctrl+A → Ctrl+C。続けて別のトレースを開いてコピーするだけで連続保存できる。'))
     $usage.Add(@('5', 'Excel に変換', '2_ConvertJsonToExcel.bat をダブルクリック (JSON ファイルのドラッグ＆ドロップも可)。1 件だけ直接変換する場合はコピー後に 2_ConvertJsonToExcel_Clipboard.bat を実行。output\XRay_Trace_*.xlsx を直接生成して Excel で開く。'))
     $usage.Add(@('6', '分析', 'Index シートで全体を比べ、気になるトレースのシートでトレースマップ・サマリ・タイムライン・例外・詳細属性を確認する。'))
     $usage.Add(@('', '', ''))
-    $usage.Add(@('補足', '古い入力', 'input\json と input\tracelist のファイルは毎回すべて読み込まれる。調査対象が変わったら古いファイルを移すか削除する。'))
+    $usage.Add(@('補足', '入力の範囲', 'ファイル指定がなければ、詳細は input\json、一覧は input\tracelist のファイルをまとめて読み込む。対象を絞るにはファイルやフォルダを BAT にドロップする。末尾が _Clipboard.bat の場合は、今コピーしている内容だけを変換する。'))
     $usage.Add(@('補足', '実行ポリシー', 'bat が -ExecutionPolicy Bypass を付けて起動する (そのプロセスだけに有効で、PC の設定は変えない)。ps1 を直接実行する必要はない。'))
     $usage.Add(@('補足', 'この Excel の復元', 'XRay_Guide.xlsx.base64.txt と scripts\XRayTool.ps1 があれば 4_RestoreExcelFromBase64.bat で復元できる。'))
 
@@ -3771,10 +3746,10 @@ function Invoke-XRayBuildGuide {
     $o.Add(@('トレースマップ', 'スクロールと表示設定', 'トレース詳細シートは左 2 列だけを固定する。時間の表と図の見方は A〜B 列、図は C 列から右にあり、サマリとタイムラインは図の下に続く。図の円・矢印・名前は 1 つの図形グループなので、表示倍率や列幅が違ってもずれない。config.psd1 の TraceMap = $false (または -NoTraceMap) で図を省略できる。'))
     $o.Add(@('サマリ', 'トレースID / 開始時刻 / 所要時間', '所要時間は 2 種類: セグメントの最も早い開始から最も遅い終了までの値と、JSON の Duration (秒) をミリ秒に換算した値。'))
     $o.Add(@('サマリ', 'ステータス', 'Fault > Throttle > Error > Pending > OK の順で最も重いノード。異常は色付き。入口セグメントの結果がこれと違うときだけ「入口セグメントのステータス」を追加する (コンソール一覧のバッジは入口側)。'))
-    $o.Add(@('サマリ', 'DB クエリ / DB プール借り受け / DB 初期接続', 'DB クエリは、下の「うち …から」の行で呼び出し元 (フロント・バック・クライアントから直接) ごとに分ける。件数・所要合計・最大所要 (外側のノードの所要時間で、自己時間ではない。同じ分類の入れ子は外側で 1 回と数える)。初期接続が 1 件以上あれば紫の太字。借り受けのうち、SlowBorrowMs (既定 50 ms) 以上かかり、初期接続の記録がないものは件数を併記する (物理接続の新規作成またはプールの空き待ちと推定)。'))
-    $o.Add(@('サマリ', 'Fault / Error / Throttle / 処理中 (ノード数)', '状態ごとのノード数。終了時刻のない処理中のノードも数える (処理中だけのトレースはステータスが Pending)。'))
+    $o.Add(@('サマリ', 'DB クエリ / DB プール借り受け / DB 初期接続', 'DB クエリは呼び出し元ごとに、件数と所要時間の合計・最大値を示す。同じ処理の重複計測は外側の 1 回にまとめ、異なる SQL や DynamoDB 操作は別々に数える。初期接続があれば紫の太字で表示する。借り受けのうち、SlowBorrowMs (既定 50 ms) 以上かかり、初期接続の記録がない件数も示す。'))
+    $o.Add(@('サマリ', 'Fault / Error / Throttle / 処理中 (ノード数)', '状態ごとのノード数。「処理中」は in_progress が true で、Fault・Throttle・Error のいずれにも該当しないノードを数える。'))
     $o.Add(@('サマリ', 'サイズ上限の超過 (LimitExceeded)', '「あり」は、トレースがサイズの上限を超えたことを示す。一部のセグメントが Raw data に含まれず、所要時間や件数が実際より少ない可能性がある。'))
-    $o.Add(@('処理時間の内訳', '自己時間', '所要時間から子ノードの区間を除いた時間を分類ごとに合計。バーは割合。並行処理があると合計が全体の所要を超えることがある。最大所要[ms] は 1 回の所要時間の最大 (自己時間ではない)。'))
+    $o.Add(@('処理時間の内訳', '自己時間', '各ノードの所要時間から、子ノードが動いていた時間を差し引く。子どうしの重複は 1 回だけ引く。バーは自己時間の合計に占める各分類の割合。並行処理があると合計がトレースの所要時間を超える場合がある。最大所要[ms] は 1 回の所要時間の最大値。'))
     # 分類の名前は分類の定義 (XRayAnalysis.ps1 の XRayCategoryDefs) の表示名と同じにする
     $cat = @{}
     foreach ($cd in (Get-XRayCategoryDefs)) { $cat[$cd.Key] = $cd.Label }
@@ -3787,14 +3762,15 @@ function Invoke-XRayBuildGuide {
     $o.Add(@('DB 接続イベント', '借り受け・初期接続の一覧', 'トレースに記録されたものだけを表示する。標準の SQL 計装 (X-Ray SDK for Java の TracingDataSource など) はクエリのみを記録するため、借り受け・初期接続はデータソースや接続プールへの追加計装があるときだけ表示される。'))
     $o.Add(@('タイムライン', '全体 行', '各時点で最も時間を占めた処理の分類を色で表示。'))
     $o.Add(@('タイムライン', '名前', 'インデント(└)が親子関係。サービスと DB の行の文字の色は呼び出し元 (フロント = 青、バック = 赤紫、クライアントから直接 = 青緑)。セグメントは太字・淡いグレー行。他サービスのセグメントは呼び出し元サブセグメントの下に配置。'))
-    $o.Add(@('タイムライン', '開始[ms] / 所要[ms] / 自己[ms]', 'トレースの開始からの経過ミリ秒 / そのノードの所要時間 / 子を除いた自己時間。処理中 (in_progress) のノードは所要が空欄で、バーはトレースの終わりまで薄いグレーになる。'))
+    $o.Add(@('タイムライン', '開始[ms] / 所要[ms] / 自己[ms]', '左から、トレース開始からの経過時間、ノードの所要時間、子ノードの区間を除いた自己時間。終了時刻が不明なときは所要時間を空欄にし、開始位置の次の列からトレースの末尾まで薄いグレーで示す。'))
     $o.Add(@('タイムライン', 'バー (ガント)', '横軸はトレース全体を config.psd1 の TimelineBuckets の列数に分けたもの。色は分類。'))
-    $o.Add(@('タイムライン', '注記', '「借り受け中に初期接続が発生 (配下スパンからの推定)」「借り受けが 50 ms 以上 (推定: 物理接続の新規作成またはプールの空き待ち)」「終了時刻なし (処理中)」「時刻不整合 (終了時刻が開始時刻より前)」など。'))
+    $o.Add(@('タイムライン', '注記', '接続の借り受けに時間がかかった場合の推定理由や、所要時間・自己時間を計算できない理由を確認する。終了時刻がない場合は、処理中の記録 (in_progress) の有無を区別する。'))
     $o.Add(@('エラー / 例外', '例外の種類 / メッセージ / スタック', 'cause.exceptions の内容 (ステータスが OK でも例外記録があれば表示する。type が省略されている場合は「(例外の種類記載なし)」)。スタックは上位 32 フレーム。cause が例外 ID だけのときは、同じトレース内の例外を参照する。例外の記録がない異常の行には、HTTP ステータスと「(例外の記録なし)」を表示する。'))
     $o.Add(@('詳細属性', 'キー / 値', 'http / aws / sql / annotations / metadata / cause (作業ディレクトリ、全スタック、remote) を「キー.パス」形式で展開したもの。No はタイムラインと対応している。D〜H 列に入らない長いキーは折り返して行を高くする。'))
     $idxSelf = (@(Get-XRayCategoryDefs) | ForEach-Object { $_.IndexTitle }) -join '・'
     $o.Add(@('Index', 'シート別一覧', ('各トレースシートへのリンク付き。完全なトレース ID はコンソールの該当トレースへのリンク。所要[ms] はトレースの経過時間。分類ごとの自己時間 ({0}) と DB初期接続[件] (物理接続の新規作成と判定された件数) で比較できる。分類の自己時間は、その分類のノードが無ければ 0、ノードはあるが自己時間を算出できなければ空欄。Fault / Error / Throttle / 処理中 はノード数。' -f $idxSelf)))
-    $o.Add(@('トレースシート', '上部のリンク', '4 行目のリンクからタイムライン / DB接続 / 例外 / 詳細属性 / Index へ直接移動できる。完全なトレース ID のときは「コンソール」で CloudWatch の該当トレースを開く (リージョンは config.psd1)。'))
+    $o.Add(@('トレースシート', '上部のリンク', '4 行目のリンクからタイムライン / DB接続 / 例外 / 詳細属性 / Index へ直接移動できる。完全なトレース ID のときは「コンソール」で CloudWatch の該当トレースを開く (リージョンは -Region または config.psd1 で指定)。'))
+    $o.Add(@('集計', '応答時間の読み方', 'メソッドと URL (クエリ文字列を除く) ごとに、応答時間を読み取れた行だけで平均・最短・P95・最長を求める。P95 は応答時間を短い順に並べ、件数の 95% を切り上げた順位の値。例えば 100 件なら 95 番目の値。所要時間 (Duration) はこの計算に使わない。'))
     $o.Add(@('Index', 'シート名', 'JSON のファイル名。1_ で保存した <トレースID>.json は、トレース ID の末尾 24 桁 (コンソールの一覧で ID が省略表示されるときに見える部分)。完全な ID は Index と各シートの 2 行目。'))
 
     $T = Get-XRayTheme
@@ -3847,6 +3823,25 @@ if ([string]::IsNullOrEmpty($Action)) {
 }
 
 $script:XRayLastExitCode = 0
+if ($Action -in 'Convert', 'FormatList') {
+    # 統合 CLI では両方のパス引数を受け取れる。指定した入力を黙って無視し、別のデータを取り込むのを防ぐ。
+    $hasExplicitPath = $PSBoundParameters.ContainsKey('Path') -or $PSBoundParameters.ContainsKey('InputPath') -or $RemainingArgs.Count -gt 0
+    $hasInputDir = $PSBoundParameters.ContainsKey('InputDir')
+    if ($Clipboard -and ($hasExplicitPath -or $hasInputDir)) { throw '-Clipboard とファイルやフォルダのパスは同時に指定できません。' }
+    if ($hasInputDir -and $hasExplicitPath) { throw '-InputDir と -Path、-InputPath または位置引数は同時に指定できません。' }
+    $allPaths = [System.Collections.Generic.List[string]]::new()
+    foreach ($key in 'Path', 'InputPath', 'RemainingArgs', 'InputDir') {
+        if (-not $PSBoundParameters.ContainsKey($key)) { continue }
+        $values = $PSBoundParameters[$key]
+        if ($null -eq $values -or $values.Count -eq 0) { throw "-$key に空のパスは指定できません。" }
+        foreach ($item in $values) {
+            $trimmed = ([string]$item).Trim().Trim('"')
+            if ([string]::IsNullOrWhiteSpace($trimmed)) { throw "-$key に空のパスは指定できません。" }
+            if ($key -eq 'InputDir') { $InputDir = $trimmed }
+            if ($key -ne 'InputDir' -or $Action -eq 'FormatList') { $allPaths.Add($trimmed) }
+        }
+    }
+}
 switch ($Action) {
     'WarmUp' {
         if ($null -ne $RemainingArgs -and $RemainingArgs.Count -gt 0) { throw ("不明な引数です: {0}" -f ($RemainingArgs -join ' ')) }
@@ -3878,15 +3873,11 @@ switch ($Action) {
     }
     'Convert' {
         Start-XRayNativeCompile
-        Start-XRayWarmUp 'Map', 'Book'
+        if ($NoTraceMap) { Start-XRayWarmUp 'Book' } else { Start-XRayWarmUp 'Map', 'Book' }
         . "$PSScriptRoot\XRayCore.ps1"
         Open-XRayWarmUpGate
-        $allPaths = [System.Collections.Generic.List[string]]::new()
-        if ($PSBoundParameters.ContainsKey('Path') -and $null -ne $Path) { foreach ($item in $Path) { $allPaths.Add($item) } }
-        if ($null -ne $RemainingArgs -and $RemainingArgs.Count -gt 0) { foreach ($item in $RemainingArgs) { $allPaths.Add($item) } }
-        $hasExplicitPath = $PSBoundParameters.ContainsKey('Path') -or ($null -ne $RemainingArgs -and $RemainingArgs.Count -gt 0)
-        Invoke-XRayConvertExcel -InputDir $InputDir -InputDirExplicit:($PSBoundParameters.ContainsKey('InputDir')) `
-            -Clipboard:$Clipboard -Path ($allPaths.ToArray()) -PathExplicit:$hasExplicitPath -OutputPath $OutputPath `
+        Invoke-XRayConvertExcel -InputDir $InputDir -InputDirExplicit:$hasInputDir `
+            -Clipboard:$Clipboard -Path ($allPaths.ToArray()) -PathExplicit:$hasExplicitPath -OutputPath $OutputPath -Region $Region `
             -Buckets $Buckets -SlowBorrowMs $SlowBorrowMs -NoIndex:$NoIndex -Visible:$Visible -Force:$Force `
             -NoDetails:$NoDetails -NoTraceMap:$NoTraceMap -NoOpen:$NoOpen
         exit $script:XRayLastExitCode
@@ -3896,10 +3887,7 @@ switch ($Action) {
         Start-XRayWarmUp 'List'
         . "$PSScriptRoot\XRayCore.ps1"
         Open-XRayWarmUpGate
-        $allInputs = [System.Collections.Generic.List[string]]::new()
-        if ($PSBoundParameters.ContainsKey('InputPath') -and $null -ne $InputPath) { foreach ($item in $InputPath) { $allInputs.Add($item) } }
-        if ($null -ne $RemainingArgs -and $RemainingArgs.Count -gt 0) { foreach ($item in $RemainingArgs) { $allInputs.Add($item) } }
-        Invoke-XRayFormatTraceList -InputPath ($allInputs.ToArray()) -OutputPath $OutputPath -Region $Region `
+        Invoke-XRayFormatTraceList -InputPath ($allPaths.ToArray()) -OutputPath $OutputPath -Region $Region `
             -Clipboard:$Clipboard -Force:$Force -SortBy $SortBy -SortByExplicit:($PSBoundParameters.ContainsKey('SortBy')) `
             -NoOpen:$NoOpen
         exit $script:XRayLastExitCode

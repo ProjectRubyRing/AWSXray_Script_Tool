@@ -527,7 +527,7 @@ It '未完了の子が重なる場合は親の自己時間を欠測にする' {
     Assert-True ($null -eq (Get-Node $m 'a').SelfMs) 'parent self unknown'
     Assert-Equal 200.0 (Get-Node $m 'measured').SelfMs
     Assert-Equal 2 $m.Analysis.SelfMissing
-    Assert-True ((Get-Node $m 'a').Note -like '*時刻がそろわないため、自己時間を計算できません*') 'visible note'
+    Assert-True ((Get-Node $m 'a').Note -like '*子ノードの時刻*自己時間を計算できません*') 'visible note'
     $other = Get-Model '{"id":"a","start_time":1,"end_time":2,"subsegments":[{"id":"pending","start_time":3,"in_progress":true}]}'
     Assert-Equal 1000.0 (Get-Node $other 'a').SelfMs
 }
@@ -615,6 +615,8 @@ It 'cause の作業ディレクトリと残りのスタックは詳細属性に�
     Assert-Equal 'Ex' $parentRows[0].Type
     Assert-True ($parentRows[0].Message -like 'boom line*cause 参照: ex01*') $parentRows[0].Message
     Assert-True ($parentRows[0].Stack -like 'f1 (App.java:1)*f32 (App.java:32)*他 2 フレーム*') 'first 32 frames and remainder'
+    $shortRows = @(Get-NodeErrorRows (Get-Node $m 'p') $idx -NoDetails)
+    Assert-True ($shortRows[0].Stack -like '*他 2 フレーム*Raw data*' -and $shortRows[0].Stack -notlike '*詳細属性*') 'no reference to omitted attributes'
     $childRows = @(Get-NodeDetailRows (Get-Node $m 'c'))
     Assert-True (@($childRows | Where-Object { $_[0] -eq 'cause.working_directory' -and $_[1] -eq '/var/task' }).Count -eq 1) 'working_directory kept'
     Assert-True (@($childRows | Where-Object { $_[0] -eq 'cause.exceptions[0].stack[33].label' -and $_[1] -eq 'f34' }).Count -eq 1) 'frame 34 kept in details'
@@ -698,6 +700,11 @@ It '推論セグメントでも SQL が違う場合は別操作として数え�
     Assert-Equal 'DbQuery' (Get-Node $m 'inf').Category
     Assert-Equal 2 $m.Analysis.Stats.DbQuery.Events
     Assert-True ((Get-Node $m 'inf').Note -notlike '*外側*') 'different SQL is not nested'
+    $graph = New-XRayTraceMapGraph $m
+    $databases = @($graph.Nodes | Where-Object { $_.IsDb })
+    Assert-Equal 1 $databases.Count 'same DB destination'
+    Assert-Equal 2 $databases[0].Count 'two different statements in the map'
+    Assert-Equal 300.0 ($graph.Parts | Where-Object { $_.Kind -eq 'Db' }).Ms 'self time excludes overlap'
 }
 It 'エポック秒で記録された借り受けをしきい値ちょうどと直前で区別する' {
     $m = Get-Model '{"id":"r","start_time":1765281100,"end_time":1765281101,"subsegments":[{"id":"at","name":"HikariDataSource.getConnection","start_time":1765281100,"end_time":1765281100.05},{"id":"before","name":"HikariDataSource.getConnection","start_time":1765281100,"end_time":1765281100.0499999}]}'
@@ -2854,15 +2861,30 @@ try {
         if ($env:OS -ne 'Windows_NT') { return }
         $target = Join-Path $outDir 'protected-target.txt'
         $stage = Join-Path $outDir 'protected-stage.txt'
-        [IO.File]::WriteAllText($target, 'old')
-        [IO.File]::WriteAllText($stage, 'new')
+        # 新規ファイルが継承するアクセス規則をそのまま明示し、作成時から継承を保護する。
+        # 作成後に ACL を変更する権限がない環境でも、置換前後の保護状態と全記述子を比較できる。
+        $sample = Join-Path $outDir 'acl-template.txt'
+        [IO.File]::WriteAllText($sample, '')
+        $access = [Security.AccessControl.AccessControlSections]::Access
+        $acl = [Security.AccessControl.FileSecurity]::new()
+        $acl.SetSecurityDescriptorSddlForm((Get-Acl -LiteralPath $sample).GetSecurityDescriptorSddlForm($access), $access)
+        $acl.SetAccessRuleProtection($true, $true)
         foreach ($path in @($target, $stage)) {
-            $acl = Get-Acl -LiteralPath $path
-            $acl.SetAccessRuleProtection($true, $true)
-            Set-Acl -LiteralPath $path -AclObject $acl
+            $rights = [Security.AccessControl.FileSystemRights]::Write
+            if ($PSVersionTable.PSEdition -eq 'Desktop') {
+                $stream = [IO.FileStream]::new($path, 'CreateNew', $rights, 'None', 4096, 'None', $acl)
+            } else {
+                $stream = [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($path), 'CreateNew', $rights, 'None', 4096, 'None', $acl)
+            }
+            try {
+                $body = if ($path -eq $target) { 'old' } else { 'new' }
+                $bytes = [Text.Encoding]::UTF8.GetBytes($body)
+                $stream.Write($bytes, 0, $bytes.Length)
+            } finally { $stream.Dispose() }
         }
         $before = Get-Acl -LiteralPath $target
         Assert-True $before.AreAccessRulesProtected 'fixture has protected ACL'
+        Assert-Equal $before.Sddl (Get-Acl -LiteralPath $stage).Sddl 'both files have the same protected descriptor'
         & (Join-Root 'scripts\XRayTool.ps1') ReplaceFile -TempPath $stage -OutputPath $target
         Assert-Equal 'new' ([IO.File]::ReadAllText($target))
         Assert-Equal $before.Sddl (Get-Acl -LiteralPath $target).Sddl 'protected descriptor'
@@ -3520,7 +3542,7 @@ try {
         $exe = (Get-Process -Id $PID).Path
         $out = Join-Path $outDir 'fresh-process.xlsx'
         $files = @('sample_trace_fault.json', 'sample_trace_front_back_db_synthetic.json', 'sample_trace_java_db_synthetic.json')
-        & $exe -NoProfile -ExecutionPolicy Bypass -File (Join-Root 'scripts\XRayTool.ps1') Convert (Join-Root ('samples\' + $files[0])) (Join-Root ('samples\' + $files[1])) (Join-Root ('samples\' + $files[2])) -OutputPath $out -NoOpen *>&1 | Out-Null
+        & $exe -NoProfile -ExecutionPolicy Bypass -File (Join-Root 'scripts\XRayTool.ps1') Convert (Join-Root ('samples\' + $files[0])) (Join-Root ('samples\' + $files[1])) (Join-Root ('samples\' + $files[2])) -OutputPath $out -NoOpen
         Assert-Equal 0 $LASTEXITCODE 'exit code'
         $models = [System.Collections.Generic.List[object]]::new()
         foreach ($f in $files) { $models.Add([pscustomobject]@{ SheetBase = [IO.Path]::GetFileNameWithoutExtension($f); Model = (Get-Model ([IO.File]::ReadAllText((Join-Root ('samples\' + $f)))) $f) }) }
@@ -3544,9 +3566,12 @@ try {
             '$script:XlsxSerializerSource = $good',
             ". '$dir\XRayCore.ps1'",
             '$o = ConvertFrom-JsonText ''{"a":[7]}''',
-            '''{0}|{1}|{2}|{3}'' -f $started, $o[''a''][0], (Initialize-XlsxSerializer), ($null -eq $script:XRayNativeJob)'
+            '$result = ''{0}|{1}|{2}|{3}'' -f $started, $o[''a''][0], (Initialize-XlsxSerializer), ($null -eq $script:XRayNativeJob)',
+            'if ($result -ne ''True|7|True|True'') { throw "Native retry failed: $result" }'
         ) -join "`r`n"), (New-Object Text.UTF8Encoding($true)))
-        Assert-Equal 'True|7|True|True' ([string](& $exe -NoProfile -ExecutionPolicy Bypass -File $probe)) 'started in the background, then compiled again after the failure'
+        # 標準出力のパイプを作れない実行環境でも、子プロセス自身で検証した結果を終了コードで受け取れる。
+        & $exe -NoProfile -ExecutionPolicy Bypass -File $probe
+        Assert-Equal 0 $LASTEXITCODE 'started in the background, then compiled again after the failure'
     }
     It 'XRayTool.ps1 BuildGuide が Excel 互換のテーブル名でガイドブックを生成でき、配布ファイルと一致する' {
         $guideOut = Join-Path $outDir 'guide-rebuilt.xlsx'
@@ -3861,6 +3886,165 @@ try {
             Assert-Equal $h1 $h2 'XRay_Guide.xlsx matches XRay_Guide.xlsx.base64.txt SHA-256'
         } finally { $sha.Dispose() }
     }
+    Write-Host '入力・分類・出力の整合性'
+    It 'DB 接続の計測に sql や namespace があってもクエリには数えず、HTTP リクエストは外部呼び出しとして表示する' {
+        $m = Get-Model (New-Doc @(
+            @{ id = 'b'; name = 'HikariDataSource.getConnection'; namespace = 'remote'; sql = @{ url = 'jdbc:test' }
+               start_time = 1000; end_time = 1000.25; subsegments = @(
+                   @{ id = 'c'; name = 'Driver.connect'; sql = @{ database_type = 'sql' }; start_time = 1000.01; end_time = 1000.1 }
+               ) }
+            @{ id = 'h'; name = 'api'; http = @{ request = @{ url = 'https://example.com/' } }; start_time = 1000.5; end_time = 1000.75 }
+        ))
+        $g = New-XRayTraceMapGraph $m
+        Assert-Equal 0 $m.Analysis.Stats.DbQuery.Events
+        Assert-Equal 0 @($g.Nodes | Where-Object { $_.IsDb }).Count 'no query in the map'
+        Assert-Equal 250.0 (Get-MapNode $g 'svc')[0].ConnectMs 'pool + physical connection'
+        Assert-Equal 750.0 (Get-MapNode $g 'svc')[0].OwnMs 'own time includes DB connection'
+        Assert-Equal 250.0 (Get-MapEdge $g 'svc' 'api')[0].TotalMs 'HTTP without namespace'
+    }
+    It '空白の SQL 属性を飛ばし、異なる SQL の入れ子と同一 SQL のラッパーを図と集計で同じ件数にする' {
+        $json = New-Doc @(
+            @{ id = 'q'; name = 'db'; start_time = 1000; end_time = 1000.25; sql = @{ sanitized_query = 'SELECT 1' }
+               subsegments = @(
+                   @{ id = 'inner'; name = 'db'; start_time = 1000.01; end_time = 1000.1; sql = @{ sanitized_query = ' ' }
+                      annotations = @{ db_statement = ' ' }; metadata = @{ m = @{ 'db.query.text' = ' '; 'db.statement' = 'SELECT 2' } }
+                      subsegments = @(
+                          @{ id = 'wrap'; name = 'db'; start_time = 1000.02; end_time = 1000.09; sql = @{ sanitized_query = 'SELECT 2' } }
+                      ) }
+               ) }
+        )
+        $saved = $script:XlsxSerializerReady
+        try {
+            foreach ($native in $true, $false) {
+                $script:XlsxSerializerReady = $native
+                $m = Get-Model $json
+                $g = New-XRayTraceMapGraph $m
+                Assert-Equal 2 $m.Analysis.Stats.DbQuery.Events 'separate statements'
+                Assert-Equal 'q,inner' ($m.Analysis.DbQueries.Id -join ',') 'blank attributes do not hide the inner SQL'
+                Assert-Equal 2 (Get-MapNode $g 'db')[0].Count 'DB calls'
+                Assert-Equal 2 (Get-MapEdge $g 'svc' 'db')[0].Count 'caller count'
+                Assert-Equal 340.0 (Get-MapEdge $g 'svc' 'db')[0].TotalMs 'duration sum'
+                Assert-Equal 250.0 ($g.Parts | Where-Object { $_.Kind -eq 'Db' }).Ms 'self time excludes overlaps'
+            }
+        } finally { $script:XlsxSerializerReady = $saved }
+    }
+    It 'クライアントが直接呼び出す DB で異なる SQL が入れ子になった場合、呼び出し元と自己時間を保つ' {
+        $m = Get-Model '{"id":"q","name":"db","namespace":"remote","start_time":0,"end_time":1,"sql":{"sanitized_query":"SELECT 1"},"subsegments":[{"id":"q2","name":"db","start_time":0.25,"end_time":0.75,"sql":{"sanitized_query":"SELECT 2"}}]}'
+        $g = New-XRayTraceMapGraph $m
+        Assert-Equal 2 $m.Analysis.Stats.DbQuery.Events
+        Assert-Equal 1 $g.Edges.Count 'no DB self-loop'
+        Assert-Equal 2 (Get-MapEdge $g 'Client' 'db')[0].Count
+        Assert-Equal 1500.0 $g.Edges[0].TotalMs 'sum of the two calls'
+        Assert-Equal 1000.0 ($g.Parts | Where-Object { $_.Key -eq 'DbClient' }).Ms 'overlap counted once'
+    }
+    It '未完了と時刻の欠落を区別し、自己時間を計算できない理由をサマリに表示する' {
+        $m = Get-Model (New-Doc @(
+            @{ id = 'p'; start_time = 1000.1; in_progress = $true }
+            @{ id = 'e'; start_time = 1000.2 }
+            @{ id = 's'; end_time = 1000.3 }
+        ))
+        Assert-True ((Get-Node $m 'p').Note -like '*処理中*') 'in_progress'
+        Assert-True ((Get-Node $m 'e').Note -notlike '*処理中*') 'no in_progress flag'
+        Assert-True ((Get-Node $m 's').Note -like '*開始時刻*') 'missing start time'
+        $pending = Get-Model '{"id":"a","name":"app","start_time":1000,"in_progress":true,"subsegments":[{"id":"b","start_time":1001,"in_progress":true}]}'
+        $g = Copy-XRayTraceMapGraph (New-XRayTraceMapGraph $pending)
+        Assert-True ($null -eq (Get-XRayTraceMapTimeLayout $g (Get-XRayTheme))) 'different starting points alone cannot establish total duration'
+        $out = Join-Path $outDir 'missing-scope.xlsx'
+        [void](Export-XRayTraceWorkbook -Models @(@{ SheetBase = 'test'; Model = $m }) -OutputPath $out -Buckets 20 -NoTraceMap)
+        $sheet = (Read-XlsxWorkbook $out).sheets[1]
+        Assert-True (@($sheet.cells | Where-Object { $_.v -like '*自身の時刻*3 件*子ノードの時刻*1 件*' }).Count -eq 1) 'summary separates missing times'
+    }
+    It '見出しなしの経過時間と単位付きの応答時間を区別し、上限値の対象を明示する' {
+        Initialize-XRayTraceListDefs
+        $id = '1-12345678-000000000000000000000001'
+        $line = "$id`tOK`t3 s ago`t200`t< 1 ms`t2 s`tGET`t/items"
+        $entry = Read-TraceListEntries -Text $line -Source 'test'
+        Assert-Equal '3 s ago' $entry.Age
+        Assert-Equal 1.0 $entry.ResponseMs
+        Assert-Equal 2000.0 $entry.DurationMs
+        Assert-True ($entry.Other -like '*応答時間*上限値*') 'response time bound'
+        $entry = Read-TraceListEntries -Text ($line.Replace('3 s ago','たった今')) -Source 'test'
+        Assert-Equal 'たった今' $entry.Age
+    }
+    It '単位指定の有無を列ごとに守り、数値列の上限・ゼロ・桁区切りと不正な HTTP コードを扱う' {
+        Initialize-XRayTraceListDefs
+        $text = @(
+            "Trace ID`tResponse time [ms]`tDuration`tResponse code",
+            "1-12345678-000000000000000000000001`t< 1`t1 ms`t200",
+            "1-12345678-000000000000000000000002`t0`t0`t2０0",
+            "1-12345678-000000000000000000000003`t1,250.5`t0.5 s`t204"
+        ) -join "`n"
+        $items = @(Read-TraceListEntries -Text $text -Source 'test' 3>$null)
+        Assert-Equal 3 $items.Count
+        Assert-Equal 1.0 $items[0].ResponseMs
+        Assert-True ($items[0].Other -like '*上限値*') 'upper bound'
+        Assert-Equal 0.0 $items[1].ResponseMs
+        Assert-Equal $null $items[1].DurationMs 'bare zero in a column requiring units'
+        Assert-Equal $null $items[1].Code 'mixed Unicode digits'
+        Assert-Equal 1250.5 $items[2].ResponseMs
+        Assert-Equal 500.0 $items[2].DurationMs
+        Assert-Equal 2 $script:TraceListInvalidRows 'only bad values'
+    }
+    It '明示した入力が空または競合するとき、既定フォルダやクリップボードを読み込まない' {
+        $cli = Join-Root 'scripts\XRayTool.ps1'
+        $out = Join-Path $outDir 'conflict.xlsx'
+        function Get-Clipboard { throw 'unexpected clipboard access' }
+        foreach ($argsForTest in @(
+            @{ Action = 'FormatList'; InputPath = (Join-Root 'samples'); Clipboard = $true },
+            @{ Action = 'FormatList'; InputPath = @('  ') },
+            @{ Action = 'Convert'; Path = @() },
+            @{ Action = 'Convert'; InputDir = (Join-Root 'samples'); Path = (Join-Root 'samples') }
+        )) {
+            $message = ''
+            try { & $cli @argsForTest -OutputPath $out -NoOpen } catch { $message = $_.Exception.Message }
+            Assert-True ($message -match '同時に指定できません|空のパス') ("input validation: " + $message)
+            Assert-True (-not [IO.File]::Exists($out)) 'no accidental output'
+        }
+    }
+    It 'パスの別名とリージョン指定が両ブックに反映され、SQL が Index の URL 欄に混入しない' {
+        $cli = Join-Root 'scripts\XRayTool.ps1'
+        $id = '1-12345678-000000000000000000000001'
+        $file = Join-Path $outDir 'direct.json'
+        $book = Join-Path $outDir 'direct.xlsx'
+        [IO.File]::WriteAllText($file, ('{"id":"db","trace_id":"' + $id + '","name":"db","start_time":0,"end_time":1,"sql":{"sanitized_query":"SELECT 1"}}'))
+        & $cli Convert -InputPath $file -OutputPath $book -NoTraceMap -NoOpen -Region us-west-2
+        Assert-Equal 0 $LASTEXITCODE 'Convert accepts InputPath'
+        $wb = Read-XlsxWorkbook $book
+        Assert-Equal '' ([string](Get-XlsxCell $wb.sheets[0] 6 20).v) 'no URL for a DB entry'
+        Assert-True ((Get-XlsxCell $wb.sheets[0] 6 3).v -like '*us-west-2*') 'Index region'
+        $out = Join-Path $outDir 'by-path.xlsx'
+        & $cli FormatList -Path (Join-Root 'samples\sample_tracelist_tab.txt') -OutputPath $out -NoOpen -Region us-west-2
+        Assert-Equal 0 $LASTEXITCODE 'FormatList accepts Path'
+        $wb = Read-XlsxWorkbook $out
+        Assert-True ((Get-XlsxCell $wb.sheets[0] 2 2).v -like '*us-west-2*') 'List region'
+        Assert-Equal '応答時間のP95[ms]' (Get-XlsxCell $wb.sheets[1] 1 8).v
+    }
+    It 'ReplaceFile は PowerShell の現在のフォルダを基準に入力・出力・バックアップを解決する' {
+        $dir = Join-Path $outDir 'relative-replace'
+        [void][IO.Directory]::CreateDirectory($dir)
+        Push-Location $dir
+        try {
+            [IO.File]::WriteAllText((Join-Path $dir 'a.tmp'), 'new')
+            [IO.File]::WriteAllText((Join-Path $dir 'old.txt'), 'old')
+            & (Join-Root 'scripts\XRayTool.ps1') ReplaceFile -TempPath a.tmp -OutputPath old.txt -BackupPath old.bak
+            Assert-Equal 'new' ([IO.File]::ReadAllText((Join-Path $dir 'old.txt')))
+            Assert-Equal 'old' ([IO.File]::ReadAllText((Join-Path $dir 'old.bak')))
+        } finally { Pop-Location }
+    }
+    It '新しいプロセスではオンデマンドの再試行に頼らずバックグラウンドで C# のコンパイルを完了できる' {
+        $probe = Join-Path $outDir 'native-compile.ps1'
+        $dir = (Join-Root 'scripts').Replace("'", "''")
+        [IO.File]::WriteAllText($probe, (@(
+            ". '$dir\XRayTool.ps1'",
+            'Start-XRayNativeCompile',
+            'if ($null -eq $script:XRayNativeJob) { throw "Background compilation did not start" }',
+            'Wait-XRayNativeCompile',
+            'if (-not (''XRayTool.XlsxSheetWriter'' -as [type])) { throw "Background compilation failed" }'
+        ) -join "`r`n"), [Text.UTF8Encoding]::new($true))
+        $exe = (Get-Process -Id $PID).Path
+        & $exe -NoProfile -ExecutionPolicy Bypass -File $probe
+        Assert-Equal 0 $LASTEXITCODE 'compiled before the first call to Initialize-XlsxSerializer'
+    }
     It 'scripts 配下が XRayTool.ps1 と XRayCore.ps1 の 2 ファイルに統合され、XRayTool.ps1 単体でも Base64 変換・復元が動作する' {
         $scriptFiles = @(Get-ChildItem -LiteralPath (Join-Root 'scripts') -File | Sort-Object Name)
         Assert-Equal 'XRayCore.ps1,XRayTool.ps1' (($scriptFiles | ForEach-Object { $_.Name }) -join ',') 'only 2 scripts in scripts folder'
@@ -3880,12 +4064,12 @@ try {
         Copy-Item -LiteralPath (Join-Root 'scripts\XRayTool.ps1') -Destination $soloTool
         Copy-Item -LiteralPath (Join-Root 'XRay_Guide.xlsx.base64.txt') -Destination (Join-Path $soloRoot 'XRay_Guide.xlsx.base64.txt')
         $exe = (Get-Process -Id $PID).Path
-        & $exe -NoProfile -ExecutionPolicy Bypass -File $soloTool RestoreBase64 *>&1 | Out-Null
+        & $exe -NoProfile -ExecutionPolicy Bypass -File $soloTool RestoreBase64
         Assert-Equal 0 $LASTEXITCODE 'standalone RestoreBase64 succeeded without XRayCore.ps1'
         $soloGuide = Join-Path $soloRoot 'XRay_Guide.xlsx'
         Assert-Equal (Get-FileHash -LiteralPath (Join-Root 'XRay_Guide.xlsx')).Hash (Get-FileHash -LiteralPath $soloGuide).Hash 'standalone restored guide matches'
         $reB64 = Join-Path $soloRoot 're.base64.txt'
-        & $exe -NoProfile -ExecutionPolicy Bypass -File $soloTool EncodeBase64 -InputPath $soloGuide -OutputPath $reB64 *>&1 | Out-Null
+        & $exe -NoProfile -ExecutionPolicy Bypass -File $soloTool EncodeBase64 -InputPath $soloGuide -OutputPath $reB64
         Assert-Equal 0 $LASTEXITCODE 'standalone EncodeBase64 succeeded without XRayCore.ps1'
         Assert-Equal ([IO.File]::ReadAllText((Join-Root 'XRay_Guide.xlsx.base64.txt'))) ([IO.File]::ReadAllText($reB64)) 'standalone encoded text matches'
     }
